@@ -26,6 +26,7 @@ import {
 import { AgentSessionsTable } from './AgentSessionsTable';
 import { AgentTemplateEditor, type AgentTemplateEditorApi } from './AgentTemplateEditor';
 import { AgentTemplateResourceGroupsSection } from './AgentTemplateResourceGroupsSection';
+import { shortImageDigest } from './WorkloadContainersView';
 import { WorkloadImageHintBadge } from './WorkloadImageEditorSection';
 import {
   WorkloadImageSwitchDialog,
@@ -129,10 +130,21 @@ export function AgentsView({
       id: 'image',
       label: t.workloadContainerImageLabel,
       value: (r) => r.container?.image ?? '',
-      sortable: false,
       render: (r) =>
         r.container ? (
-          <WorkloadImageHintBadge t={t} fields={r.container} onSwitch={() => setSwitching(r)} />
+          <>
+            <Tooltip title={r.container.image}>
+              <Box component="span" sx={{ fontFamily: 'monospace' }}>
+                {shortImageDigest(r.container.image)}
+              </Box>
+            </Tooltip>
+            <WorkloadImageHintBadge
+              t={t}
+              fields={r.container}
+              definitionName={r.name}
+              onSwitch={() => setSwitching(r)}
+            />
+          </>
         ) : null,
     },
     {

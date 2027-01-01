@@ -200,6 +200,50 @@ func TestWorkloadImageUsedByOnlyManagedDefinitions(t *testing.T) {
 	}
 }
 
+func TestWorkloadImageUsedByCarriesAutoUpdateAndLatestSwitch(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	f.ready(t, "spk_1", "1", "1", f.hours(-1))
+	auto := routing.WorkloadContainer{
+		ID: "wlc_auto", Slug: "slug-auto", Name: "Auto", ServerID: f.wl1.ID, Image: testImageRef("1"),
+		MemoryMB: 256, Mode: routing.WorkloadModeManual, WorkloadType: routing.WorkloadTypeGeneric,
+		ImageAutoUpdate: true, CreatedAt: f.e.now, UpdatedAt: f.e.now,
+	}
+	if err := f.e.routes.CreateWorkloadContainer(f.e.ctx, auto); err != nil {
+		t.Fatal(err)
+	}
+	f.definition(t, "wlc_plain", f.wl1.ID, testImageRef("1"))
+	// wlc_other is not managed by the owner: its rows and switches never show.
+	f.definition(t, "wlc_other", f.wl2.ID, testImageRef("1"))
+	applied := f.e.now.Add(-time.Hour)
+	if err := f.e.routes.CreateWorkloadImageSwitch(f.e.ctx, routing.WorkloadImageSwitch{
+		ID: "wis_1", ContainerID: "wlc_auto", ServerID: f.wl1.ID, ImageName: testImageName,
+		FromImage: "registry.example.test/app@" + imageDigest("8"), ToImage: testImageRef("1"),
+		Mode: routing.WorkloadImageSwitchManual, State: routing.WorkloadImageSwitchApplied, InitiatedBy: "usr_owner",
+		CreatedAt: applied, UpdatedAt: applied, AppliedAt: &applied,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := f.e.svc.WorkloadImage(f.e.ctx, f.owner, testImageName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]WorkloadImageUserDTO{}
+	for _, u := range detail.Versions[0].UsedBy {
+		byID[u.ContainerID] = u
+	}
+	if len(byID) != 2 {
+		t.Fatalf("used_by = %+v", detail.Versions[0].UsedBy)
+	}
+	a := byID["wlc_auto"]
+	if !a.ImageAutoUpdate || a.LatestAppliedSwitch == nil || a.LatestAppliedSwitch.ID != "wis_1" ||
+		a.LatestAppliedSwitch.Mode != routing.WorkloadImageSwitchManual || a.LatestAppliedSwitch.ToVersion != "1" {
+		t.Fatalf("auto row = %+v (switch %+v)", a, a.LatestAppliedSwitch)
+	}
+	if p := byID["wlc_plain"]; p.ImageAutoUpdate || p.LatestAppliedSwitch != nil {
+		t.Fatalf("plain row = %+v", p)
+	}
+}
+
 func TestWorkloadImageUsedByOwnPersonalTemplate(t *testing.T) {
 	f := newWorkloadImagesFixture(t)
 	f.ready(t, "spk_1", "1", "1", f.hours(-1))

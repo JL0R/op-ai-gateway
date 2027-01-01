@@ -321,7 +321,12 @@ export function WorkloadContainersView({
               {shortImageDigest(r.image)}
             </Box>
           </Tooltip>
-          <WorkloadImageHintBadge t={t} fields={r} onSwitch={() => setSwitching(r)} />
+          <WorkloadImageHintBadge
+            t={t}
+            fields={r}
+            definitionName={r.name}
+            onSwitch={() => setSwitching(r)}
+          />
         </>
       ),
     },

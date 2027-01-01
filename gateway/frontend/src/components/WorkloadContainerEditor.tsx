@@ -112,6 +112,8 @@ export function WorkloadContainerEditor({
   const [serverId, setServerId] = useState(container?.server_id ?? '');
   const [image, setImage] = useState(container?.image ?? '');
   const [autoUpdate, setAutoUpdate] = useState(container?.image_auto_update ?? false);
+  // An update sends the toggle only once touched: an untouched one keeps the stored value.
+  const [autoTouched, setAutoTouched] = useState(false);
   const choices = useWorkloadImageChoices(api);
   const [port, setPort] = useState(container?.port == null ? '' : String(container.port));
   const [healthPath, setHealthPath] = useState(container?.health_path ?? '');
@@ -203,8 +205,8 @@ export function WorkloadContainerEditor({
       workload_type: workloadType,
       idle_timeout_seconds: Number(idle),
       startup_timeout_seconds: Number(startup),
-      image_auto_update: autoUpdate,
     };
+    if (!savedId || autoTouched) body.image_auto_update = autoUpdate;
     // volumes: omitted keeps the stored ones, so a container that never had
     // any sends none; an emptied list ([]) removes them.
     if (volumesAllowed && (volumes.length > 0 || (container?.volumes?.length ?? 0) > 0)) {
@@ -310,10 +312,14 @@ export function WorkloadContainerEditor({
         image={image}
         onImageChange={setImage}
         autoUpdate={autoUpdate}
-        onAutoUpdateChange={setAutoUpdate}
+        onAutoUpdateChange={(on) => {
+          setAutoTouched(true);
+          setAutoUpdate(on);
+        }}
         fields={container ?? undefined}
         definitionId={container?.id ?? ''}
         savedImage={container?.image ?? ''}
+        definitionName={container?.name ?? name}
         onSwitched={() => onSwitched?.()}
       />
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>

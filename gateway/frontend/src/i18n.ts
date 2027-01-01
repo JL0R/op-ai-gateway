@@ -1055,7 +1055,6 @@ const de = {
   workloadImageStatePreparing: 'Wird vorbereitet',
   workloadImageStateReady: 'Bereit',
   workloadImageStateFailed: 'Fehlgeschlagen',
-  workloadImagePickerTitle: 'Image aus dem Katalog',
   workloadImagePickerNone: 'Eigene Referenz eingeben',
   workloadImagePickerImage: 'Katalog-Image',
   workloadImagePickerVersion: 'Version',
@@ -1076,7 +1075,7 @@ const de = {
     `Dieses Registry-Image gibt es im Katalog; die Definition wechselt auf Version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: Version wechseln`,
   workloadImageSwitchIntro:
-    'Die Vorschau zeigt je Definition, was der Wechsel bewirkt. Laufende Arbeit beendet ein Wechsel nicht; er wartet, bis die Definition frei ist.',
+    'Die Vorschau zeigt je Definition, was der Wechsel bewirkt. Agent-Definitionen wechseln erst, wenn keine Sitzung mehr läuft; alle anderen wechseln sofort und beenden ihre laufenden Instanzen.',
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Wechsel',
@@ -1084,8 +1083,10 @@ const de = {
   workloadImageSwitchUnknownVersion: 'Registry-Referenz',
   workloadImageSwitchReady: 'Bereit',
   workloadImageSwitchWaitsCopy: 'Wartet auf die Kopie',
-  workloadImageSwitchLive: (sessions: number, instances: number) =>
-    `Laufende Arbeit: ${sessions} Sitzung(en), ${instances} Instanz(en)`,
+  workloadImageSwitchLiveEnds: (instances: number) =>
+    `Beendet jetzt ${instances} laufende Instanz(en)`,
+  workloadImageSwitchLiveWaits: (sessions: number) =>
+    `Wartet, bis ${sessions} laufende Sitzung(en) enden`,
   workloadImageSwitchNoLive: 'Keine laufende Arbeit',
   workloadImageSwitchNothing: 'Keine Definition kann diese Version annehmen.',
   workloadImageSwitchConfirm: 'Wechseln',
@@ -1098,6 +1099,7 @@ const de = {
   workloadImageSwitchStateSuperseded: 'Durch einen neueren Wechsel ersetzt',
   workloadImageSwitchStateCancelled: 'Abgebrochen',
   workloadImageSwitchForce: 'Jetzt wechseln',
+  workloadImageSwitchForceConfirm: 'Ja, jetzt wechseln und laufende Arbeit beenden',
   workloadImageSwitchForceHint:
     'Beendet die laufenden Sitzungen und Instanzen der Definition sofort.',
   workloadImageSwitchDone: (n: number) =>
@@ -8313,7 +8315,6 @@ const en: PortalMessages = {
   workloadImageStatePreparing: 'Preparing',
   workloadImageStateReady: 'Ready',
   workloadImageStateFailed: 'Failed',
-  workloadImagePickerTitle: 'Image from the catalog',
   workloadImagePickerNone: 'Enter your own reference',
   workloadImagePickerImage: 'Catalog image',
   workloadImagePickerVersion: 'Version',
@@ -8334,7 +8335,7 @@ const en: PortalMessages = {
     `The catalog has this registry image; the definition moves to version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: switch version`,
   workloadImageSwitchIntro:
-    'The preview shows per definition what the switch does. A switch does not end running work; it waits until the definition is idle.',
+    'The preview shows per definition what the switch does. Agent definitions switch only once no session is running; every other definition switches at once and ends its live instances.',
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Switch',
@@ -8342,8 +8343,9 @@ const en: PortalMessages = {
   workloadImageSwitchUnknownVersion: 'registry reference',
   workloadImageSwitchReady: 'Ready',
   workloadImageSwitchWaitsCopy: 'Waits for the copy',
-  workloadImageSwitchLive: (sessions: number, instances: number) =>
-    `Live work: ${sessions} session(s), ${instances} instance(s)`,
+  workloadImageSwitchLiveEnds: (instances: number) => `Ends ${instances} live instance(s) now`,
+  workloadImageSwitchLiveWaits: (sessions: number) =>
+    `Waits for ${sessions} live session(s) to end`,
   workloadImageSwitchNoLive: 'No live work',
   workloadImageSwitchNothing: 'No definition can take this version.',
   workloadImageSwitchConfirm: 'Switch',
@@ -8356,6 +8358,7 @@ const en: PortalMessages = {
   workloadImageSwitchStateSuperseded: 'Replaced by a newer switch',
   workloadImageSwitchStateCancelled: 'Cancelled',
   workloadImageSwitchForce: 'Switch now',
+  workloadImageSwitchForceConfirm: 'Yes, switch now and end the live work',
   workloadImageSwitchForceHint: "Ends the definition's live sessions and instances at once.",
   workloadImageSwitchDone: (n: number) =>
     n === 1 ? 'One switch is recorded.' : `${n} switches are recorded.`,

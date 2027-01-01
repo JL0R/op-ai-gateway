@@ -21,6 +21,7 @@ function row(over: Partial<ImageSwitchPreview>): ImageSwitchPreview {
   return {
     definition_id: 'c1',
     definition_name: 'Web',
+    workload_type: 'generic',
     server_id: 's1',
     server_name: 'Docker host',
     from_image: OLD,
@@ -83,10 +84,11 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
 
   it('previews the switch with live sessions', async () => {
     const preview = vi.fn(async () => [
-      row({}),
+      row({ live_instances: 2 }),
       row({
         definition_id: 'c2',
         definition_name: 'Agent',
+        workload_type: 'agent',
         live_sessions: 2,
         live_instances: 1,
         ready_on_server: false,
@@ -108,9 +110,9 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
     const rows = within(table).getAllByRole('row');
     expect(within(rows[1]).getByText(/1\.0 → 2\.0/)).toBeInTheDocument();
     expect(within(rows[1]).getByText(t.workloadImageSwitchReady)).toBeInTheDocument();
-    expect(within(rows[1]).getByText(t.workloadImageSwitchNoLive)).toBeInTheDocument();
+    expect(within(rows[1]).getByText(t.workloadImageSwitchLiveEnds(2))).toBeInTheDocument();
     expect(within(rows[2]).getByText(t.workloadImageSwitchWaitsCopy)).toBeInTheDocument();
-    expect(within(rows[2]).getByText(t.workloadImageSwitchLive(2, 1))).toBeInTheDocument();
+    expect(within(rows[2]).getByText(t.workloadImageSwitchLiveWaits(2))).toBeInTheDocument();
     expect(within(rows[3]).getByText(messages[locale].errorImageNotAllowed)).toBeInTheDocument();
     expect(
       within(rows[3]).getByText(t.workloadImageRolloutRemedyAllow('op-images.invalid/web-app')),
@@ -149,6 +151,9 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     expect(await screen.findByText(t.workloadImageSwitchStateWaitingIdle)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: t.workloadImageSwitchForce }));
+    // Ending live work needs a second click.
+    expect(forced).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: t.workloadImageSwitchForceConfirm }));
     await waitFor(() => expect(forced).toHaveBeenCalledWith('sw1'));
     expect(await screen.findByText(t.workloadImageSwitchStateApplied)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: t.workloadImageSwitchForce })).toBeNull();
@@ -170,11 +175,56 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
     );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchForce }));
+    fireEvent.click(screen.getByRole('button', { name: t.workloadImageSwitchForceConfirm }));
     expect(
       await screen.findByText(
         `workload_image.switch_not_waiting: ${t.errorWorkloadImageSwitchNotWaiting}`,
       ),
     ).toBeInTheDocument();
+  });
+
+  it('renders a force refused because the target is not ready', async () => {
+    const forced = vi.fn(async () => {
+      throw new PortalApiError(409, 'image.not_ready_on_server', 'x');
+    });
+    renderDialog(
+      {
+        previewWorkloadImageSwitch: vi.fn(async () => [row({})]),
+        applyWorkloadImageSwitch: vi.fn(async () => [
+          recorded({ state: 'waiting_idle', applied_at: null }),
+        ]),
+        forceWorkloadImageSwitch: forced,
+      },
+      { definitionIds: ['c1'] },
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchForce }));
+    fireEvent.click(screen.getByRole('button', { name: t.workloadImageSwitchForceConfirm }));
+    expect(
+      await screen.findByText(`image.not_ready_on_server: ${t.errorImageNotReadyOnServer}`),
+    ).toBeInTheDocument();
+  });
+
+  it('shows a preview error and keeps confirm disabled for a refusal-only preview', async () => {
+    renderDialog(
+      {
+        previewWorkloadImageSwitch: vi.fn(async () => {
+          throw new PortalApiError(404, 'workload_image.not_found', 'x');
+        }),
+      },
+      { definitionIds: ['c1'] },
+    );
+    expect(
+      await screen.findByText(`workload_image.not_found: ${t.errorWorkloadImageNotFound}`),
+    ).toBeInTheDocument();
+    cleanup();
+    renderDialog(
+      { previewWorkloadImageSwitch: vi.fn(async () => [row({ refusal: 'image.no_platform' })]) },
+      { definitionIds: ['c1'] },
+    );
+    expect(
+      await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }),
+    ).toBeDisabled();
   });
 
   it('rolls back', async () => {
@@ -192,6 +242,7 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
       {
         name: 'web-app',
         definitionIds: ['c1'],
+        definitionName: 'Web',
         rollback: {
           id: 'sw1',
           mode: 'manual',
@@ -206,6 +257,9 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
     fireEvent.click(screen.getByRole('button', { name: t.workloadImageRollbackConfirm }));
     await waitFor(() => expect(rollback).toHaveBeenCalledWith('sw1'));
     expect(await screen.findByText(t.workloadImageSwitchStateApplied)).toBeInTheDocument();
+    // The result names the definition, never its container id.
+    expect(screen.getByText('Web')).toBeInTheDocument();
+    expect(screen.queryByText('c1')).toBeNull();
     expect(onDone).toHaveBeenCalled();
   });
 });

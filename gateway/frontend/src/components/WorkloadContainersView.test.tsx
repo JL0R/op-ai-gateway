@@ -144,6 +144,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
         {
           definition_id: 'c1',
           definition_name: 'Web',
+          workload_type: 'generic',
           server_id: 'srv-d',
           server_name: 'Docker host',
           from_image: IMAGE,
@@ -1013,7 +1014,9 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
         },
       }),
     ]);
-    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchAction }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: `${t.workloadImageSwitchAction}: Web` }),
+    );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     await waitFor(() =>
       expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
@@ -1041,7 +1044,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     ]);
     await clickRowAction(t.workloadContainerEdit);
     fireEvent.click(
-      await screen.findByRole('button', { name: t.workloadImageMoveAction('web-app') }),
+      await screen.findByRole('button', { name: `${t.workloadImageMoveAction('web-app')}: Web` }),
     );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     await waitFor(() =>
@@ -1067,7 +1070,9 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       }),
     ]);
     await clickRowAction(t.workloadContainerEdit);
-    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRollbackAction }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: `${t.workloadImageRollbackAction}: Web` }),
+    );
     expect(await screen.findByText(t.workloadImageRollbackIntro('1.0', '2.0'))).toBeInTheDocument();
   });
 });

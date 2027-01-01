@@ -97,6 +97,7 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
         {
           definition_id: 'ctr_1',
           definition_name: 'Codex',
+          workload_type: 'agent',
           server_id: 'srv_1',
           server_name: 'Docker host',
           from_image: 'ghcr.io/x/codex@sha256:abc',
@@ -380,6 +381,14 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     );
   });
 
+  it('leaves image_auto_update out of an update while the toggle is untouched', async () => {
+    const { api } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateNameLabel}`));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.updateAgentTemplate.mock.calls[0][1]).not.toHaveProperty('image_auto_update');
+  });
+
   it('saves image_auto_update', async () => {
     const { api } = renderEditor(makeTemplate());
     await screen.findByLabelText(new RegExp(`^${t.agentTemplateNameLabel}`));
@@ -397,7 +406,9 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     };
     const { api } = renderEditor(template);
     fireEvent.click(
-      await screen.findByRole('button', { name: t.workloadImageMoveAction('agent-codex') }),
+      await screen.findByRole('button', {
+        name: `${t.workloadImageMoveAction('agent-codex')}: Codex`,
+      }),
     );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     await waitFor(() =>

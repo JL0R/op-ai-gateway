@@ -368,8 +368,8 @@ export function AgentTemplateEditor({
       cpu_millis: optionalNumber(cpu),
       startup_timeout_seconds: Number(startup),
       isolation,
-      image_auto_update: autoUpdate,
     };
+    if (!savedId || autoTouched) out.image_auto_update = autoUpdate;
     const registryAuth = registryAuthField(registryCleared, registryUser, registryToken);
     if (registryAuth !== undefined) out.registry_auth = registryAuth;
     return out;
@@ -495,6 +495,7 @@ export function AgentTemplateEditor({
         fields={c}
         definitionId={template?.container_id ?? ''}
         savedImage={c?.image ?? ''}
+        definitionName={template?.name ?? name}
         onSwitched={() => onSwitched?.()}
       />
       <Field

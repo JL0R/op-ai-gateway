@@ -85,6 +85,13 @@ describe.each(['de', 'en'] as const)('WorkloadImagePicker [%s]', (locale) => {
     expect(onPick).toHaveBeenLastCalledWith(REF_OLD);
   });
 
+  it('clears the field for the own-reference option', () => {
+    const onPick = renderPicker(REF_NEW);
+    open(t.workloadImagePickerImage);
+    fireEvent.click(screen.getByRole('option', { name: t.workloadImagePickerNone }));
+    expect(onPick).toHaveBeenLastCalledWith('');
+  });
+
   it('writes nothing for a typed registry reference and shows no catalog selection', () => {
     const onPick = renderPicker('registry.example/app@sha256:abc');
     expect(onPick).not.toHaveBeenCalled();

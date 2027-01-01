@@ -55,6 +55,8 @@ export type WorkloadImageSwitchDialogProps = Readonly<{
   definitionIds: string[];
   // Set: the dialog rolls this switch back instead of previewing a switch.
   rollback?: WorkloadImageSwitchRef;
+  // The name of the rolled-back definition (rollback mode has no preview rows).
+  definitionName?: string;
 }>;
 
 const STATE_LABEL: Record<string, MessageKey> = {
@@ -76,6 +78,19 @@ function versionText(t: Translation, version: string | undefined): string {
   return version || t.workloadImageSwitchUnknownVersion;
 }
 
+// What the switch does to the definition's live work: an agent definition
+// waits for its sessions to end, any other ends its instances when it applies.
+function liveText(t: Translation, r: ImageSwitchPreview): string {
+  if (r.workload_type === 'agent') {
+    return r.live_sessions > 0
+      ? t.workloadImageSwitchLiveWaits(r.live_sessions)
+      : t.workloadImageSwitchNoLive;
+  }
+  return r.live_instances > 0
+    ? t.workloadImageSwitchLiveEnds(r.live_instances)
+    : t.workloadImageSwitchNoLive;
+}
+
 // Preview the switch of definitions to a catalog version and confirm it, or roll
 // a switch back. After a confirm each recorded switch shows its state; one
 // waiting for its definition to be idle offers "switch now", which ends the
@@ -90,11 +105,14 @@ export function WorkloadImageSwitchDialog({
   toVersion,
   definitionIds,
   rollback,
+  definitionName: givenName = '',
 }: WorkloadImageSwitchDialogProps) {
   const { showSuccess, showError } = useToast();
   const [rows, setRows] = useState<ImageSwitchPreview[] | null>(null);
   const [results, setResults] = useState<WorkloadImageSwitch[] | null>(null);
   const [busy, setBusy] = useState(false);
+  // The switch whose "switch now" awaits its confirmation.
+  const [forcing, setForcing] = useState('');
   const [error, setError] = useState('');
   const idsKey = definitionIds.join('\n');
 
@@ -151,6 +169,7 @@ export function WorkloadImageSwitchDialog({
   async function force(id: string) {
     setBusy(true);
     setError('');
+    setForcing('');
     try {
       const next = await api.forceWorkloadImageSwitch(id);
       setResults((cur) => (cur ?? []).map((r) => (r.id === id ? next : r)));
@@ -196,9 +215,7 @@ export function WorkloadImageSwitchDialog({
       <>
         <div>{r.ready_on_server ? t.workloadImageSwitchReady : t.workloadImageSwitchWaitsCopy}</div>
         <Typography variant="caption" color="text.secondary">
-          {r.live_sessions + r.live_instances > 0
-            ? t.workloadImageSwitchLive(r.live_sessions, r.live_instances)
-            : t.workloadImageSwitchNoLive}
+          {liveText(t, r)}
         </Typography>
       </>
     );
@@ -206,7 +223,7 @@ export function WorkloadImageSwitchDialog({
 
   const title = rollback ? t.workloadImageRollbackTitle : t.workloadImageSwitchTitle(name);
   const definitionName = (id: string) =>
-    (rows ?? []).find((r) => r.definition_id === id)?.definition_name || id;
+    (rows ?? []).find((r) => r.definition_id === id)?.definition_name || givenName;
 
   return (
     <Dialog
@@ -291,15 +308,33 @@ export function WorkloadImageSwitchDialog({
                     <TableCell>
                       {r.state === WAITING_IDLE && (
                         <>
-                          <Button
-                            size="small"
-                            color="warning"
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void force(r.id)}
-                          >
-                            {t.workloadImageSwitchForce}
-                          </Button>
+                          {forcing === r.id ? (
+                            <Stack direction="row" spacing={1}>
+                              <Button
+                                size="small"
+                                color="warning"
+                                variant="contained"
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void force(r.id)}
+                              >
+                                {t.workloadImageSwitchForceConfirm}
+                              </Button>
+                              <Button size="small" type="button" onClick={() => setForcing('')}>
+                                {t.cancel}
+                              </Button>
+                            </Stack>
+                          ) : (
+                            <Button
+                              size="small"
+                              color="warning"
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setForcing(r.id)}
+                            >
+                              {t.workloadImageSwitchForce}
+                            </Button>
+                          )}
                           <Typography variant="caption" color="text.secondary" component="div">
                             {t.workloadImageSwitchForceHint}
                           </Typography>

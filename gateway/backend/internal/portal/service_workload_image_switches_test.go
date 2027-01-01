@@ -174,17 +174,17 @@ func TestImageSwitchPreview(t *testing.T) {
 	}
 	want := []ImageSwitchPreviewDTO{
 		{
-			DefinitionID: "wlc_gen", DefinitionName: "Name wlc_gen", ServerID: x.wl1.ID, ServerName: x.wl1.Name,
+			DefinitionID: "wlc_gen", DefinitionName: "Name wlc_gen", WorkloadType: routing.WorkloadTypeGeneric, ServerID: x.wl1.ID, ServerName: x.wl1.Name,
 			FromImage: testImageRef("1"), FromVersion: "2.16.1", ToImage: testImageRef("9"), ToVersion: "2.17.0",
 			ReadyOnServer: true, LiveInstances: 1,
 		},
 		{
-			DefinitionID: "wlc_agent", DefinitionName: "Agent wlc_agent", ServerID: x.wl1.ID, ServerName: x.wl1.Name,
+			DefinitionID: "wlc_agent", DefinitionName: "Agent wlc_agent", WorkloadType: routing.WorkloadTypeAgent, ServerID: x.wl1.ID, ServerName: x.wl1.Name,
 			FromImage: testImageRef("1"), FromVersion: "2.16.1", ToImage: testImageRef("9"), ToVersion: "2.17.0",
 			ReadyOnServer: true, LiveSessions: 1,
 		},
 		{
-			DefinitionID: "wlc_two", DefinitionName: "Name wlc_two", ServerID: x.wl2.ID, ServerName: x.wl2.Name,
+			DefinitionID: "wlc_two", DefinitionName: "Name wlc_two", WorkloadType: routing.WorkloadTypeGeneric, ServerID: x.wl2.ID, ServerName: x.wl2.Name,
 			FromImage: testImageRef("1"), FromVersion: "2.16.1", ToImage: testImageRef("9"), ToVersion: "2.17.0",
 			WaitReason: ImageReasonNotReadyOnServer,
 		},

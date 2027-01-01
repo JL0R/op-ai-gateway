@@ -80,6 +80,11 @@ type WorkloadImageUserDTO struct {
 	WorkloadType string `json:"workload_type"`
 	ServerID     string `json:"server_id"`
 	ServerName   string `json:"server_name"`
+	// ImageAutoUpdate and LatestAppliedSwitch are the definition's, as in
+	// WorkloadContainerDTO; the detail view fills them, the catalog list
+	// does not show the rows.
+	ImageAutoUpdate     bool                       `json:"image_auto_update"`
+	LatestAppliedSwitch *WorkloadImageSwitchRefDTO `json:"latest_applied_switch,omitempty"`
 }
 
 // workloadImageCatalogStates are the package states a catalog version is
@@ -247,8 +252,27 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 	if err != nil {
 		return WorkloadImageDetailDTO{}, err
 	}
+	defs, err := s.imageManagedDefinitions(ctx, principal)
+	if err != nil {
+		return WorkloadImageDetailDTO{}, err
+	}
+	byID := make(map[string]routing.WorkloadContainer, len(defs))
+	for _, c := range defs {
+		byID[c.ID] = c
+	}
+	hints := s.newImageHintSource()
 	for _, v := range versions {
 		vdto := workloadImageVersionDTO(v, cat.serverNames)
+		for i := range vdto.UsedBy {
+			c, ok := byID[vdto.UsedBy[i].ContainerID]
+			if !ok {
+				continue
+			}
+			vdto.UsedBy[i].ImageAutoUpdate = c.ImageAutoUpdate
+			if vdto.UsedBy[i].LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
+				return WorkloadImageDetailDTO{}, err
+			}
+		}
 		vdto.Servers = imageMatrix(vdto.IndexDigest, servers, states, readable)
 		dto.Versions = append(dto.Versions, vdto)
 	}

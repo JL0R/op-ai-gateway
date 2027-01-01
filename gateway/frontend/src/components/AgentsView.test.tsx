@@ -50,6 +50,7 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
       {
         definition_id: 'ctr_1',
         definition_name: 'Codex',
+        workload_type: 'agent',
         server_id: 's',
         server_name: 'Host A',
         from_image: 'old',
@@ -191,7 +192,7 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
     );
     await screen.findByText('Manual');
     expect(screen.getAllByText(t.workloadImageNewVersionBadge('2.0'))).toHaveLength(1);
-    fireEvent.click(screen.getByRole('button', { name: t.workloadImageSwitchAction }));
+    fireEvent.click(screen.getByRole('button', { name: `${t.workloadImageSwitchAction}: Manual` }));
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     await waitFor(() =>
       expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({

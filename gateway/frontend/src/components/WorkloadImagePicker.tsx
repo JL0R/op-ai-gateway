@@ -56,7 +56,11 @@ export function WorkloadImagePicker({
 
   function pickImage(next: string) {
     setPicked(next);
-    if (next === '') return;
+    // "Own reference" empties the field for a typed registry reference.
+    if (next === '') {
+      onPick('');
+      return;
+    }
     const latest = latestChoiceVersion(choices.find((c) => c.name === next));
     if (latest) onPick(latest.reference);
   }

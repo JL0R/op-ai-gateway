@@ -67,6 +67,7 @@ const DETAIL: WorkloadImageDetail = {
           workload_type: 'generic',
           server_id: 'w1',
           server_name: 'Docker host',
+          image_auto_update: false,
         },
       ],
       servers: [
@@ -115,6 +116,7 @@ const DETAIL: WorkloadImageDetail = {
           workload_type: 'generic',
           server_id: 'w1',
           server_name: 'Docker host',
+          image_auto_update: false,
         },
         {
           container_id: 'c3',
@@ -122,6 +124,15 @@ const DETAIL: WorkloadImageDetail = {
           workload_type: 'generic',
           server_id: 'w1',
           server_name: 'Docker host',
+          image_auto_update: true,
+          latest_applied_switch: {
+            id: 'sw9',
+            mode: 'auto',
+            from_version: '20261101-0900',
+            to_version: '20261201-0900',
+            from_image: 'a',
+            to_image: 'b',
+          },
         },
       ],
       servers: [
@@ -154,25 +165,11 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
       listStorageJobs: vi.fn(async () => []),
       listWorkloadServers: vi.fn(async () => ({ data: [] })),
       rolloutWorkloadImage: vi.fn(async () => []),
-      listWorkloadContainers: vi.fn(async () => [
-        { id: 'c2', image_auto_update: false },
-        {
-          id: 'c3',
-          image_auto_update: true,
-          latest_applied_switch: {
-            id: 'sw9',
-            mode: 'auto',
-            from_version: '20261101-0900',
-            to_version: '20261201-0900',
-            from_image: 'a',
-            to_image: 'b',
-          },
-        },
-      ]),
       previewWorkloadImageSwitch: vi.fn(async () => [
         {
           definition_id: 'c2',
           definition_name: 'Backend',
+          workload_type: 'generic',
           server_id: 'w1',
           server_name: 'Docker host',
           from_image: 'a',
@@ -264,7 +261,9 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
       expect(within(older).getByText(t.workloadImageAutoUpdateOff)).toBeInTheDocument(),
     );
     expect(within(older).getByText(t.workloadImageAutoUpdateOn)).toBeInTheDocument();
-    fireEvent.click(within(older).getAllByRole('button', { name: t.workloadImageSwitchAction })[0]);
+    fireEvent.click(
+      within(older).getByRole('button', { name: `${t.workloadImageSwitchAction}: Backend` }),
+    );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
     await waitFor(() =>
       expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
@@ -280,7 +279,9 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
     const older = await screen.findByRole('article', { name: '20261201-0900' });
     fireEvent.click(
-      await within(older).findByRole('button', { name: t.workloadImageRollbackAction }),
+      await within(older).findByRole('button', {
+        name: `${t.workloadImageRollbackAction}: Worker job`,
+      }),
     );
     fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRollbackConfirm }));
     await waitFor(() => expect(api.rollbackWorkloadImageSwitch).toHaveBeenCalledWith('sw9'));

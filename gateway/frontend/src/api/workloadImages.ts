@@ -42,6 +42,8 @@ export interface WorkloadImageUser {
   workload_type: string;
   server_id: string;
   server_name: string;
+  image_auto_update: boolean;
+  latest_applied_switch?: WorkloadImageSwitchRef;
 }
 
 // The state of a version on one workload server (the matrix cell).
@@ -165,6 +167,9 @@ export interface ImageSwitchRequest {
 export interface ImageSwitchPreview {
   definition_id: string;
   definition_name: string;
+  // generic, mcp or agent: an agent definition waits for idle, any other ends
+  // its live instances when the switch applies.
+  workload_type: string;
   server_id: string;
   server_name: string;
   from_image: string;

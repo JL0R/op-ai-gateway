@@ -64,6 +64,7 @@ export function WorkloadImageEditorSection({
   fields,
   definitionId,
   savedImage,
+  definitionName,
   onSwitched,
 }: Readonly<{
   t: Translation;
@@ -80,6 +81,8 @@ export function WorkloadImageEditorSection({
   definitionId: string;
   // The saved definition's image: the move is offered while the field still shows it.
   savedImage: string;
+  // The saved definition's name, for the rollback result and the buttons' labels.
+  definitionName: string;
   onSwitched: () => void;
 }>) {
   const [open, setOpen] = useState<Open>(null);
@@ -121,6 +124,7 @@ export function WorkloadImageEditorSection({
               size="small"
               variant="outlined"
               type="button"
+              aria-label={`${t.workloadImageMoveAction(move.name)}: ${definitionName}`}
               onClick={() =>
                 setOpen({ kind: 'move', name: move.name, version: move.latest_version })
               }
@@ -133,6 +137,7 @@ export function WorkloadImageEditorSection({
               size="small"
               variant="outlined"
               type="button"
+              aria-label={`${t.workloadImageRollbackAction}: ${definitionName}`}
               onClick={() => setOpen({ kind: 'rollback' })}
             >
               {t.workloadImageRollbackAction}
@@ -156,6 +161,7 @@ export function WorkloadImageEditorSection({
           toVersion={open.kind === 'move' ? open.version : ''}
           definitionIds={[definitionId]}
           rollback={open.kind === 'rollback' ? last : undefined}
+          definitionName={definitionName}
         />
       )}
     </Box>
@@ -168,10 +174,12 @@ export function WorkloadImageEditorSection({
 export function WorkloadImageHintBadge({
   t,
   fields,
+  definitionName,
   onSwitch,
 }: Readonly<{
   t: Translation;
   fields: WorkloadImageFields;
+  definitionName: string;
   onSwitch: () => void;
 }>) {
   const hint = fields.image_update;
@@ -187,7 +195,12 @@ export function WorkloadImageHintBadge({
           hint.ready_on_server ? '' : `. ${t.workloadImageNewVersionNotReady}`
         }`}
       />
-      <Button size="small" type="button" onClick={onSwitch}>
+      <Button
+        size="small"
+        type="button"
+        aria-label={`${t.workloadImageSwitchAction}: ${definitionName}`}
+        onClick={onSwitch}
+      >
         {t.workloadImageSwitchAction}
       </Button>
     </Stack>

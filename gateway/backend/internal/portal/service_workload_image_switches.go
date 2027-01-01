@@ -69,17 +69,20 @@ type ImageSwitchRequest struct {
 type ImageSwitchPreviewDTO struct {
 	DefinitionID   string `json:"definition_id"`
 	DefinitionName string `json:"definition_name"`
-	ServerID       string `json:"server_id"`
-	ServerName     string `json:"server_name"`
-	FromImage      string `json:"from_image"`
-	FromVersion    string `json:"from_version"`
-	ToImage        string `json:"to_image"`
-	ToVersion      string `json:"to_version"`
-	ReadyOnServer  bool   `json:"ready_on_server"`
-	WaitReason     string `json:"wait_reason,omitempty"`
-	LiveSessions   int    `json:"live_sessions"`
-	LiveInstances  int    `json:"live_instances"`
-	Refusal        string `json:"refusal,omitempty"`
+	// WorkloadType is the definition's type: an agent definition waits for
+	// idle, any other ends its live instances when the switch applies.
+	WorkloadType  string `json:"workload_type"`
+	ServerID      string `json:"server_id"`
+	ServerName    string `json:"server_name"`
+	FromImage     string `json:"from_image"`
+	FromVersion   string `json:"from_version"`
+	ToImage       string `json:"to_image"`
+	ToVersion     string `json:"to_version"`
+	ReadyOnServer bool   `json:"ready_on_server"`
+	WaitReason    string `json:"wait_reason,omitempty"`
+	LiveSessions  int    `json:"live_sessions"`
+	LiveInstances int    `json:"live_instances"`
+	Refusal       string `json:"refusal,omitempty"`
 }
 
 // WorkloadImageSwitchDTO is one recorded switch with the catalog versions of
@@ -341,7 +344,7 @@ func (s *Service) previewImageSwitchRows(ctx context.Context, plan *imageSwitchP
 		row := &plan.rows[i]
 		c, srv := row.c, servers[row.c.ServerID]
 		p := ImageSwitchPreviewDTO{
-			DefinitionID: c.ID, DefinitionName: c.Name, ServerID: srv.ID, ServerName: srv.Name,
+			DefinitionID: c.ID, DefinitionName: c.Name, WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), ServerID: srv.ID, ServerName: srv.Name,
 			FromImage: c.Image, FromVersion: imageVersionLabel(plan.versions, c.Image),
 			ToImage: plan.target.ref, ToVersion: plan.target.version,
 			ReadyOnServer: states[imageServerKey{IndexDigest: plan.target.digest, ServerID: srv.ID}].State == WorkloadImageStateReady,
