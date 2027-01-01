@@ -714,7 +714,8 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 
 // validateImageSpec checks an image copy beyond the manifest: its image
 // fields (one accepted platform, the same as the package's; a valid image
-// name, version segment and digests), no category, variant, shared or
+// name, version segment and digests; a size within the image limit), no
+// category, variant, shared or
 // dependency fields, a native target, and a manifest of layout files only
 // (oci-layout, index.json, blobs/sha256/<hex> whose SHA-256 is its name) that
 // holds the layout files and the blobs of the index, the manifest and the
@@ -733,8 +734,12 @@ func validateImageSpec(spec transfer.CopyJob) error {
 		return bad("image copy with category, variant or shared package fields")
 	case spec.Target != "" && spec.Target != TargetNative:
 		return bad("image copy into a WSL target")
-	case img.Bytes < 0:
-		return bad("negative image size")
+	case img.IndexDigest == img.ManifestDigest || img.IndexDigest == img.ConfigDigest || img.ManifestDigest == img.ConfigDigest:
+		return bad("image copy whose index, manifest and config are not distinct")
+	case img.Bytes < 0 || img.Bytes > ociimage.DefaultLimits.MaxTotalBytes:
+		// Bounded by the image limit, so the reservation (twice the bytes
+		// on top of the pulled ones) never overflows.
+		return bad("image size out of range")
 	}
 	rels := make(map[string]bool, len(p.Files))
 	for _, f := range p.Files {

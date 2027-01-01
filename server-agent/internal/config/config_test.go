@@ -3611,3 +3611,50 @@ func TestWorkloadImageDirMustStayApart(t *testing.T) {
 		t.Errorf("relative image dir: err = %v, want one naming workload_image_dir", err)
 	}
 }
+
+// TestDerivedWorkloadImageDirConflictDisablesImages: an agent that upgrades
+// with a Docker or QEMU opt-in never fails to start because of the derived
+// image root. When it collides with a directory the agent already uses,
+// images stay off (ImagesConfigured false) with one warning that names the
+// conflicting setting and no path. The same dir set explicitly fails
+// startup.
+func TestDerivedWorkloadImageDirConflictDisablesImages(t *testing.T) {
+	cases := []struct{ name, body, key string }{
+		{"vm dir equal", `"workload_allow_qemu":true,"workload_vm_dir":"/var/lib/op-agent/images"`, "workload_vm_dir"},
+		{"install dir nested", `"workload_allow_docker":true,"install_binaries_dir":"/var/lib/op-agent/images/bin"`, "install_binaries_dir"},
+		{"areas dir equal", `"workload_allow_docker":true,"workload_areas_dir":"/var/lib/op-agent/images"`, "workload_areas_dir"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureWarn(t)
+			cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json",`+c.body+`}`, nil)
+			if err != nil {
+				t.Fatalf("Load refused the derived conflict: %v", err)
+			}
+			if cfg.ImagesConfigured() || cfg.WorkloadImageDir != "" {
+				t.Fatalf("WorkloadImageDir = %q, want images off", cfg.WorkloadImageDir)
+			}
+			for _, d := range cfg.DiskDirs() {
+				if d.Kind == "workload_images" {
+					t.Fatalf("DiskDirs() lists workload_images with images off: %v", cfg.DiskDirs())
+				}
+			}
+			out := buf.String()
+			if warnLineCount(buf) != 1 || !strings.Contains(out, "workload_image_dir") || !strings.Contains(out, c.key) ||
+				strings.Contains(out, "/var/lib") {
+				t.Fatalf("warnings = %q, want one naming workload_image_dir and %s without a path", out, c.key)
+			}
+			// Explicitly configured, the same directory fails startup.
+			_, err = loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_image_dir":"/var/lib/op-agent/images",`+c.body+`}`, nil)
+			if err == nil || !strings.Contains(err.Error(), "workload_image_dir") {
+				t.Fatalf("explicit dir: err = %v, want a startup error naming workload_image_dir", err)
+			}
+		})
+	}
+	// Without a conflict the derived dir stays on and nothing is logged.
+	buf := captureWarn(t)
+	cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_allow_docker":true}`, nil)
+	if err != nil || !cfg.ImagesConfigured() || warnLineCount(buf) != 0 {
+		t.Fatalf("no conflict: %q, %v, warnings %q", cfg.WorkloadImageDir, err, buf.String())
+	}
+}

@@ -404,9 +404,10 @@ func (in *Installer) admitNative(st *jobState, j *copyJob, spec transfer.CopyJob
 //
 // A committed image record of this very job at that path (the agent stopped
 // between the commit and the end of the hand-over) admits the job without a
-// pull or a reservation: the worker hands the record over again and reports
-// done only once that returned (handOver). The ledger alone never makes an
-// image job done.
+// pull: it reserves only the unpacked estimate for the import
+// (install.no_space removes the image again), the worker hands the record
+// over again and reports done only once that returned (handOver). The ledger
+// alone never makes an image job done.
 func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob) *jobState {
 	fail := func(err error) *jobState { return in.finishAdmit(st, failedReport(st.id, err)) }
 	if check := in.opts.ImageCheck; check != nil {
@@ -428,6 +429,13 @@ func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob)
 	if rec, ok := in.opts.Ledger.Committed(spec.JobID); ok && rec.Kind == pkgfmt.KindImage && rec.Path == abs && rec.Target == "" {
 		j.imageRec = &rec
 		j.progress.BytesTotal = recordBytes(rec)
+		// The import still needs Docker's unpacked estimate, which the first
+		// run holds through its hand-over (runJob). A refusal removes the
+		// image: no later run would hand it over.
+		if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
+			in.removeImageLogged(spec.JobID)
+			return fail(err)
+		}
 	} else {
 		if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
 			return in.finishAdmit(st, r)
@@ -518,7 +526,7 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, dir string, unpacked 
 	if in.reservations == nil {
 		return nil
 	}
-	key := "copy:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
+	key := reservationKey(st)
 	total := j.plannedBytes()
 	need := max(total-j.stagedBytes(), 0) + unpacked
 	// The check adds one SafetyMargin (matching the gateway's pre-check);
@@ -530,6 +538,28 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, dir string, unpacked 
 	st.resKey = key
 	j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+unpacked)) }
 	return nil
+}
+
+// reserveImport reserves n bytes on dir for a resumed image hand-over (the
+// import's unpacked estimate; nothing is pulled) and holds them padded until
+// the job ends, as a first run holds them through its hand-over. Without
+// reservations it does nothing.
+func (in *Installer) reserveImport(st *jobState, dir string, n int64) error {
+	if in.reservations == nil {
+		return nil
+	}
+	key := reservationKey(st)
+	if err := in.reservations.Reserve(key, dir, n); err != nil {
+		return spaceError(err)
+	}
+	in.reservations.Update(key, padded(n))
+	st.resKey = key
+	return nil
+}
+
+// reservationKey is the space reservation key of one admission of a job.
+func reservationKey(st *jobState) string {
+	return "copy:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
 }
 
 // committedResult is the done report of a job whose package the ledger

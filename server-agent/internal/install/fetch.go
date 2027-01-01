@@ -146,8 +146,10 @@ func (j *copyJob) pull(ctx context.Context) error {
 }
 
 // pullImage pulls an image copy's files: only its platform's. First the
-// layout files and the index and manifest blobs; then the staged manifest is
-// read (ociimage.ParseManifestBlobs) and its config and layers are pulled. A
+// layout files and the index blob, which must list the copy's
+// ManifestDigest for its platform (checkIndex: the gateway's digest is not
+// taken on trust); then the manifest blob; then the staged manifest is read
+// (ociimage.ParseManifestBlobs) and its config and layers are pulled. A
 // config other than the copy's ConfigDigest, or a config or layer whose size
 // is not the manifest's, is image.manifest_invalid; a layer the package does
 // not hold is image.blob_missing. Every other file of the package (another
@@ -159,15 +161,13 @@ func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
 	for i, f := range j.spec.Package.Files {
 		byRel[f.RelPath] = i
 	}
-	// validateImageSpec made sure these four are files of the package. Each
-	// file is pulled once, whatever names it twice.
-	seen := map[int]bool{}
-	var head []int
-	for _, rel := range []string{imageLayoutFile, imageIndexFile, blobRel(img.IndexDigest), blobRel(img.ManifestDigest)} {
-		if i := byRel[rel]; !seen[i] {
-			seen[i] = true
-			head = append(head, i)
-		}
+	// validateImageSpec made sure these four are distinct files of the
+	// package.
+	head := []int{byRel[imageLayoutFile], byRel[imageIndexFile], byRel[blobRel(img.IndexDigest)]}
+	manifest := []int{byRel[blobRel(img.ManifestDigest)]}
+	seen := map[int]bool{manifest[0]: true}
+	for _, i := range head {
+		seen[i] = true
 	}
 	var before int64
 	pull := func(idx []int) error {
@@ -185,11 +185,17 @@ func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
 	if err := pull(head); err != nil {
 		return err
 	}
+	if err := j.checkIndex(byRel[blobRel(img.IndexDigest)]); err != nil {
+		return err
+	}
+	if err := pull(manifest); err != nil {
+		return err
+	}
 	tail, err := j.platformBlobs(byRel, seen)
 	if err != nil {
 		return err
 	}
-	set := slices.Concat(head, tail)
+	set := slices.Concat(head, manifest, tail)
 	var total int64
 	for _, i := range set {
 		total += j.spec.Package.Files[i].Size
@@ -202,6 +208,36 @@ func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
 	}
 	j.pullSet = set
 	return nil
+}
+
+// checkIndex reads the staged index blob (manifest index i) and requires its
+// entry for the copy's platform to be the copy's ManifestDigest:
+// image.manifest_invalid when it names another manifest or lists no entry
+// for the platform, or when the index cannot be parsed.
+func (j *copyJob) checkIndex(i int) error {
+	img := j.spec.Image
+	raw, err := j.readStaged(i, ociimage.DefaultLimits.MaxDocBytes)
+	if err != nil {
+		return err
+	}
+	var idx struct {
+		Manifests []ociimage.Descriptor `json:"manifests"`
+	}
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return &Error{Code: ociimage.CodeManifestInvalid, Err: errors.New("the image index could not be parsed")}
+	}
+	for _, d := range idx.Manifests {
+		if d.Platform == nil {
+			continue
+		}
+		if p, ok := ociimage.NormalizePlatform(*d.Platform); ok && p.String() == img.Platform {
+			if d.Digest != img.ManifestDigest {
+				return &Error{Code: ociimage.CodeManifestInvalid, Err: errors.New("the index names another manifest for the platform")}
+			}
+			return nil
+		}
+	}
+	return &Error{Code: ociimage.CodeManifestInvalid, Err: errors.New("the index lists no manifest for the platform")}
 }
 
 // platformBlobs reads the staged manifest blob and returns the manifest
@@ -245,7 +281,7 @@ func (j *copyJob) platformBlobs(byRel map[string]int, seen map[int]bool) ([]int,
 // at most limit bytes (a larger file is image.too_large).
 func (j *copyJob) readStaged(i int, limit int64) ([]byte, error) {
 	if j.spec.Package.Files[i].Size > limit {
-		return nil, &Error{Code: ociimage.CodeTooLarge, Err: errors.New("the manifest is larger than allowed")}
+		return nil, &Error{Code: ociimage.CodeTooLarge, Err: errors.New("an image document is larger than allowed")}
 	}
 	f, err := j.root.Open(j.stagedRel(i))
 	if err != nil {

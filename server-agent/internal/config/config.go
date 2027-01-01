@@ -997,6 +997,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	if cfg.WorkloadImageDir == "" && (cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU) {
 		cfg.WorkloadImageDir = filepath.Join(filepath.Dir(cfg.RuntimeCachePath), DefaultWorkloadImageDirName)
 		cfg.workloadImageDirDerived = true
+		// An agent that upgrades with a Docker or QEMU opt-in must still
+		// start when the derived image root collides with a directory it
+		// already uses: images stay off, with one warning. Only an
+		// explicit workload_image_dir fails startup (Validate).
+		if err := cfg.imageDirConflict(); err != nil {
+			slog.Warn("workload images are off: the default workload_image_dir cannot be used; set workload_image_dir to enable image copies", "reason", err.Error())
+			cfg.WorkloadImageDir, cfg.workloadImageDirDerived = "", false
+		}
 	}
 	// Absent values were defaulted above, so a zero here was set explicitly
 	// (file or env) and is refused whatever the role state.
@@ -1884,20 +1892,7 @@ func (c Config) DiskDirs() []DiskDir {
 // like an install dir's) in a <name>/<version> layout that would collide with
 // a binary's, so it must not equal or nest with any other managed dir.
 func (c Config) validateDirOverlap() error {
-	type dir struct{ key, value, role string }
-	dirs := []dir{
-		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
-		{"storage_models_dir", c.StorageModelsDir, "storage"},
-		{"storage_areas_dir", c.StorageAreasDir, "areas"},
-		{"workload_areas_dir", c.WorkloadAreasDir, "workload_areas"},
-		{"install_binaries_dir", c.InstallBinariesDir, "install"},
-		{"install_models_dir", c.InstallModelsDir, "install"},
-		{"mirror_dir", c.MirrorDir, "mirror"},
-		{"workload_image_dir", c.WorkloadImageDir, "workload_images"},
-	}
-	if c.WorkloadAllowQEMU {
-		dirs = append(dirs, dir{"workload_vm_dir", c.WorkloadVMDir, "workload_vm"})
-	}
+	dirs := c.managedDirs()
 	for i := 0; i < len(dirs); i++ {
 		for k := i + 1; k < len(dirs); k++ {
 			a, b := dirs[i], dirs[k]
@@ -1914,6 +1909,56 @@ func (c Config) validateDirOverlap() error {
 				return fmt.Errorf("%s (%q) and %s (%q) must not be nested in each other: storage, install and mirror directories must not overlap", a.key, a.value, b.key, b.value)
 			}
 		}
+	}
+	return nil
+}
+
+// managedDir is one managed directory setting: its key, value and role (see
+// validateDirOverlap).
+type managedDir struct{ key, value, role string }
+
+// managedDirs lists the managed directory settings validateDirOverlap keeps
+// apart (the VM dir only with workload_allow_qemu).
+func (c Config) managedDirs() []managedDir {
+	dirs := []managedDir{
+		{"storage_binaries_dir", c.StorageBinariesDir, "storage"},
+		{"storage_models_dir", c.StorageModelsDir, "storage"},
+		{"storage_areas_dir", c.StorageAreasDir, "areas"},
+		{"workload_areas_dir", c.WorkloadAreasDir, "workload_areas"},
+		{"install_binaries_dir", c.InstallBinariesDir, "install"},
+		{"install_models_dir", c.InstallModelsDir, "install"},
+		{"mirror_dir", c.MirrorDir, "mirror"},
+		{"workload_image_dir", c.WorkloadImageDir, "workload_images"},
+	}
+	if c.WorkloadAllowQEMU {
+		dirs = append(dirs, managedDir{"workload_vm_dir", c.WorkloadVMDir, "workload_vm"})
+	}
+	return dirs
+}
+
+// imageDirConflict reports why the image root cannot be used, naming the
+// settings involved and never a path: a relative value, a value equal to or
+// nested with another managed directory, or one that would hold the install
+// ledger. nil when it can be used, or when none is set.
+func (c Config) imageDirConflict() error {
+	if c.WorkloadImageDir == "" {
+		return nil
+	}
+	if !filepath.IsAbs(c.WorkloadImageDir) {
+		return errors.New("workload_image_dir is not an absolute path")
+	}
+	img := normalizeDir(c.WorkloadImageDir)
+	for _, d := range c.managedDirs() {
+		if d.key == "workload_image_dir" || d.value == "" {
+			continue
+		}
+		o := normalizeDir(d.value)
+		if o == img || dirWithin(o, img) || dirWithin(img, o) {
+			return fmt.Errorf("workload_image_dir and %s overlap", d.key)
+		}
+	}
+	if c.RuntimeCachePath != "" && dirWithin(normalizeDir(c.InstallLedgerPath()), img) {
+		return errors.New("workload_image_dir would hold the install ledger (runtime_cache lies inside it)")
 	}
 	return nil
 }
