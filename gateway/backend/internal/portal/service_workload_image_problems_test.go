@@ -151,11 +151,11 @@ func TestProblemsListsEveryKind(t *testing.T) {
 		},
 		{
 			Kind: ProblemKindAutoRollback, Severity: ProblemSeverityProblem, Code: "crashed", ServerID: wl2, ServerName: x.wl2.Name,
-			Image: testImageName, Version: "2.17.0", DefinitionID: "wlc_rb", SwitchID: "wis_rb", Actions: dismiss, Since: now.Add(-10 * time.Minute),
+			Image: testImageName, Version: "2.17.0", DefinitionID: "wlc_rb", DefinitionName: "Name wlc_rb", SwitchID: "wis_rb", Actions: dismiss, Since: now.Add(-10 * time.Minute),
 		},
 		{
 			Kind: ProblemKindWaitingIdle, Severity: ProblemSeverityProblem, Code: CodeImageSwitchWaitingIdle, ServerID: wl2, ServerName: x.wl2.Name,
-			Image: testImageName, Version: "2.17.0", DefinitionID: "wlc_wait", SwitchID: "wis_wait", Actions: switchNow, Since: now.Add(-25 * time.Hour),
+			Image: testImageName, Version: "2.17.0", DefinitionID: "wlc_wait", DefinitionName: "Name wlc_wait", SwitchID: "wis_wait", Actions: switchNow, Since: now.Add(-25 * time.Hour),
 		},
 		{
 			Kind: ProblemKindPredictedRefusal, Severity: ProblemSeverityProblem, Code: ImageReasonNotAllowed, ServerID: wl1, ServerName: x.wl1.Name,
@@ -164,7 +164,8 @@ func TestProblemsListsEveryKind(t *testing.T) {
 		},
 		{
 			Kind: ProblemKindOldVersion, Severity: ProblemSeverityInfo, Code: CodeImageNewerVersionAvailable, ServerID: wl1, ServerName: x.wl1.Name,
-			Image: testImageName, Version: "2.16.1", DefinitionID: "wlc_old", Actions: dismiss, Since: now.Add(time.Hour),
+			Image: testImageName, Version: "2.16.1", DefinitionID: "wlc_old", DefinitionName: "Name wlc_old", LatestVersion: "2.17.0",
+			Actions: []string{ProblemActionSwitch, ProblemActionDismiss}, Since: now.Add(time.Hour),
 		},
 	}
 	if len(list) != len(want) {
@@ -800,5 +801,30 @@ func TestProblemsListBlockedSwitches(t *testing.T) {
 		if p.Kind == ProblemKindSwitchBlocked && p.ServerID == wl3 {
 			t.Fatalf("a switch whose copy runs is listed: %+v", p)
 		}
+	}
+}
+
+// TestProblemsOldVersionOffersSwitch: an old_version row names its
+// definition and the latest version, and offers the switch action only to a
+// caller who may switch the definition's image (final review D-I5).
+func TestProblemsOldVersionOffersSwitch(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl1 := x.wl1.ID
+	x.definition(t, "wlc_old", wl1, testImageRef("1"))
+	other := "usr_other"
+	x.agentDefinition(t, "wlc_personal", wl1, testImageRef("1"), &other)
+	rows := map[string]WorkloadImageProblemDTO{}
+	for _, p := range x.problems(t, x.owner) {
+		if p.Kind == ProblemKindOldVersion {
+			rows[p.DefinitionID] = p
+		}
+	}
+	old, personal := rows["wlc_old"], rows["wlc_personal"]
+	if old.DefinitionName != "Name wlc_old" || old.LatestVersion != "2.17.0" ||
+		!slices.Equal(old.Actions, []string{ProblemActionSwitch, ProblemActionDismiss}) {
+		t.Fatalf("owner's old_version row = %+v", old)
+	}
+	if personal.DefinitionName != "Agent wlc_personal" || !slices.Equal(personal.Actions, []string{ProblemActionDismiss}) {
+		t.Fatalf("someone else's template = %+v", personal)
 	}
 }

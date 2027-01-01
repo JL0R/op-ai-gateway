@@ -54,10 +54,13 @@ const (
 )
 
 // Actions a workload image problem offers. switch_now is the switch's force
-// route (ForceWorkloadImageSwitch); retry and dismiss are the problem's own.
+// route (ForceWorkloadImageSwitch); switch opens the switch of the
+// definition to LatestVersion (the switch preview and apply routes); retry
+// and dismiss are the problem's own.
 const (
 	ProblemActionRetry     = "retry"
 	ProblemActionSwitchNow = "switch_now"
+	ProblemActionSwitch    = "switch"
 	ProblemActionDismiss   = "dismiss"
 )
 
@@ -93,9 +96,11 @@ var (
 // id the job, switch, definition or build it comes from, so a problem that
 // recurs after a dismissal has a new key. Remedy is a fixed text; Since is
 // when the state began (zero when unknown). Actions are those of retry,
-// switch_now and dismiss the caller may run, never nil. RetryAt is, on an
-// import_failed row whose image backs off, when the next automatic attempt
-// is due.
+// switch_now, switch and dismiss the caller may run, never nil. RetryAt is,
+// on an import_failed row whose image backs off, when the next automatic
+// attempt is due. DefinitionName is the name of the definition a switch or
+// definition row is about ("" when it is gone); LatestVersion is, on an
+// old_version row, the version the switch action goes to.
 type WorkloadImageProblemDTO struct {
 	Key          string     `json:"key"`
 	Kind         string     `json:"kind"`
@@ -106,6 +111,11 @@ type WorkloadImageProblemDTO struct {
 	Image        string     `json:"image,omitempty"`
 	Version      string     `json:"version,omitempty"`
 	DefinitionID string     `json:"definition_id,omitempty"`
+	// DefinitionName is the definition's name on a switch or definition row.
+	DefinitionName string `json:"definition_name,omitempty"`
+	// LatestVersion is, on an old_version row, the latest version of the
+	// image, which the switch action goes to.
+	LatestVersion string `json:"latest_version,omitempty"`
 	JobID        string     `json:"job_id,omitempty"`
 	SwitchID     string     `json:"switch_id,omitempty"`
 	Remedy       string     `json:"remedy"`
@@ -305,6 +315,24 @@ type imageProblemList struct {
 	desire   *imageDesire
 	inputs   map[[2]string]imagePlanInput
 	out      []imageProblem
+	// defs are the definitions by id, read once (definitions).
+	defs map[string]routing.WorkloadContainer
+}
+
+// definitions are every definition by id, read once per list.
+func (l *imageProblemList) definitions(ctx context.Context) (map[string]routing.WorkloadContainer, error) {
+	if l.defs != nil {
+		return l.defs, nil
+	}
+	list, err := l.s.routes.WorkloadContainers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	l.defs = make(map[string]routing.WorkloadContainer, len(list))
+	for _, c := range list {
+		l.defs[c.ID] = c
+	}
+	return l.defs, nil
 }
 
 // add adds p, filling its server name, severity, remedy and key.
@@ -422,7 +450,8 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 //     refusing the latest version on a server whose definitions run an
 //     older one; dismiss;
 //   - old_version (info): a definition with auto-update off on a version
-//     older than the latest; dismiss.
+//     older than the latest, with that latest version; switch (for whoever
+//     may switch the definition's image) and dismiss.
 //
 // A server's problem is visible with the workload right on the server or
 // the storage catalog read right on the storage server its copy came from; a
@@ -431,9 +460,10 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 // right on an image storage server, no_image_storage the read right on any
 // storage server (WorkloadImageImports). A row offers only the actions the
 // caller may run: retry of an import needs the manage right on its storage
-// server, retry of a copy the workload right on its server, switch_now the
-// right to switch the definition's image (authorizeImageDefinitionIn);
-// dismiss is for whoever sees the row.
+// server, retry of a copy the workload right on its server, switch_now and
+// switch the right to switch the definition's image
+// (authorizeImageDefinitionIn); dismiss is for whoever sees the row. A
+// switch or definition row carries the definition's name.
 func (s *Service) WorkloadImageProblems(ctx context.Context, principal auth.Token) ([]WorkloadImageProblemDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return nil, err
@@ -721,11 +751,12 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 			return err
 		}
 	}
-	defs, err := l.s.routes.WorkloadContainers(ctx)
+	defs, err := l.definitions(ctx)
 	if err != nil {
 		return err
 	}
-	for _, c := range defs {
+	for _, id := range slices.Sorted(maps.Keys(defs)) {
+		c := defs[id]
 		if _, _, catalog := routing.ParseImageReference(c.Image); !catalog {
 			continue
 		}
@@ -774,10 +805,14 @@ func (l *imageProblemList) addSwitchProblem(ctx context.Context, sw routing.Work
 	if ok, err := l.rights.definition(ctx, sw.ContainerID, sw.ServerID); err != nil || !ok {
 		return err
 	}
+	defs, err := l.definitions(ctx)
+	if err != nil {
+		return err
+	}
 	_, digest, _ := routing.ParseImageReference(sw.ToImage)
 	l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 		Kind: kind, Code: code, ServerID: sw.ServerID, Image: sw.ImageName, Version: imageVersionLabel(l.versions, sw.ToImage),
-		DefinitionID: sw.ContainerID, SwitchID: sw.ID, Since: sw.UpdatedAt, Actions: actions,
+		DefinitionID: sw.ContainerID, DefinitionName: defs[sw.ContainerID].Name, SwitchID: sw.ID, Since: sw.UpdatedAt, Actions: actions,
 	}, digest: digest}, digest, sw.ID)
 	return nil
 }
@@ -815,11 +850,12 @@ func (l *imageProblemList) addDefinitionProblems(ctx context.Context) error {
 			Remedy: plan.remedy, Since: l.latestSince(t.name), Actions: []string{ProblemActionDismiss},
 		}, digest: t.digest}, t.digest, "")
 	}
-	defs, err := l.s.routes.WorkloadContainers(ctx)
+	defs, err := l.definitions(ctx)
 	if err != nil {
 		return err
 	}
-	for _, c := range defs {
+	for _, id := range slices.Sorted(maps.Keys(defs)) {
+		c := defs[id]
 		if c.ImageAutoUpdate {
 			continue
 		}
@@ -837,10 +873,17 @@ func (l *imageProblemList) addDefinitionProblems(ctx context.Context) error {
 			}
 			continue
 		}
+		actions := []string{ProblemActionDismiss}
+		if ok, err := l.rights.switchRight(ctx, c.ID); err != nil {
+			return err
+		} else if ok {
+			actions = []string{ProblemActionSwitch, ProblemActionDismiss}
+		}
 		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 			Kind: ProblemKindOldVersion, Severity: ProblemSeverityInfo, Code: CodeImageNewerVersionAvailable, ServerID: c.ServerID,
-			Image: name, Version: imageVersionLabel(l.versions, c.Image), DefinitionID: c.ID, Since: l.latestSince(name),
-			Actions: []string{ProblemActionDismiss},
+			Image: name, Version: imageVersionLabel(l.versions, c.Image), DefinitionID: c.ID, DefinitionName: c.Name,
+			LatestVersion: imageVersionLabel(l.versions, routing.ImageReference(name, latest)), Since: l.latestSince(name),
+			Actions: actions,
 		}, digest: latest}, latest, c.ID)
 	}
 	return nil
