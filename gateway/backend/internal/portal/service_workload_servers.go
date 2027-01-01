@@ -192,6 +192,23 @@ func parseWorkloadInstances(raw json.RawMessage) []WorkloadInstanceStatus {
 	return out
 }
 
+// WorkloadInstancesRunning is the number of a container's instances that are
+// active: pulling, starting or running. Stopping, stopped, crashed and backoff
+// instances do not count. A nil status (not reported) has none.
+func WorkloadInstancesRunning(st *WorkloadContainerStatus) int {
+	if st == nil {
+		return 0
+	}
+	n := 0
+	for _, in := range st.Instances {
+		switch in.State {
+		case "pulling", "starting", "running":
+			n++
+		}
+	}
+	return n
+}
+
 // parseWorkloadContainer validates one entry; false drops it.
 func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool) {
 	var w workloadContainerWire

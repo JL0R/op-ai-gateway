@@ -533,3 +533,28 @@ func TestParseWorkloadContainerIgnoresIsolationEcho(t *testing.T) {
 		t.Fatalf("caps = %+v, ok=%v, want every entry kept", caps, ok)
 	}
 }
+
+func TestWorkloadInstancesRunning(t *testing.T) {
+	inst := func(states ...string) *WorkloadContainerStatus {
+		st := &WorkloadContainerStatus{}
+		for _, s := range states {
+			st.Instances = append(st.Instances, WorkloadInstanceStatus{State: s})
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name string
+		st   *WorkloadContainerStatus
+		want int
+	}{
+		{"nil status", nil, 0},
+		{"no instances", inst(), 0},
+		{"only active states count", inst("running", "starting", "pulling", "stopping", "stopped", "crashed", "backoff"), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := WorkloadInstancesRunning(tc.st); got != tc.want {
+				t.Fatalf("WorkloadInstancesRunning = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

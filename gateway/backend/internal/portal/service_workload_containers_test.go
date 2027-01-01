@@ -852,3 +852,119 @@ func TestVMVCPUs(t *testing.T) {
 		}
 	}
 }
+
+func TestInstancedState(t *testing.T) {
+	for _, tc := range []struct{ state, reason, wantState, wantReason string }{
+		{"stopped", "", containerStateReady, ""},
+		{"stopped", "idle", containerStateReady, ""},
+		{"stopped", "force_stopped", "stopped", "force_stopped"},
+		{"stopped", "manual", "stopped", "manual"},
+		{"stopped", "docker_not_usable", "stopped", "docker_not_usable"},
+		{"not_permitted", "not_permitted", "not_permitted", "not_permitted"},
+		{"running", "", "running", ""},
+	} {
+		if s, r := instancedState(tc.state, tc.reason); s != tc.wantState || r != tc.wantReason {
+			t.Errorf("instancedState(%q, %q) = %q, %q; want %q, %q", tc.state, tc.reason, s, r, tc.wantState, tc.wantReason)
+		}
+	}
+}
+
+// TestWorkloadContainerDTOInstancedDefinition: an agent definition and a
+// per-user MCP definition never run a container of their own, so the agent's
+// "stopped" reads ready and the DTO counts the active instances; any other
+// definition keeps its state and carries no count.
+func TestWorkloadContainerDTOInstancedDefinition(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	reader := fakeAgentPresenceReader{reporting: map[string]bool{"srv": true}}
+	svc, routes := newAgentStatusTestService(t, now, reader)
+	ctx := context.Background()
+	srv := routing.AIServer{ID: "srv", Name: "srv", Domain: "srv.example.test", Status: routing.ServerStatusActive, Roles: []string{routing.ServerRoleWorkload}, CreatedAt: now, UpdatedAt: now}
+	if err := routes.CreateAIServer(ctx, srv); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.ReplaceWorkloadKinds(ctx, "srv", []routing.WorkloadKind{{Kind: "docker"}}); err != nil {
+		t.Fatal(err)
+	}
+	svc.agentFeatures = fakeAgentFeatures{"srv": {AgentFeatureWorkloadDocker}}
+	mk := func(id, workloadType, mode string) routing.WorkloadContainer {
+		c := routing.WorkloadContainer{
+			ID: id, Slug: id, Name: id, ServerID: "srv", Image: testContainerImage, MemoryMB: 64, Mode: mode, WorkloadType: workloadType,
+			IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := routes.CreateWorkloadContainer(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	agentC := mk("ctr_agent", routing.WorkloadTypeAgent, routing.WorkloadModeOnDemand)
+	pinned := mk("ctr_pinned", routing.WorkloadTypeGeneric, routing.WorkloadModePinned)
+	perUser := mk("ctr_peruser", routing.WorkloadTypeMcp, routing.WorkloadModeOnDemand)
+	noServer := mk("ctr_noserver", routing.WorkloadTypeMcp, routing.WorkloadModeOnDemand)
+	port := 8080
+	if _, err := routes.CreateMcpServer(ctx, routing.McpServer{
+		ID: "mcp_1", Slug: "per-user", Name: "per-user", Kind: "container", Enabled: true, ContainerID: perUser.ID,
+		Settings: json.RawMessage(fmt.Sprintf(`{"identity":"per_user","transport":"http","port":%d}`, port)), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin := token("usr_s", "system", "admin")
+	report := func(id, state, reason string, instanceStates ...string) {
+		st := WorkloadContainerStatus{ID: id, State: state, Reason: reason}
+		for i, s := range instanceStates {
+			st.Instances = append(st.Instances, WorkloadInstanceStatus{Key: fmt.Sprintf("%024x", i), State: s})
+		}
+		svc.NoteWorkloadCaps("srv", &WorkloadCaps{
+			Docker:     &WorkloadKindCaps{Allowed: true, Available: true},
+			Containers: []WorkloadContainerStatus{st},
+		})
+	}
+	dtoOf := func(c routing.WorkloadContainer) WorkloadContainerDTO {
+		dto, err := svc.workloadContainerDTO(ctx, admin, c, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dto
+	}
+	check := func(t *testing.T, dto WorkloadContainerDTO, state, reason string, count *int) {
+		t.Helper()
+		if dto.State != state || dto.Reason != reason {
+			t.Fatalf("state = %q/%q, want %q/%q", dto.State, dto.Reason, state, reason)
+		}
+		switch {
+		case count == nil && dto.InstancesRunning != nil:
+			t.Fatalf("InstancesRunning = %d, want nil", *dto.InstancesRunning)
+		case count != nil && (dto.InstancesRunning == nil || *dto.InstancesRunning != *count):
+			t.Fatalf("InstancesRunning = %v, want %d", dto.InstancesRunning, *count)
+		}
+	}
+
+	t.Run("agent definition reads ready with its count", func(t *testing.T) {
+		report("ctr_agent", "stopped", "", "running", "running", "starting", "stopping")
+		check(t, dtoOf(agentC), containerStateReady, "", ptr(3))
+	})
+	t.Run("a deliberate stop stays stopped", func(t *testing.T) {
+		report("ctr_agent", "stopped", "force_stopped", "stopping")
+		check(t, dtoOf(agentC), "stopped", "force_stopped", ptr(0))
+	})
+	t.Run("unreported stays unknown with a zero count", func(t *testing.T) {
+		report("other", "running", "")
+		check(t, dtoOf(agentC), "unknown", "", ptr(0))
+	})
+	t.Run("a generic container has no count and no key", func(t *testing.T) {
+		report("ctr_pinned", "stopped", "", "running")
+		dto := dtoOf(pinned)
+		check(t, dto, "stopped", "", nil)
+		raw, err := json.Marshal(dto)
+		if err != nil || strings.Contains(string(raw), "instances_running") {
+			t.Fatalf("json = %s, err = %v", raw, err)
+		}
+	})
+	t.Run("per-user mcp definition reads ready", func(t *testing.T) {
+		report("ctr_peruser", "stopped", "idle", "running")
+		check(t, dtoOf(perUser), containerStateReady, "", ptr(1))
+	})
+	t.Run("mcp without a server is not instanced", func(t *testing.T) {
+		report("ctr_noserver", "stopped", "")
+		check(t, dtoOf(noServer), "stopped", "", nil)
+	})
+}
