@@ -5,10 +5,12 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -325,5 +327,79 @@ func TestServiceUsageAccountNameLooksUpEachDistinctIDOnce(t *testing.T) {
 	}
 	if n := f.routes.total(); n != 4 {
 		t.Fatalf("total VendorAccountByID calls = %d, want 4", n)
+	}
+}
+
+// TestDeletedAccountNameVisibility: once a shared account is deleted its rows
+// carry account_deleted for every viewer, but the frozen name only for the former
+// owner and a system admin (the live read rule is gone, so a CM or a
+// resource-group member sees the flag without the name).
+func TestDeletedAccountNameVisibility(t *testing.T) {
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"))
+	svc.clock = func() time.Time { return fixedDeleteClock }
+	enableVendorAccountsOn(t, svc)
+	deleteAcc(t, svc, "acc_1")
+	deletedAt := fixedDeleteClock.Truncate(time.Second)
+
+	cases := []struct {
+		name     string
+		tok      auth.Token
+		wantName string
+	}{
+		{"owner", auth.Token{UserID: "u1", Scopes: []string{"gateway:use"}}, "acc"},
+		{"system admin", auth.Token{UserID: "usr_sys", Scopes: []string{"gateway:use", "admin", "system"}}, "acc"},
+		{"former CM", auth.Token{UserID: "usr_cm", Scopes: []string{"gateway:use"}}, ""},
+		{"former resource-group member", auth.Token{UserID: "usr_rg", Scopes: []string{"gateway:use"}}, ""},
+		{"unrelated user", auth.Token{UserID: "usr_other", Scopes: []string{"gateway:use"}}, ""},
+		{"plain admin", auth.Token{UserID: "usr_admin", Scopes: []string{"gateway:use", "admin"}}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rows := []usage.Row{}
+			for _, e := range svc.usage.(interface{ All() []usage.Event }).All() {
+				rows = append(rows, usage.Row{Event: e})
+			}
+			svc.attachUsageAccountNames(context.Background(), c.tok, rows)
+			r := rows[0]
+			if !r.AccountDeleted || r.AccountDeletedAt == nil || !r.AccountDeletedAt.Equal(deletedAt) {
+				t.Fatalf("flag = %v at %v, want deleted at %v", r.AccountDeleted, r.AccountDeletedAt, deletedAt)
+			}
+			if r.AccountName != c.wantName {
+				t.Fatalf("AccountName = %q, want %q", r.AccountName, c.wantName)
+			}
+			if r.AccountID != "acc_1" {
+				t.Fatalf("AccountID = %q", r.AccountID)
+			}
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"account_deleted":true`) {
+				t.Fatalf("row JSON lacks account_deleted: %s", raw)
+			}
+		})
+	}
+}
+
+// TestDeletedAccountLookupErrorIsNotDeleted: a lookup error other than not-found
+// must not mark a snapshotted row deleted.
+func TestDeletedAccountLookupErrorIsNotDeleted(t *testing.T) {
+	f := newAccountNameFixture(t)
+	f.routes.err = errors.New("boom")
+	rows := []usage.Row{{Event: usage.Event{ID: "r", AccountID: "vacc_1", AccountSnapshot: &usage.AccountSnapshot{Name: "Work Claude", OwnerUserID: "usr_owner", DeletedAt: time.Now()}}}}
+	f.svc.attachUsageAccountNames(context.Background(), auth.Token{UserID: "usr_owner"}, rows)
+	if rows[0].AccountDeleted || rows[0].AccountDeletedAt != nil || rows[0].AccountName != "" {
+		t.Fatalf("row = %+v, want unmarked and unnamed", rows[0])
+	}
+}
+
+// TestLiveAccountWithSnapshotIsNotDeleted: while the account resolves the
+// snapshot is ignored and today's rule applies.
+func TestLiveAccountWithSnapshotIsNotDeleted(t *testing.T) {
+	f := newAccountNameFixture(t)
+	rows := []usage.Row{{Event: usage.Event{ID: "r", AccountID: "vacc_1", AccountSnapshot: &usage.AccountSnapshot{Name: "Old", OwnerUserID: "usr_owner", DeletedAt: time.Now()}}}}
+	f.svc.attachUsageAccountNames(context.Background(), auth.Token{UserID: "usr_owner"}, rows)
+	if rows[0].AccountDeleted || rows[0].AccountName != "Work Claude" {
+		t.Fatalf("row = %+v", rows[0])
 	}
 }

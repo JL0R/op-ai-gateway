@@ -632,6 +632,14 @@ func (s *Service) authorizeVendorAccountRead(ctx context.Context, principal auth
 	if err != nil {
 		return routing.VendorAccount{}, vendorViewerNone, err
 	}
+	return s.authorizeLoadedVendorAccountRead(ctx, principal, acc)
+}
+
+// authorizeLoadedVendorAccountRead is authorizeVendorAccountRead's read rule for an
+// account the caller has already loaded, so a caller that must tell "the account is
+// gone" from "the account exists but is not yours" can load it itself and still apply
+// the one rule.
+func (s *Service) authorizeLoadedVendorAccountRead(ctx context.Context, principal auth.Token, acc routing.VendorAccount) (routing.VendorAccount, vendorAccountViewer, error) {
 	if isVendorAccountOwner(principal, acc) || isSystem(principal) {
 		return acc, vendorViewerManagement, nil
 	}
