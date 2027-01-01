@@ -96,7 +96,7 @@ type WorkloadContainer struct {
 	WorkloadType          string
 	// Isolation (migration 169) is container or vm; unset reads as container.
 	Isolation string
-	// ImageAutoUpdate (migration 174) moves the definition to a newer image
+	// ImageAutoUpdate (migration 175) moves the definition to a newer image
 	// version of its package automatically; off by default.
 	ImageAutoUpdate bool
 	// Volumes are the container's persistent volumes (exclusive file

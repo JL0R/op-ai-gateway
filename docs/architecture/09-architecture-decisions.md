@@ -659,7 +659,7 @@ application, defeating the point of a per-model override).
 → [Compatibility & Inference §6](cross-cutting/compatibility-and-inference.md#6-endpoint-modes-and-native-passthrough),
 [Agent-Managed Model Runtime §7.1](cross-cutting/agent-runtime-manager.md#71-agent-versioning),
 [§11.5](cross-cutting/agent-runtime-manager.md#115-what-each-remaining-tab-shows),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [API Surface](reference/api-surface.md#api-variant-endpoint-modes-responses_mode--messages_mode).
 
 ## ADR-034 — GPU order is explicit; `set_visible_devices` gets an env or args mode
@@ -719,7 +719,7 @@ non-macOS agent.
 → [Agent-Managed Model Runtime §3.2](cross-cutting/agent-runtime-manager.md#32-placeholders-and-why-no-secret-enters-the-gateway),
 [§3.3](cross-cutting/agent-runtime-manager.md#33-set_visible_devices-turning-the-gpu-list-into-an-enforcement),
 [§7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-035 — The gateway owns the runtime-spec upstream token
@@ -888,7 +888,7 @@ Observability §8.2.6](cross-cutting/telemetry-usage-observability.md#826-option
 §3](cross-cutting/routing-and-model-selection.md#3-candidate-scoring),
 [Telemetry, Usage Analytics & Observability
 §8.3.2](cross-cutting/telemetry-usage-observability.md#832-shared-ingest-core),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [API Surface](reference/api-surface.md#agent-managed-model-runtime).
 
 ## ADR-037 — The runtime router grows a GET-only per-model `/props` passthrough; the gateway probes through it with the spec's token
@@ -1100,7 +1100,7 @@ except in where it writes and what it may overwrite.
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Agent-Managed Model Runtime
 §10](cross-cutting/agent-runtime-manager.md#10-runtime-status-volatile-and-a-full-snapshot-every-time),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [API Surface](reference/api-surface.md#models-servers-applications-mappings).
 
 ## ADR-039 — Per-model capabilities are child rows with ranked provenance, and the eleven columns are dropped
@@ -1315,7 +1315,7 @@ third `unknown` verdict value instead of row absence (it would put back the
 empty verdict every writer has to remember not to write, which is the bug
 class this shape removes).
 → [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-175-migrations),
+[§4](reference/data-model.md#4-migration-history-177-migrations),
 [Telemetry, Usage Analytics & Observability
 §8.4.3](cross-cutting/telemetry-usage-observability.md#843-running-connections-active-requests),
 [Routing & Model Selection
@@ -1541,7 +1541,7 @@ yield a plausible, wrong watt-hour figure — worse than no figure, because
 nothing downstream can tell it from a real one.
 
 **Decision: the measure is the PAIR `(billing_unit, billing_quantity)`.** Both
-columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-175-migrations)),
+columns arrive in the same migration ([v81](reference/data-model.md#4-migration-history-177-migrations)),
 because a quantity without its unit is the scalar this entry rejects and a unit
 without its quantity records nothing. The quantity is only ever read *through*
 the unit: whoever wants a number must first agree what it counts. The
@@ -1688,7 +1688,7 @@ modeled tier's non-token guard) until a coefficient declares that unit.
 [§8.4.4](cross-cutting/telemetry-usage-observability.md#844-energy-attribution),
 [§8.4.5](cross-cutting/telemetry-usage-observability.md#845-cost-and-currency),
 [Data Model §1](reference/data-model.md#1-current-tables-by-area),
-[§4](reference/data-model.md#4-migration-history-175-migrations),
+[§4](reference/data-model.md#4-migration-history-177-migrations),
 [Risks & Technical Debt
 §11.1](11-risks-and-technical-debt.md#111-operational-risks),
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances),
@@ -3664,7 +3664,7 @@ picker and dashboard of an owner's own accounts, with no token row to repair it 
 an "all except X" mode and a token-level prefix for self-hosted models (deferred, not
 needed for this need).
 → [External Vendor Accounts §11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations) (migration 85),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations) (migration 85),
 [API Surface](reference/api-surface.md#token-vendor-access),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -3904,7 +3904,7 @@ in a column (a second source of truth that can disagree with the preset, and a
 migration per provider that changes its path).
 → [External Vendor Accounts §4.4](cross-cutting/external-vendor-accounts.md#44-openai-compatible-vendors),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations) (migration 86),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations) (migration 86),
 [Risks & Technical Debt §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
 ## ADR-053 — Usage/credits for api-key vendor accounts: a per-preset usage strategy over the existing OAuth-only pull path
@@ -4936,7 +4936,7 @@ resolution.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-model-aliases-are-discovery-and-resolution-not-authorization),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [HTTP API Surface](reference/api-surface.md#generated-claude-model-aliases).
 
 ## ADR-059 — Claude Code effort is delivered as a chat-template kwarg on both paths, for llama.cpp and vLLM, and is a management-only token setting
@@ -5064,7 +5064,7 @@ decisions with different authority.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels).
 
 ## ADR-060 — Shared vendor accounts: a tiered share level, a pure routing grant, authorization by level, and a per-account opt-in
@@ -5217,7 +5217,7 @@ grant, the co-manager reach and the member view never apply to it.
 [§8](cross-cutting/external-vendor-accounts.md#8-authorization-by-share-level),
 [§11](cross-cutting/external-vendor-accounts.md#11-per-token-vendor-access),
 [Security §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations) (migrations 90 to 92),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations) (migrations 90 to 92),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Risks & Technical Debt §11.1](11-risks-and-technical-debt.md#111-operational-risks) and
 [§11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
@@ -7731,7 +7731,7 @@ a reference-only clone alone, and a preset clone's streamed calls bill `audio_se
 §7](cross-cutting/agent-runtime-manager.md#7-feature-negotiation),
 [Runtime View §6.1.1](06-runtime-view.md#611-speech-relay-post-v1audiospeech),
 [§6.5](06-runtime-view.md#65-model-selection-benchmark),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations),
 [HTTP API Surface](reference/api-surface.md#1-inference--compatibility-endpoints),
 [Glossary](12-glossary.md),
 [Risks & Technical Debt
@@ -7954,7 +7954,7 @@ into several parts, each at most the per-part target and therefore under the per
   say) are dropped while the PCM samples stay byte-identical. **There is no schema
   change**: no ordering column, no message id, nothing for a migration to add, so the migration
   history stands as it was ([Data
-  Model](reference/data-model.md#4-migration-history-175-migrations)) and the store layer is
+  Model](reference/data-model.md#4-migration-history-177-migrations)) and the store layer is
   untouched.
 - **(b) The per-part target is derived from the per-blob cap, so a part can never trip the cap
   it is cut under.** `speechPartBytes` is `min(8 MiB, MaxChatBlobBytes / 2)` of PCM in whole
@@ -8095,7 +8095,7 @@ not-stored bubble. No migration and no ServerAgent bump, as here.
 §6.1.3](06-runtime-view.md#613-portal-speech-chat-turn-through-loopback-to-a-chat-blob),
 [Configuration & Environment
 Variables](reference/config-env.md#encrypted-payload-capture),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations) (no migration),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations) (no migration),
 [Risks & Technical Debt
 §11.4](11-risks-and-technical-debt.md#114-deliberate-design-acceptances).
 
@@ -8359,7 +8359,7 @@ behavior that is not retention-gated is (h): a user-cancelled speech run commits
 
 **Consequence:** a bounded, backward-compatible extension with no new moving part. **There is no
 migration and no ServerAgent version bump**: the setting and the marker ride the schema-free
-document ([Data Model](reference/data-model.md#4-migration-history-175-migrations)), the store
+document ([Data Model](reference/data-model.md#4-migration-history-177-migrations)), the store
 change is a parameter on an existing method, and the whole change is portal and gateway only (no
 new agent capability, no new billing unit, no new `OP_AI_GATEWAY_*` knob). A chat that sets
 nothing keeps its stored `settings` bytes and every row at rest unchanged, since the field is a
@@ -12240,7 +12240,7 @@ operator can read, never a guess. The contract was checked against openai-python
 → [Compatibility & Inference §3.10 and §6](cross-cutting/compatibility-and-inference.md#310-openai-decisions),
 [Routing & Model Selection §1 and §2.3](cross-cutting/routing-and-model-selection.md#1-data-model),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-099 — vLLM Semantic Router: an Engine-mode application type and an agent-launched `vllm-srun` runtime spec type; the gateway warns on an unsupported api_version and never refuses (Phase 3 of #373)
 
@@ -13721,7 +13721,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 
 **Decision.**
 
-- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-175-migrations))
+- **A per-user policy on the session principal.** `users.chat_vendor_provider_access` (`text not null default ''`, [migration 115](reference/data-model.md#4-migration-history-177-migrations))
   holds the same JSON as `api_tokens.vendor_provider_access` and goes through the same codec, validated like a token policy against the user's own
   reach. `''` means *unset* and resolves to `VendorAccess{All: true, IncludeGroups: true}` (`store.ChatSessionVendorAccess`), so every existing user keeps
   today's behavior with no backfill. An explicit save whose encoding would be `''` is stored as `{"all":false}`, so "no providers" never collapses into
@@ -13770,7 +13770,7 @@ a token with a server override, a prefix override or generated Claude aliases of
 - → [External Vendor Accounts §11.4](cross-cutting/external-vendor-accounts.md#114-who-is-restricted-api-tokens-and-the-owners-chat-session-policy),
   [Security, Auth & RBAC §5](cross-cutting/security-auth-rbac.md),
   [HTTP API surface](reference/api-surface.md),
-  [Data model](reference/data-model.md#4-migration-history-175-migrations).
+  [Data model](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-115 — VM CPU power via a host-attributed synthetic RAPL tree over virtiofs
 
@@ -14497,7 +14497,7 @@ members exist only for an agent with the second.
   index" are superseded by decisions 1 and 2.
 - → [Agent-Managed Model Runtime §3.3, §3.6, §3.7, §3.10, §5.1, §5.3](cross-cutting/agent-runtime-manager.md#310-mixed-vendor-gpu-hosts),
   [Telemetry §8.2.2, §8.2.5](cross-cutting/telemetry-usage-observability.md#825-static-hardware-inventory),
-  [Data Model](reference/data-model.md#4-migration-history-175-migrations) (migration 119),
+  [Data Model](reference/data-model.md#4-migration-history-177-migrations) (migration 119),
   [Persistence §3](cross-cutting/persistence.md#3-the-migration-runner),
   [HTTP API Surface](reference/api-surface.md#gpu-vendors-on-gpu-rows),
   [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14584,7 +14584,7 @@ native decision read; the gateway has to ask the model for the numbers and turn 
 
 → [Compatibility & Inference §3.10 item 13](cross-cutting/compatibility-and-inference.md#310-openai-decisions) and §3.9 item 15,
 [External Vendor Accounts §4.2](cross-cutting/external-vendor-accounts.md#subscription-decision-emulation) and §10,
-[Data Model](reference/data-model.md#4-migration-history-175-migrations) (migration 120),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations) (migration 120),
 [HTTP API Surface](reference/api-surface.md#decision-emulation),
 [Telemetry §8.4.1](cross-cutting/telemetry-usage-observability.md#841-the-usage-event),
 [Risks](11-risks-and-technical-debt.md#111-operational-risks).
@@ -14683,7 +14683,7 @@ upstream call is the server's ordinary chat completion with a JSON-schema `respo
 → [Compatibility & Inference §3.10 item 14](cross-cutting/compatibility-and-inference.md#310-openai-decisions), §3.10 item 3, §3.9 items 7,
 11 and 15, §6, [Routing & Model Selection §2.3](cross-cutting/routing-and-model-selection.md#23-the-capability-gate),
 [HTTP API Surface](reference/api-surface.md#decision-endpoint-modes-decisions_mode--systemone_mode),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
+[Data Model](reference/data-model.md#4-migration-history-177-migrations), [Risks](11-risks-and-technical-debt.md#111-operational-risks).
 
 ## ADR-124 — gateway-connect: generic binary + downloaded URL config, no code signing
 
@@ -14816,7 +14816,7 @@ prices, and LiteLLM maintains a machine-readable table of them.
 
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-126 — The subscription share is a read-time estimate from a learned per-window factor
 
@@ -14893,7 +14893,7 @@ is ignored.
 → [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
 [§5.5](cross-cutting/external-vendor-accounts.md#the-traffic-coupled-usage-pull),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-127 — Vendor cost limits are read-time vendor cost with a tolerance band, enforced after resolve, with a same-group-only fallback
 
@@ -15016,7 +15016,7 @@ The per-account limits (`per_user`, `total`) go with the account as before.
 [Compatibility & Inference §9.4](cross-cutting/compatibility-and-inference.md#94-claude-code-display-of-the-gateways-own-limits)
 and [§9.6](cross-cutting/compatibility-and-inference.md#96-codex-display-of-the-gateways-own-limits),
 [HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-128 — Comparison cost is priced at read time on the server, with the API cache split simulated per conversation chain
 
@@ -15125,7 +15125,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 
 → [Telemetry §8.4.6](cross-cutting/telemetry-usage-observability.md#846-comparison-cost),
 [HTTP API Surface](reference/api-surface.md),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations).
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
 
 ## ADR-129 — Reasoning levels are a per-mapping setting the gateway maps every requested effort onto
 
@@ -15157,7 +15157,7 @@ reports reads but never writes. Only the Anthropic sources report both.
 [Security, Authentication & Authorization
 §4](cross-cutting/security-auth-rbac.md#claude-code-effort-compatibility-is-a-management-only-setting),
 [HTTP API Surface](reference/api-surface.md#reasoning-levels),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations),
 [Building Block View](05-building-block-view.md),
 [Risks & Technical Debt](11-risks-and-technical-debt.md).
 
@@ -15235,7 +15235,7 @@ flag for everything would let an AI-server co-manager reach storage hosts.
 **Decision:**
 
 - **A role list on the server.** `ai_servers.roles` (`text not null default 'ai'`,
-  [migration 126](reference/data-model.md#4-migration-history-175-migrations)) holds
+  [migration 126](reference/data-model.md#4-migration-history-177-migrations)) holds
   a comma-joined subset of `ai`, `storage` in canonical order, at least one. Existing
   rows read as `ai`. Only `CreateAIServer` and the narrow `UpdateServerRoles` write
   it; the full-row `UpdateAIServer` never does, so no other edit can change it.
@@ -15272,7 +15272,7 @@ the server but cannot reconfigure it. Code that needs the role set must read
 
 → [Storage Servers §1-2](cross-cutting/storage-servers.md#1-server-roles),
 [Security, Authentication & Authorization §12](cross-cutting/security-auth-rbac.md#12-delegated--resource-scoped-authorization),
-[Data Model](reference/data-model.md#4-migration-history-175-migrations),
+[Data Model](reference/data-model.md#4-migration-history-177-migrations),
 [HTTP API Surface](reference/api-surface.md).
 
 ## ADR-132 — Storage-access provisions are a separate set and never grant routing
@@ -16673,7 +16673,7 @@ Enterprise Server and data-residency tenants are out of scope.
 [§5.8](cross-cutting/external-vendor-accounts.md#58-github-copilot-ai-credits-stated-cost-and-overage),
 [§8.1](cross-cutting/external-vendor-accounts.md#81-the-matrix),
 [§10](cross-cutting/external-vendor-accounts.md#10-tos-experimental-status-and-verify-live),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations) (migration 136),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations) (migration 136),
 [API Surface](reference/api-surface.md#vendor-accounts-anbieter),
 [Configuration](reference/config-env.md#vendor-accounts-system-settings-no-env-var-form).
 
@@ -16748,7 +16748,7 @@ switches (`mirror_client`, `mirror_allow_internet`) are unchanged and independen
 → [Storage Servers §25](cross-cutting/storage-servers.md#25-the-module-switch),
 [Storage Mirror §2](cross-cutting/storage-mirror.md#2-local-hard-switches),
 [Storage Mirror §13](cross-cutting/storage-mirror.md#13-netbird-and-the-trust-model),
-[Data Model §4](reference/data-model.md#4-migration-history-175-migrations) (migration 137),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations) (migration 137),
 [API Surface](reference/api-surface.md#storage-catalog-uploads-and-hugging-face-import),
 [Configuration](reference/config-env.md#storage-module-system-settings-no-env-var-form).
 
@@ -19391,7 +19391,93 @@ second sample on every reading; Docker 19.03 and older are long out of support).
 → [Workload Containers §3.1](cross-cutting/workload-containers.md#31-wiring),
 [Workload Servers §5.3](cross-cutting/workload-servers.md#53-detection).
 
-## ADR-198 — Workload images are storage packages kept as a canonical OCI layout and referenced under the reserved host op-images.invalid
+## ADR-198 — A vendor account delete freezes its read-time cost and name onto its usage rows
+
+**Context:** a vendor row's cost (ADR-125, ADR-126) and the account's name are resolved through
+the live account at read time. Deleting the account kept its `usage_events` rows (no foreign key on
+`account_id`) but lost everything that came from the account: the vendor cost (api-key price,
+subscription share, Copilot stated cost) and the method fell back to the API-equivalent with method
+`none`, the account-aware API-equivalent lookup went with it, and the name disappeared, so past cost
+reports changed after the fact (#595). The history should stay as it was at the moment of the delete,
+and a deleted provider should stay named, visibly but quietly marked as gone.
+
+**Decision:**
+
+- **Snapshot on delete.** `DeleteVendorAccount` prices every spend row of the account with the live
+  read-time pricer (the same code as `priceRow`, with no viewer: the viewer only decides whether a
+  factor's evidence is shown, and evidence is not stored) and writes the result onto the rows before
+  it deletes the account: `account_name`, `account_owner_user_id`,
+  `account_deleted_at`, and the frozen `snap_api_equiv_usd`, `snap_vendor_cost` (before EUR
+  conversion, in `snap_vendor_cost_unit`, `''` when there is no cost), `snap_vendor_cost_method` and
+  `snap_vendor_cost_factor` (migration 172, no backfill). Rows are read and written in batches of
+  500 by `created_at`, each batch written as one `UPDATE … FROM (VALUES …)` statement. Once the caller
+  is authorized, the pass, the account delete and the sweep right after it run detached from the
+  request on one deadline of 10 minutes (`vendorSnapshotDeadline`), and the `DELETE` handler keeps its
+  response writable that long plus a minute, past the server's 30 s write timeout. A failed read of a pricing input (price history, usage snapshot, credit readings,
+  windows, calibration rows, price table or settings) or a failed write fails the delete with a
+  `500` and deletes nothing. A delete retried after a failed route delete overwrites the earlier
+  snapshots.
+- **Live while the account exists.** A row whose account still resolves ignores its snapshot: rows
+  and `VendorTokenSums` buckets are priced live, so ADR-126's learning and price-list changes keep
+  acting. The snapshot is a backup used only once the account is gone. The bucket identity carries the
+  snapshot parts, so a live account with partly snapshotted rows (a failed, retried delete) is never
+  merged into one bucket.
+- **Deleted and snapshotted.** Rows and buckets use the frozen figures. The cost is converted to EUR
+  with the current `currency_usd_per_eur` like any other row (conversion is a display concern, not part of
+  the frozen history). `estimated` follows the method (`learned`, `fallback_learned`, `manual`). A
+  stated-cost snapshotted bucket never counts as unpriced. Only the factor is kept of a share's
+  evidence; the evidence dies with the account.
+- **Sweeps for rows that arrive late.** Routing is not stopped before the delete, so requests still in
+  flight are recorded after the snapshot. The 120 s vendor request timeout bounds only non-streaming
+  calls; a stream has a first-byte budget and an idle watchdog but no total bound, so no single delay
+  covers every request. After a successful delete one synchronous sweep runs, then late sweeps back off
+  at 10 minutes, 1 hour, 6 hours and 24 hours (`vendorDeleteLateSweepDelays`). Each snapshots only the
+  still unsnapshotted rows, reusing the pricer built before the delete (its memoized plan and shares,
+  because the account's price history and readings cascade away with it); they run one at a time, each
+  on its own 10 minute deadline, and all four always fire (one that finds nothing costs one empty
+  listing). All are best effort and logged.
+- **Budget.** The snapshot sums live in the shared bucket pricer, so the admin vendor budget (ADR-127
+  kind 2) keeps counting a deleted account's snapshotted spend and deleting an account no longer frees
+  budget (it did before, a loophole). No spend-cache invalidation is needed. Per-account limits (`per_user`,
+  `total`) go with the account.
+- **The name.** Usage rows gain `account_deleted` and `account_deleted_at`. For a deleted, snapshotted
+  account the stored `account_name` is shown only to the stored former owner and to system admins
+  (the live CM and member rule cannot be evaluated any more; withholding is the safe side); everyone
+  else gets the id and the flag. A lookup error other than not-found leaves the row unflagged. The
+  portal shows the label muted (`text.secondary`) with ` · deleted` / ` · gelöscht` and a tooltip
+  naming the snapshot date; a withheld name shows the short id, the full id on the tooltip's first line.
+- **Not covered.** An account deleted before migration 172 has no snapshot and stays on the old fallback.
+  No code path hard-deletes a user today, so the `vendor_accounts.owner_user_id ... on delete cascade`
+  path is dormant; a future user hard-delete must call the snapshot for each owned account first.
+
+**Rejected:**
+
+- **Storing the cost when the row is written.** The stored value would never be shown while the account
+  lives (live wins), would be overwritten at the delete anyway, and would put pricing, including the
+  subscription factor's database reads, on the request path, plus a backfill job over the whole history.
+- **A tombstone table keeping the deleted account's pricing inputs.** It would keep repricing a dead
+  account; values on the rows freeze the figures once.
+- **Dropping the budget spend with the account.** It keeps the loophole that a delete frees budget.
+
+**Consequence:**
+
+- A past report of a deleted account no longer changes, apart from the EUR conversion rate.
+- The sweeps leave gaps, whose rows stay on the old fallback: a gateway restart before the last late
+  sweep (the timers live in memory), a stream still running 24 hours after the delete, a late row in a
+  subscription slot the pricer had not memoized before the delete (it may get method `none`), and a
+  sweep after a failed pricing read (the read error is sticky for the shared pricer, so the later
+  sweeps fail too).
+- A delete's duration scales with the account's row count. A client or proxy that gives up earlier
+  sees an error while the delete still completes server-side; an account whose snapshot takes longer
+  than the 10 minute deadline cannot be deleted in one go (each retry rewrites every row).
+- Accounts deleted before this change stay unrecoverable: nothing is left to recompute from.
+- A delete can now fail (`500`) where it could not before, if the database cannot be read or written.
+
+→ [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
+[HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
+[Data Model §4](reference/data-model.md#4-migration-history-177-migrations).
+
+## ADR-199 — Workload images are storage packages kept as a canonical OCI layout and referenced under the reserved host op-images.invalid
 
 **Context:** a workload container runs an image pinned by digest, and that image had to come from a
 registry the operator ran and kept reachable from every workload server: the last external dependency
@@ -19405,7 +19491,7 @@ catalog, what identifies it, what a definition calls it and what keeps the volum
 - **An image is a storage package of the kind `image`**, keyed by `(name, version)`, whose files are a
   canonical OCI image layout (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) below
   `<binaries dir>/.images/<name>/<version>/`. It is gated by the agent feature `storage_images` (agent
-  0.43.0) and its OCI metadata is one JSON column, `storage_packages.image_json` (migration 172). No new
+  0.43.0) and its OCI metadata is one JSON column, `storage_packages.image_json` (migration 173). No new
   table, and no schema change for the kind itself (`kind` has no CHECK).
 - **The storage agent builds the layout itself.** It reads an uploaded OCI archive (`docker buildx
   --output type=oci`, or `docker save` on Docker 25+) in one streaming pass, verifies every blob
@@ -19444,10 +19530,10 @@ none; an explicit refusal names the identical one).
 → [Workload Images](cross-cutting/workload-images.md),
 [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog).
 
-## ADR-199 — Images reach workload servers as storage copies with a local import, never by a pull of the reserved host
+## ADR-200 — Images reach workload servers as storage copies with a local import, never by a pull of the reserved host
 
 **Context:** with images catalogued as storage packages under `op-images.invalid`
-([ADR-198](#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)),
+([ADR-199](#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)),
 a definition can name one, but no workload server can run it: the host never resolves, and Docker
 and the VM backend only know how to pull from a registry. The second stage of #591 has to get the
 bytes onto each workload server, into Docker's image store or the VM backend's rootfs cache, keep
@@ -19497,7 +19583,7 @@ on arrival). A done copy is held boundedly, so the image root does not fill with
 version, and a fresh rollout of a version nothing pins yet survives until something runs it.
 Docker removals never force, so an image a container still uses waits for the next collection. A
 version lost on the server (a manual prune) reads `missing` and the self-heal copies it again
-([ADR-202](#adr-202--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)). That copy replaces the earlier record and layout whose image the store
+([ADR-203](#adr-203--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)). That copy replaces the earlier record and layout whose image the store
 no longer holds, the one case where an existing final path is not left in place (ADR-135 refuses
 it with `install.target_exists`). An image copy's target needs the `workload` role, not `ai`,
 also for the storage job sweeper. The containerd store accepts incomplete content at load, so its
@@ -19517,10 +19603,10 @@ nothing pins yet would vanish before use); holding every delivered version (the 
 [Workload Containers §3.2](cross-cutting/workload-containers.md#32-the-local-image-policy),
 [Storage Servers §16](cross-cutting/storage-servers.md#16-copy-jobs).
 
-## ADR-200 — A definition switches image versions through recorded switches; agent definitions switch gateway-side when no session is live, generic and MCP definitions agent-side when idle
+## ADR-201 — A definition switches image versions through recorded switches; agent definitions switch gateway-side when no session is live, generic and MCP definitions agent-side when idle
 
 **Context:** with images delivered to workload servers
-([ADR-199](#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)),
+([ADR-200](#adr-200--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)),
 moving a definition to another version was an editor save: no record of what it ran before, no
 rollback, nothing to stop a save from ending live work or pointing at a version not on the server
 yet. The third stage of #591 adds switching by hand (from the catalog, a hint or in bulk, with a
@@ -19532,7 +19618,7 @@ MCP container.
 
 **Decision:**
 
-- **A switch is a row** of `workload_image_switches` (migration 173, no foreign key) with its
+- **A switch is a row** of `workload_image_switches` (migration 174, no foreign key) with its
   mode (`manual`, `auto`, `rollback`, `move`), its state (`queued`, `waiting_idle`, `applied`,
   `failed`, `rolled_back`, `superseded`, `cancelled`), its initiator and its outcome. It is applied
   by rewriting the definition's image, the editor's write path (the push, `dropIfChanged`). An
@@ -19551,7 +19637,7 @@ MCP container.
   the agent keeps the old spec until the container is quiet, reports `switch_pending`, and the
   gateway confirms the switch from the report. A manual switch of them applies at once and ends
   the live instances, as a save does. "Switch now" applies any `waiting_idle` switch at once.
-- **Auto-update** (`workload_containers.image_auto_update`, migration 174, integer 0/1) is on by
+- **Auto-update** (`workload_containers.image_auto_update`, migration 175, integer 0/1) is on by
   default for an agent template created on a catalog image (a new template defaults to the latest
   `agent-codex`), off for every other definition. It never downgrades, skips a version that failed
   on the server, and records `copy.agent_too_old` once per definition and version for an agent
@@ -19586,10 +19672,10 @@ maintenance windows (a definition that is never idle waits for "switch now" inst
 [Workload Containers §3.4](cross-cutting/workload-containers.md#34-lifecycle),
 [Agent Workloads §3](cross-cutting/agent-workloads.md#3-agent-templates).
 
-## ADR-201 — The reference images are built as stages of the agent-builder and packed deterministically, with volatile metadata kept out of the image
+## ADR-202 — The reference images are built as stages of the agent-builder and packed deterministically, with volatile metadata kept out of the image
 
-**Context:** the workload images of [ADR-198](#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
-and [ADR-199](#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
+**Context:** the workload images of [ADR-199](#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
+and [ADR-200](#adr-200--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
 still needed a person to build the reference image (`agent-codex`), to upload it and to pin its digest
 in every template after a gateway update (#591). The deployment already has a one-shot `agent-builder`
 that cross-compiles the agents into a volume the gateway serves read-only, and updates with
@@ -19608,7 +19694,7 @@ can import it by itself.
   (`build_images` in `build-agents.sh`): one gzip layer per platform with sorted entries, every mtime
   the epoch, hard links kept, volatile paths (`var/log/*`, the apt caches and lists, `root/.npm`,
   `tmp/*`, Python bytecode) stripped, a config without created time or history, and the canonical index
-  of [ADR-198](#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
+  of [ADR-199](#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
   over them. **Neither the build time nor the git revision enters the image**: both live in the
   `images/manifest.json` build manifest (schema 1), which also carries each image's name, version label,
   index digest, platforms and layout directory. A failed pack is an `error` entry and never stops the
@@ -19622,7 +19708,7 @@ can import it by itself.
   dpkg status file and npm `package.json` files, with a warning annotation and a step summary; any other
   difference fails.
 - **The gateway imports the result itself.** It reads the build manifest from the agents volume, uploads
-  each image onto the **image storage servers** (`ai_servers.storage_workload_images`, migration 175: the
+  each image onto the **image storage servers** (`ai_servers.storage_workload_images`, migration 176: the
   marked servers, else the only storage server) as a normal image upload with the build as its
   reference, refuses an ingested index digest other than the manifest's, and then pre-copies the new
   version once to each server whose definitions use an older one
@@ -19640,7 +19726,7 @@ emulated build. Whether two real builds pack to one digest, or only to one modul
 file kinds, is decided by the reproducibility job on its first runs. The import assumes one gateway per
 store (it cancels the reference uploads an earlier run left running), which the deployment documents as
 `replicas: 1`. An image the agent reports failed after its copy is not delivered again by the pre-copy;
-re-delivering an image that went missing is the drift self-heal's ([ADR-202](#adr-202--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)).
+re-delivering an image that went missing is the drift self-heal's ([ADR-203](#adr-203--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)).
 
 **Rejected:** a service with the Docker socket that builds and pushes the image (root-equivalent access
 to the host's Docker in a deployment that has none, and a registry again); a separate `make` target
@@ -19653,10 +19739,10 @@ digest for the same content).
 [Storage Servers](cross-cutting/storage-servers.md).
 
 
-## ADR-202 — Workload images keep one state model with stable codes; drift heals itself at most three times a day, and every problem is listed in the portal
+## ADR-203 — Workload images keep one state model with stable codes; drift heals itself at most three times a day, and every problem is listed in the portal
 
-**Context:** the workload images of [ADR-198](#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
-to [ADR-201](#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
+**Context:** the workload images of [ADR-199](#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
+to [ADR-202](#adr-202--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
 go through a build, an import, a copy and a local import per server, and a switch (#591). Each step
 already had a persisted record, but a failure was visible only where that record was shown: a version
 that a server lost (`docker image rm`, a wiped image store) was silently gone until a definition failed
@@ -19690,7 +19776,7 @@ something was wrong.
   24 hours, the pre-copy's predicted refusals and (as an info row) a definition on an older version
   with auto-update off. A row has a key, its code, a fixed remedy and the actions the caller may run
   (retry, switch now, dismiss). Only the **dismissals** are stored (`workload_image_problem_dismissals`,
-  migration 176), global and never pruned; a problem that recurs has a new key. The portal shows the
+  migration 177), global and never pruned; a problem that recurs has a new key. The portal shows the
   list as a panel at the top of the Workload images view, counts the open problems per image in its
   "Status" column and on an attention badge of the navigation entry.
 - **Logs and spans.** Every state change and step writes one structured log line on the gateway and

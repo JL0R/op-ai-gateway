@@ -123,7 +123,7 @@ type MemoryStore struct {
 	resourceGroupContainers  map[string]map[string]time.Time
 
 	// workloadImageProblemDismissals mirrors
-	// workload_image_problem_dismissals (migration 176): key -> when.
+	// workload_image_problem_dismissals (migration 177): key -> when.
 	workloadImageProblemDismissals map[string]time.Time
 	// mcpServers, resourceGroupMcpServers (resourceGroupID -> serverID -> link
 	// time), mcpToolCalls and mcpImages mirror mcp_servers,

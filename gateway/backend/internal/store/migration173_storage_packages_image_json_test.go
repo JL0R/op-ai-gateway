@@ -10,10 +10,10 @@ import (
 	"time"
 )
 
-// TestMigration172AddsImageJSON runs migration 172 against a genuine
+// TestMigration173AddsImageJSON runs migration 173 against a genuine
 // version-171 database holding a package: storage_packages gains image_json,
 // empty for the existing row, and replaying the migration is harmless.
-func TestMigration172AddsImageJSON(t *testing.T) {
+func TestMigration173AddsImageJSON(t *testing.T) {
 	forEachDialectMigratedTo(t, 171, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
@@ -27,8 +27,8 @@ func TestMigration172AddsImageJSON(t *testing.T) {
 		if err := s.Migrate(ctx); err != nil {
 			t.Fatalf("migrate to head: %v", err)
 		}
-		if err := rerun(ctx, s, migration172Up); err != nil {
-			t.Fatalf("re-running migration172Up: %v", err)
+		if err := rerun(ctx, s, migration173Up); err != nil {
+			t.Fatalf("re-running migration173Up: %v", err)
 		}
 		if cols := tableColumns(ctx, t, s, "storage_packages"); !slices.Contains(cols, "image_json") {
 			t.Fatalf("storage_packages lacks image_json: %v", cols)

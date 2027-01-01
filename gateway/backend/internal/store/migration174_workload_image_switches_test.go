@@ -10,18 +10,18 @@ import (
 	"time"
 )
 
-// TestMigration173CreatesWorkloadImageSwitches runs migration 173 against a
+// TestMigration174CreatesWorkloadImageSwitches runs migration 174 against a
 // genuine version-172 database: the table appears with every column and
 // both indexes (the open-switch list reads by state), and replaying the
 // migration is harmless.
-func TestMigration173CreatesWorkloadImageSwitches(t *testing.T) {
+func TestMigration174CreatesWorkloadImageSwitches(t *testing.T) {
 	forEachDialectMigratedTo(t, 172, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		if err := s.Migrate(ctx); err != nil {
 			t.Fatalf("migrate to head: %v", err)
 		}
-		if err := rerun(ctx, s, migration173Up); err != nil {
-			t.Fatalf("re-running migration173Up: %v", err)
+		if err := rerun(ctx, s, migration174Up); err != nil {
+			t.Fatalf("re-running migration174Up: %v", err)
 		}
 		cols := tableColumns(ctx, t, s, "workload_image_switches")
 		for _, want := range []string{

@@ -21,7 +21,7 @@ import (
 // every open problem of the build, the import, the copies, the self-heal
 // and the switches, each with its code, a fixed remedy and the actions the
 // portal offers. It is computed from the persisted states on every read;
-// only the dismissals (migration 176) are stored.
+// only the dismissals (migration 177) are stored.
 
 // Kinds of a workload image problem (WorkloadImageProblemDTO.Kind), in the
 // order the list shows them.

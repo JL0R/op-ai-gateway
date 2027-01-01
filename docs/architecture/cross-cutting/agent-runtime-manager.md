@@ -3740,7 +3740,7 @@ object** ([ADR-111](../09-architecture-decisions.md#adr-111--strata-one-type-str
 **Verified on hardware (2026-11-23):** the job-mode start (suspended start, job, resume) works with `strata.cmd` as the binary; `${HOST_GPU_IDS_MAIN_LAST}` resolved to `0,1,2` for GPUs declared `2,0,1` and Strata logged a layer split across GPUs `[0, 1, 2]` (main card last); ready in 38 s; the live log shows the server's output including its JSONL `starting`/`ready` events; the agent's authenticated metrics and context probes both succeeded (context 262144); per-GPU VRAM is attributed over the whole tree (the engine is a grandchild, so per-root attribution would read about 0); a chat completion through the gateway answered. **Stop verified on hardware (2026-11-23, agent 0.21.0, 3 GPUs):** the portal's stop delivered Ctrl-Break and Strata logged `stopping` (`reason: "sigbreak"`), `draining` (0 pending, 3 s deadline) and `stopped` (`drained: true`, `cancelled_requests: 0`, `exit_code: 0`) about 2.7 s after the stop, inside the 5 s kill grace; cmd.exe then printed its localized "Terminate batch job (Y/N)?" prompt to the live log and the root exited about 0.1 s later with exit code -1, and the spec state became `stopped` (intentional stop, restarts 0). The prompt does not block the stop; its only side effects are a cosmetic log line and a root exit code of -1 instead of 0. VRAM was freed on all three GPUs within about 2 s (host totals 24.5/32.9/33.3 GB to 0.3/0.0/0.0 GB) and host RAM in use fell from 22.1 to 10.6 GB, so the engine and vision processes ended; leftover non-GPU processes (cmd.exe, python.exe) were not inspected in Task Manager. `strata.cmd` stays the documented binary and the `python.exe` fallback is not needed. **Known RAM under-count:** the spec's measured RAM (private working set summed over the job) read 7.7 GB while host RAM in use fell by about 11.5 GB at stop; pages that are not private working set (locked or mapped model pages, the file cache, driver allocations) were not counted. The measurer has read the working set since [ADR-151](../09-architecture-decisions.md#adr-151--the-windows-ram-measurer-reads-the-working-set-so-mapped-model-pages-are-counted), which counts mapped model pages. **Still pending:** the RAM figure against Task Manager beyond the above, Claude Code and Codex round trips, the Windows-tagged unit tests and the console-less (service) agent path. Everything else below is compiled and vetted for Windows (`GOOS=windows go vet`, `golangci-lint`); the Windows-tagged tests (`proc_job_windows_test.go`) are ones CI cannot run (§13).
 
 **The field.** `process_tree` is `direct` (the default, today's behaviour) or `job`
-(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-175-migrations)).
+(migration 113, [Data Model §4](../reference/data-model.md#4-migration-history-177-migrations)).
 The gateway refuses any other value (400 `runtime_spec.process_tree_invalid`) and
 pushes `"process_tree": "job"` only for a job spec, omitting it for `direct`, so every
 existing document and its ETag are byte-identical. The agent reads an absent or empty
@@ -7906,13 +7906,13 @@ meanwhile ([Workload Containers §3.4](workload-containers.md#34-lifecycle)). Th
 `workload` block's `images` (the image states, the allowlist verdict per image name, the Docker
 image store), a container entry's `running_image` and `switch_pending`,
 the `install` block's `images_dir` and the disk kinds `workload_images` and `docker_root`; the
-transfer report gained the phases `importing` and `preparing`. The gateway gained migrations 172 to
-174 and sends image uploads, image copies, the new document keys and `apply` only to an agent that
+transfer report gained the phases `importing` and `preparing`. The gateway gained migrations 173 to
+177 and sends image uploads, image copies, the new document keys and `apply` only to an agent that
 declares the matching feature, so no upgrade order is needed (an automatic image switch of a
 generic or MCP definition on an older agent fails with `copy.agent_too_old` instead)
-([Workload Images](workload-images.md), [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid),
-[ADR-199](../09-architecture-decisions.md#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host),
-[ADR-200](../09-architecture-decisions.md#adr-200--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)).
+([Workload Images](workload-images.md), [ADR-199](../09-architecture-decisions.md#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid),
+[ADR-200](../09-architecture-decisions.md#adr-200--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host),
+[ADR-201](../09-architecture-decisions.md#adr-201--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)).
 
 **`0.42.0` → `0.42.1` (Docker API floor) is PATCH.** No `agent.Features` entry changed and no wire
 shape changed; what an operator and the gateway observe did. The workload Docker client speaks the

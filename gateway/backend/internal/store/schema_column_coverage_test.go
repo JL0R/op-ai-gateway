@@ -208,12 +208,12 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 // TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice, ...Daily and
 // ...PerInstance,
 // whose buckets carry distinct non-zero names, seconds and energy.
-// workload_image_switches (migration 173) and workload_containers.image_auto_update
-// (migration 174) round-trip through TestConformanceWorkloadImageSwitches and
+// workload_image_switches (migration 174) and workload_containers.image_auto_update
+// (migration 175) round-trip through TestConformanceWorkloadImageSwitches and
 // TestConformanceWorkloadContainerImageAutoUpdate;
-// workload_image_problem_dismissals (migration 176) through
+// workload_image_problem_dismissals (migration 177) through
 // TestConformanceWorkloadImageProblemDismissals, its dismissed_by through
-// TestMigration176CreatesWorkloadImageProblemDismissals.
+// TestMigration177CreatesWorkloadImageProblemDismissals.
 func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"workload_containers": {
@@ -235,7 +235,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 		"workload_image_problem_dismissals": {
 			seeded: []string{"dismissed_at", "problem_key"},
 			ignored: map[string]string{
-				"dismissed_by": "an audit column no reader returns; TestMigration176CreatesWorkloadImageProblemDismissals reads it back by a direct select",
+				"dismissed_by": "an audit column no reader returns; TestMigration177CreatesWorkloadImageProblemDismissals reads it back by a direct select",
 			},
 		},
 		"resource_group_containers": {

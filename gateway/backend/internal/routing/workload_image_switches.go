@@ -33,7 +33,7 @@ const (
 var ErrWorkloadImageSwitchNotFound = errors.New("workload image switch not found")
 
 // WorkloadImageSwitch is one change of a container definition from one image
-// version to another (migration 173). It has no foreign key: a deleted
+// version to another (migration 174). It has no foreign key: a deleted
 // definition keeps its history. AppliedAt is nil until the switch took effect.
 type WorkloadImageSwitch struct {
 	ID          string
@@ -68,7 +68,7 @@ type WorkloadImageSwitchStore interface {
 	// oldest first; never nil.
 	OpenWorkloadImageSwitches(ctx context.Context) ([]WorkloadImageSwitch, error)
 	// DismissWorkloadImageProblem records that by dismissed the workload
-	// image problem key at at (migration 176); dismissing a key again
+	// image problem key at at (migration 177); dismissing a key again
 	// replaces who and when.
 	DismissWorkloadImageProblem(ctx context.Context, key, by string, at time.Time) error
 	// WorkloadImageProblemDismissals is every dismissed problem key with

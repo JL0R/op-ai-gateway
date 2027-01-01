@@ -10,11 +10,11 @@ import (
 	"time"
 )
 
-// TestMigration174AddsImageAutoUpdate runs migration 174 against a genuine
+// TestMigration175AddsImageAutoUpdate runs migration 175 against a genuine
 // version-173 database holding a workload container: workload_containers
 // gains image_auto_update, false for the existing row, and replaying the
 // migration is harmless.
-func TestMigration174AddsImageAutoUpdate(t *testing.T) {
+func TestMigration175AddsImageAutoUpdate(t *testing.T) {
 	forEachDialectMigratedTo(t, 173, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
@@ -28,8 +28,8 @@ func TestMigration174AddsImageAutoUpdate(t *testing.T) {
 		if err := s.Migrate(ctx); err != nil {
 			t.Fatalf("migrate to head: %v", err)
 		}
-		if err := rerun(ctx, s, migration174Up); err != nil {
-			t.Fatalf("re-running migration174Up: %v", err)
+		if err := rerun(ctx, s, migration175Up); err != nil {
+			t.Fatalf("re-running migration175Up: %v", err)
 		}
 		if cols := tableColumns(ctx, t, s, "workload_containers"); !slices.Contains(cols, "image_auto_update") {
 			t.Fatalf("workload_containers lacks image_auto_update: %v", cols)

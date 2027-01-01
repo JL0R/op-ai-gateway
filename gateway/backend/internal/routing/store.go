@@ -308,7 +308,7 @@ type AIServer struct {
 	// needs the storage role). Default false. Written by CreateAIServer and
 	// UpdateAIServer like the other booleans. Routing never reads it.
 	FilesAllowed bool
-	// StorageWorkloadImages (migration 175) marks a storage server the gateway
+	// StorageWorkloadImages (migration 176) marks a storage server the gateway
 	// imports the reference workload images onto (an image storage server).
 	// Default false. Written by CreateAIServer and afterwards only by
 	// SetServerStorageWorkloadImages, never by UpdateAIServer. Routing never

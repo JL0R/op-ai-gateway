@@ -30,15 +30,15 @@ model with stable codes, drift with its self-heal, stall detection, the problems
 attention badge ([§18](#18-monitoring)); every code with its operator text and remedy is in
 [§20](#20-codes-and-remedies).
 
-Decision records: [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
+Decision records: [ADR-199](../09-architecture-decisions.md#adr-199--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
 (the storage kind and the reference form),
-[ADR-199](../09-architecture-decisions.md#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
+[ADR-200](../09-architecture-decisions.md#adr-200--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
 (the copy and the local import) and
-[ADR-200](../09-architecture-decisions.md#adr-200--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)
+[ADR-201](../09-architecture-decisions.md#adr-201--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)
 (switching) and
-[ADR-201](../09-architecture-decisions.md#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
+[ADR-202](../09-architecture-decisions.md#adr-202--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
 (the reference build) and
-[ADR-202](../09-architecture-decisions.md#adr-202--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)
+[ADR-203](../09-architecture-decisions.md#adr-203--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)
 (the monitoring).
 Related chapters: [Storage Servers](storage-servers.md) (the catalog, uploads, ledger and
 copy jobs this builds on) and [Workload Containers](workload-containers.md) (the definitions
@@ -209,7 +209,7 @@ variant or platform; the platform set is metadata.
 | `version` | required, a safe segment; an operator's own label (the portal defaults it to the upload time, `YYYYMMDD-HHMM`) |
 | Files | the canonical OCI layout: `oci-layout`, `index.json` and `blobs/sha256/<64 hex>`, one file per distinct blob |
 | On disk (agent) | `<binaries root>/.images/<name>/<version>/` (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) |
-| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 172](../reference/data-model.md#4-migration-history-175-migrations)) |
+| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 173](../reference/data-model.md#4-migration-history-177-migrations)) |
 | Agent feature | `storage_images`, since agent 0.43.0 ([Agent Runtime §7](agent-runtime-manager.md#7-feature-negotiation)) |
 
 The layout lives below the **binaries directory** (`storage_binaries_dir`); a storage server
@@ -1111,7 +1111,7 @@ auto-update and auto-rollback in `service_workload_image_autoswitch.go`, the pic
 ### 17.1 Switches, their modes and states
 
 A switch is a row of `workload_image_switches`
-([Data Model](../reference/data-model.md#workload-servers), [migration 173](../reference/data-model.md#4-migration-history-175-migrations)):
+([Data Model](../reference/data-model.md#workload-servers), [migration 174](../reference/data-model.md#4-migration-history-177-migrations)):
 `id` (`wis_` + 32 hex), the definition (`container_id`), its `server_id`, the `image_name`, the
 `from_image` and `to_image` references, `mode`, `state`, `initiated_by` (the user, or
 `system:image-rollout`), `error_code`, `created_at`, `updated_at` and `applied_at` (null until it
@@ -1269,7 +1269,7 @@ holds it.
 
 ### 17.5 Auto-update
 
-`workload_containers.image_auto_update` ([migration 174](../reference/data-model.md#4-migration-history-175-migrations),
+`workload_containers.image_auto_update` ([migration 175](../reference/data-model.md#4-migration-history-177-migrations),
 an integer 0 or 1, default 0) moves a definition to the latest catalog version automatically.
 
 - **Defaults.** A definition created without the field gets it **on** when it is an agent
@@ -1649,7 +1649,7 @@ subcommands:
   writer, and the one for the containerd store's OCI archive, are the same code the agent's
   import uses (`ociimage.WriteDockerArchive`, `ociimage.WriteOCIArchive`).
 
-**What makes the digest reproducible** ([ADR-201](../09-architecture-decisions.md#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)):
+**What makes the digest reproducible** ([ADR-202](../09-architecture-decisions.md#adr-202--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)):
 
 - One gzip layer per platform (best compression, no name, no mtime, unknown OS), one config and
   one manifest per platform, and the canonical index of [§2](#2-the-storage-kind-image) over
@@ -1680,7 +1680,7 @@ other fails.
 ### 19.3 The image storage servers
 
 A storage server is marked as an **image storage server** with `ai_servers.storage_workload_images`
-(migration 175, `PUT /api/portal/storage-servers/{id}/workload-images`, the manage right on that
+(migration 176, `PUT /api/portal/storage-servers/{id}/workload-images`, the manage right on that
 server). The reference images are imported onto:
 
 - the marked storage servers; else

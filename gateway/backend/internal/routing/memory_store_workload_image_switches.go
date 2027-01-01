@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// --- WorkloadImageSwitchStore: image switches of a definition (migration 173) ---
+// --- WorkloadImageSwitchStore: image switches of a definition (migration 174) ---
 
 func copyWorkloadImageSwitch(sw WorkloadImageSwitch) WorkloadImageSwitch {
 	if sw.AppliedAt != nil {
@@ -96,7 +96,7 @@ func workloadImageSwitchNewer(a, b WorkloadImageSwitch) bool {
 	return a.ID > b.ID
 }
 
-// --- workload image problem dismissals (migration 176) ---
+// --- workload image problem dismissals (migration 177) ---
 
 // DismissWorkloadImageProblem upserts the dismissal, like the SQL store.
 func (m *MemoryStore) DismissWorkloadImageProblem(_ context.Context, key, _ string, at time.Time) error {

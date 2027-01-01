@@ -1100,7 +1100,7 @@ func TestAutoRollbackCountsOnlyTheNewImage(t *testing.T) {
 // agent definition goes through the idle gate: while a session still lives
 // on the new version, it waits (the auto switch is rolled back, nothing is
 // dropped), and it applies once the definition is idle (final review A-I2,
-// ADR-200: an automatic switch never ends a live session).
+// ADR-201: an automatic switch never ends a live session).
 func TestAutoRollbackOfAnAgentWaitsForIdle(t *testing.T) {
 	x, sw, g := autoSwitchedAgentGate(t)
 	x.session(t, "ags_fail", "ik_fail", x.e.now.Add(10*time.Second))

@@ -10,18 +10,18 @@ import (
 	"time"
 )
 
-// TestMigration176CreatesWorkloadImageProblemDismissals runs migration 176
+// TestMigration177CreatesWorkloadImageProblemDismissals runs migration 177
 // against a genuine version-175 database: the table appears with every
 // column, replaying the migration is harmless, and a dismissal written
 // through the store keeps who dismissed it.
-func TestMigration176CreatesWorkloadImageProblemDismissals(t *testing.T) {
+func TestMigration177CreatesWorkloadImageProblemDismissals(t *testing.T) {
 	forEachDialectMigratedTo(t, 175, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
 		if err := s.Migrate(ctx); err != nil {
 			t.Fatalf("migrate to head: %v", err)
 		}
-		if err := rerun(ctx, s, migration176Up); err != nil {
-			t.Fatalf("re-running migration176Up: %v", err)
+		if err := rerun(ctx, s, migration177Up); err != nil {
+			t.Fatalf("re-running migration177Up: %v", err)
 		}
 		cols := tableColumns(ctx, t, s, "workload_image_problem_dismissals")
 		for _, want := range []string{"problem_key", "dismissed_by", "dismissed_at"} {

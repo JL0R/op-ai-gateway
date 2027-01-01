@@ -204,11 +204,12 @@ var migrations = []migration{
 	{version: 168, name: "workload_container_volumes", up: migration168Up},
 	{version: 169, name: "workload_vm_isolation", up: migration169Up},
 	{version: 171, name: "agent_templates_catalog_allow_http", up: migration171Up},
-	{version: 172, name: "storage_packages_image_json", up: migration172Up},
-	{version: 173, name: "workload_image_switches", up: migration173Up},
-	{version: 174, name: "workload_containers_image_auto_update", up: migration174Up},
-	{version: 175, name: "ai_servers_storage_workload_images", up: migration175Up},
-	{version: 176, name: "workload_image_problem_dismissals", up: migration176Up},
+	{version: 172, name: "usage_vendor_account_snapshot", up: migration172Up},
+	{version: 173, name: "storage_packages_image_json", up: migration173Up},
+	{version: 174, name: "workload_image_switches", up: migration174Up},
+	{version: 175, name: "workload_containers_image_auto_update", up: migration175Up},
+	{version: 176, name: "ai_servers_storage_workload_images", up: migration176Up},
+	{version: 177, name: "workload_image_problem_dismissals", up: migration177Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7208,20 +7209,43 @@ func migration171Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "agent_templates", "catalog_allow_http integer not null default 0")
 }
 
-// migration172Up adds storage_packages.image_json: the OCI metadata of an
+// migration172Up adds the vendor account snapshot columns to usage_events
+// (ADR-198): what deleting an account froze onto its rows so the cost and the
+// account name survive the delete. account_deleted_at non-NULL marks a
+// snapshotted row; every existing row keeps the defaults (no snapshot).
+// addColumnIfMissing keeps the migration re-runnable.
+func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"account_name text not null default ''",
+		"account_owner_user_id text not null default ''",
+		"account_deleted_at " + dl.timestampType() + " null",
+		"snap_api_equiv_usd double precision null",
+		"snap_vendor_cost double precision null",
+		"snap_vendor_cost_unit text not null default ''",
+		"snap_vendor_cost_method text not null default ''",
+		"snap_vendor_cost_factor double precision null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "usage_events", col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migration173Up adds storage_packages.image_json: the OCI metadata of an
 // image package (empty for every other kind). addColumnIfMissing keeps the
 // migration re-runnable.
-func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "storage_packages", "image_json text not null default ''")
 }
 
-// migration173Up creates workload_image_switches: one row per change of a
+// migration174Up creates workload_image_switches: one row per change of a
 // container definition from one image version to another. It has no foreign
 // key to workload_containers: a deleted definition keeps its history (the
 // delete cancels its open switches). applied_at is null until the switch took
 // effect. The state index serves the open-switch list. The statements are
 // idempotent.
-func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
 	for _, stmt := range []string{
 		`create table if not exists workload_image_switches (
@@ -7246,42 +7270,42 @@ func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		`create index if not exists idx_workload_image_switches_state on workload_image_switches(state)`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("migration 173: %w", err)
+			return fmt.Errorf("migration 174: %w", err)
 		}
 	}
 	return nil
 }
 
-// migration174Up gives a workload container definition the image_auto_update
+// migration175Up gives a workload container definition the image_auto_update
 // flag (0/1, default 0): follow newer image versions automatically. An integer,
 // not boolean: sanitizeArgs binds a Go bool as 0/1 on both drivers, like the
 // other flags (user_agents_allowed, catalog_allow_http). addColumnIfMissing
 // keeps the migration re-runnable.
-func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+func migration175Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "image_auto_update integer not null default 0")
 }
 
-// migration175Up gives a server the storage_workload_images mark (0/1,
+// migration176Up gives a server the storage_workload_images mark (0/1,
 // default 0): a storage server the gateway imports the reference workload
 // images onto. An integer, not boolean, like the other ai_servers flags
 // (user_agents_allowed, files_allowed): sanitizeArgs binds a Go bool as 0/1
 // on both drivers. addColumnIfMissing keeps the migration re-runnable.
-func migration175Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+func migration176Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "storage_workload_images integer not null default 0")
 }
 
-// migration176Up creates workload_image_problem_dismissals: one row per
+// migration177Up creates workload_image_problem_dismissals: one row per
 // dismissed workload image problem, keyed by the problem's key (which names
 // the job or switch it comes from, so a recurrence has a new key), with who
 // dismissed it and when. The drift self-heal keeps its reset points here too,
 // under keys of their own prefix. The statement is idempotent.
-func migration176Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+func migration177Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	if _, err := tx.ExecContext(ctx, `create table if not exists workload_image_problem_dismissals (
 			problem_key text primary key,
 			dismissed_by text not null default '',
 			dismissed_at `+dl.timestampType()+` not null
 		)`); err != nil {
-		return fmt.Errorf("migration 176: %w", err)
+		return fmt.Errorf("migration 177: %w", err)
 	}
 	return nil
 }

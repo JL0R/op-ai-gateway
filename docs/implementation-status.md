@@ -2,17 +2,17 @@
 
 Branch `feat/591-workload-image-deploy`. Branch-local handoff state; removed before the pull
 request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md`,
-ADR-198, ADR-199, ADR-200, ADR-201 and ADR-202.
+ADR-199, ADR-200, ADR-201, ADR-202 and ADR-203.
 
 ## Phase 1: the storage kind `image` and upload (Tasks 1 to 8): done
 
 - Agent 0.43.0: package kind `image` (canonical OCI layout under `<binaries root>/.images/`),
   archive ingest with verification, feature `storage_images`.
-- Gateway: migration 172 (`storage_packages.image_json`), image upload and ingest settlement
+- Gateway: migration 173 (`storage_packages.image_json`), image upload and ingest settlement
   (`image.duplicate`, `upload.result_mismatch`), the catalog API, retention
   (`workload_images_retention`), definition validation for `op-images.invalid`.
 - Portal: the Workload images view and the upload dialog.
-- Docs: the chapter, ADR-198, data model, API surface, OpenAPI, config, feature list.
+- Docs: the chapter, ADR-199, data model, API surface, OpenAPI, config, feature list.
 
 ## Phase 1 checkpoint (Task 9): passed
 
@@ -41,7 +41,7 @@ ADR-198, ADR-199, ADR-200, ADR-201 and ADR-202.
 - Portal: the Roll out dialog, the matrix with job deep links, phase and disk-kind labels, no
   Copy action for image packages.
 - Docs (Task 20): the chapter's stage-two sections (§8 to §14, API, portal, operator notes,
-  codes), ADR-199, Workload Containers §2/§3.2/§3.4/§3.7/§14.3/§14.11 and the operator table,
+  codes), ADR-200, Workload Containers §2/§3.2/§3.4/§3.7/§14.3/§14.11 and the operator table,
   Workload Servers §5.4, Storage Servers (feature, install block, disk kinds, phases, copy entry),
   config-env (`OP_AGENT_WORKLOAD_IMAGE_DIR`), API surface and OpenAPI (the rollouts route, the
   matrix, the document keys, the copy refusal), the agent version log entry 0.42.1 to 0.43.0,
@@ -53,7 +53,7 @@ the point out):
 
 - Fixed: the storage job sweeper required the `ai` role of every copy target, so an image copy
   onto a workload-only server failed at the next sweep. It now requires `workload` for an image
-  copy and `ai` for every other copy (Workload Images §6, Storage Servers §16.3, ADR-199).
+  copy and `ai` for every other copy (Workload Images §6, Storage Servers §16.3, ADR-200).
 - Fixed: after Docker pruned a delivered image, a new copy of the same version failed
   `install.target_exists`. An image copy now replaces a recorded layout whose image the store no
   longer holds (Workload Images §9, §14, §15). A layout directory holding a file the record does
@@ -80,8 +80,8 @@ the point out):
   `apply: "when_idle"` keeps the running spec until the container is quiet (no call, pin
   or waiter), then applies the new spec; `switch_pending` in the report while it waits; the
   pending image stays in the keep set.
-- Gateway: migration 173 (`workload_image_switches`, modes manual, auto, rollback, move; states
-  queued, waiting_idle, applied, failed, rolled_back, superseded, cancelled) and migration 174
+- Gateway: migration 174 (`workload_image_switches`, modes manual, auto, rollback, move; states
+  queued, waiting_idle, applied, failed, rolled_back, superseded, cancelled) and migration 175
   (`workload_containers.image_auto_update`, integer 0/1); the switch, rollback, force and
   choices routes; one lock for every switch step and the editors' image writers, copies queued
   outside it as `system:image-rollout` with reason `switch`; the rollout loop (apply queued,
@@ -93,10 +93,10 @@ the point out):
 - Portal: the image picker with hints, the switch dialog with preview, rollback and "switch
   now".
 - Docs (Task 26): Workload Images §17 (switching) and the stage-three parts of §1, §4 to §8,
-  §12, §14 to §16, ADR-200, Workload Containers §2/§3.4/§3.7, Agent Workloads §3/§4.1, the
+  §12, §14 to §16, ADR-201, Workload Containers §2/§3.4/§3.7, Agent Workloads §3/§4.1, the
   agent feature list (fifty-two agent-only) and the 0.43.0 version entry, the data model
-  (migrations 173 and 174; the count anchor follows the highest migration, now
-  `4-migration-history-175-migrations`, in every link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
+  (migrations 175 and 175; the count anchor follows the highest migration, now
+  `4-migration-history-177-migrations`, in every link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
 
 Open findings from the Task 26 code read (not fixed):
 
@@ -187,7 +187,7 @@ the image. New facts:
   `ociimage.WriteDockerArchive` and `ociimage.WriteOCIArchive`. CI: `agent-image-changes`,
   `agent-image` (on the packed image too) and `agent-image-repro`; a tolerated repro difference
   gives a `::warning::` and a step summary, any other fails.
-- Import (Task 30): migration 175 (`ai_servers.storage_workload_images`), the mark route, the
+- Import (Task 30): migration 176 (`ai_servers.storage_workload_images`), the mark route, the
   manifest reader and the layout streamer (`gateway/workload_image_import.go`), the plan, ledger,
   backoff and view (`portal/service_workload_image_import.go`), `GET` and `POST`
   `/api/portal/workload-image-imports`, the system setting `workload_images_auto_import`
@@ -200,8 +200,8 @@ the image. New facts:
   or a refusing verdict holds it back.
 - Portal (Task 32): the storage panel, the import panel, the auto-import setting. The switch preview
   counts running instances with the shared `workloadStateRunning`.
-- Docs (Task 33): Workload Images §19 (and §1, §2, §6, §7, §14 to §16, §18), ADR-201, data model
-  (row 175, the `ai_servers` column, the anchor then `4-migration-history-174-migrations`, now 175), config-env, API surface, OpenAPI, development and quality (the three CI jobs), risks,
+- Docs (Task 33): Workload Images §19 (and §1, §2, §6, §7, §14 to §16, §18), ADR-202, data model
+  (row 175, the `ai_servers` column, the anchor then `4-migration-history-177-migrations`, now 175), config-env, API surface, OpenAPI, development and quality (the three CI jobs), risks,
   the index, `gateway/deploy/README.md`.
 
 ### Phase 4 checks still pending
@@ -226,7 +226,7 @@ the image. New facts:
   copy with no progress for 10 min is cancelled as `image.copy_stalled` and retried once (`retry_of`);
   a second stall fails it and blocks the pre-copy for good. Both passes run in the rollout loop after
   the pre-copy.
-- Problems list (Task 35, `portal/service_workload_image_problems.go`, migration 176
+- Problems list (Task 35, `portal/service_workload_image_problems.go`, migration 177
   `workload_image_problem_dismissals`): `GET /api/portal/workload-image-problems` and
   `POST …/{key}/retry` and `…/{key}/dismiss`; ten kinds, info rows not counted in
   `WorkloadImageDTO.problems`; dismissals global and never pruned; the drift reset points live in the
@@ -238,10 +238,10 @@ the image. New facts:
   with image, version, job, state and code.
 - Gateway log helper and the rollout pass spans (Task 37B): one `workload image: <step>` line per
   step (`portal/workload_image_log.go`) and one `gateway.WorkloadImageRollout.<pass>` span per
-  pass. Documented in Telemetry §8.5.3, Workload Images §18.6 and ADR-202.
+  pass. Documented in Telemetry §8.5.3, Workload Images §18.6 and ADR-203.
 - Docs (Task 38): Workload Images §18 (monitoring) and §20 (codes and remedies) and the stage-five
-  parts of §1 to §6, §13, §14 and §19.6, ADR-202, data model (row 176, the table, the anchor now
-  `4-migration-history-175-migrations` in every link), API surface and OpenAPI (the problems routes,
+  parts of §1 to §6, §13, §14 and §19.6, ADR-203, data model (row 176, the table, the anchor now
+  `4-migration-history-177-migrations` in every link), API surface and OpenAPI (the problems routes,
   `problems`, the states `missing` and `stalled`, the three error codes).
 
 Open findings from the Task 38 code read (docs describe the code):
@@ -269,7 +269,7 @@ Open findings from the Task 38 code read (docs describe the code):
 ## Next
 
 - The Final task: the whole-branch review, the full checks, the live checks above, merging
-  `origin/main` and re-checking the ADR number (ADR-202), the migration number (176) and `Version`,
+  `origin/main` and re-checking the ADR number (ADR-203), the migration number (176) and `Version`,
   folding the durable content into `docs/architecture/`, removing the branch-local working files,
   and the pull request.
 
