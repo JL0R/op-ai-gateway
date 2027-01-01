@@ -19391,89 +19391,55 @@ second sample on every reading; Docker 19.03 and older are long out of support).
 → [Workload Containers §3.1](cross-cutting/workload-containers.md#31-wiring),
 [Workload Servers §5.3](cross-cutting/workload-servers.md#53-detection).
 
+## ADR-198 — Workload images are storage packages kept as a canonical OCI layout and referenced under the reserved host op-images.invalid
 
-## ADR-198 — A vendor account delete freezes its read-time cost and name onto its usage rows
-
-**Context:** a vendor row's cost (ADR-125, ADR-126) and the account's name are resolved through
-the live account at read time. Deleting the account kept its `usage_events` rows (no foreign key on
-`account_id`) but lost everything that came from the account: the vendor cost (api-key price,
-subscription share, Copilot stated cost) and the method fell back to the API-equivalent with method
-`none`, the account-aware API-equivalent lookup went with it, and the name disappeared, so past cost
-reports changed after the fact (#595). The history should stay as it was at the moment of the delete,
-and a deleted provider should stay named, visibly but quietly marked as gone.
+**Context:** a workload container runs an image pinned by digest, and that image had to come from a
+registry the operator ran and kept reachable from every workload server: the last external dependency
+of an otherwise self-contained deployment, and the place where versions drift between servers (#591).
+The deployment already has storage servers with a catalog, chunked uploads, per-volume content stores
+and copy jobs. The first stage of moving images onto them has to settle what an image is in that
+catalog, what identifies it, what a definition calls it and what keeps the volume from filling.
 
 **Decision:**
 
-- **Snapshot on delete.** `DeleteVendorAccount` prices every spend row of the account with the live
-  read-time pricer (the same code as `priceRow`, with no viewer: the viewer only decides whether a
-  factor's evidence is shown, and evidence is not stored) and writes the result onto the rows before
-  it deletes the account: `account_name`, `account_owner_user_id`,
-  `account_deleted_at`, and the frozen `snap_api_equiv_usd`, `snap_vendor_cost` (before EUR
-  conversion, in `snap_vendor_cost_unit`, `''` when there is no cost), `snap_vendor_cost_method` and
-  `snap_vendor_cost_factor` (migration 172, no backfill). Rows are read and written in batches of
-  500 by `created_at`, each batch written as one `UPDATE … FROM (VALUES …)` statement. Once the caller
-  is authorized, the pass, the account delete and the sweep right after it run detached from the
-  request on one deadline of 10 minutes (`vendorSnapshotDeadline`), and the `DELETE` handler keeps its
-  response writable that long plus a minute, past the server's 30 s write timeout. A failed read of a pricing input (price history, usage snapshot, credit readings,
-  windows, calibration rows, price table or settings) or a failed write fails the delete with a
-  `500` and deletes nothing. A delete retried after a failed route delete overwrites the earlier
-  snapshots.
-- **Live while the account exists.** A row whose account still resolves ignores its snapshot: rows
-  and `VendorTokenSums` buckets are priced live, so ADR-126's learning and price-list changes keep
-  acting. The snapshot is a backup used only once the account is gone. The bucket identity carries the
-  snapshot parts, so a live account with partly snapshotted rows (a failed, retried delete) is never
-  merged into one bucket.
-- **Deleted and snapshotted.** Rows and buckets use the frozen figures. The cost is converted to EUR
-  with the current `currency_usd_per_eur` like any other row (conversion is a display concern, not part of
-  the frozen history). `estimated` follows the method (`learned`, `fallback_learned`, `manual`). A
-  stated-cost snapshotted bucket never counts as unpriced. Only the factor is kept of a share's
-  evidence; the evidence dies with the account.
-- **Sweeps for rows that arrive late.** Routing is not stopped before the delete, so requests still in
-  flight are recorded after the snapshot. The 120 s vendor request timeout bounds only non-streaming
-  calls; a stream has a first-byte budget and an idle watchdog but no total bound, so no single delay
-  covers every request. After a successful delete one synchronous sweep runs, then late sweeps back off
-  at 10 minutes, 1 hour, 6 hours and 24 hours (`vendorDeleteLateSweepDelays`). Each snapshots only the
-  still unsnapshotted rows, reusing the pricer built before the delete (its memoized plan and shares,
-  because the account's price history and readings cascade away with it); they run one at a time, each
-  on its own 10 minute deadline, and all four always fire (one that finds nothing costs one empty
-  listing). All are best effort and logged.
-- **Budget.** The snapshot sums live in the shared bucket pricer, so the admin vendor budget (ADR-127
-  kind 2) keeps counting a deleted account's snapshotted spend and deleting an account no longer frees
-  budget (it did before, a loophole). No spend-cache invalidation is needed. Per-account limits (`per_user`,
-  `total`) go with the account.
-- **The name.** Usage rows gain `account_deleted` and `account_deleted_at`. For a deleted, snapshotted
-  account the stored `account_name` is shown only to the stored former owner and to system admins
-  (the live CM and member rule cannot be evaluated any more; withholding is the safe side); everyone
-  else gets the id and the flag. A lookup error other than not-found leaves the row unflagged. The
-  portal shows the label muted (`text.secondary`) with ` · deleted` / ` · gelöscht` and a tooltip
-  naming the snapshot date; a withheld name shows the short id, the full id on the tooltip's first line.
-- **Not covered.** An account deleted before migration 172 has no snapshot and stays on the old fallback.
-  No code path hard-deletes a user today, so the `vendor_accounts.owner_user_id ... on delete cascade`
-  path is dormant; a future user hard-delete must call the snapshot for each owned account first.
+- **An image is a storage package of the kind `image`**, keyed by `(name, version)`, whose files are a
+  canonical OCI image layout (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) below
+  `<binaries dir>/.images/<name>/<version>/`. It is gated by the agent feature `storage_images` (agent
+  0.43.0) and its OCI metadata is one JSON column, `storage_packages.image_json` (migration 172). No new
+  table, and no schema change for the kind itself (`kind` has no CHECK).
+- **The storage agent builds the layout itself.** It reads an uploaded OCI archive (`docker buildx
+  --output type=oci`, or `docker save` on Docker 25+) in one streaming pass, verifies every blob
+  against its digest, skips attestation manifests and platforms other than `linux/amd64` and
+  `linux/arm64`, and writes a **canonical index** over the accepted platforms. The digest of that
+  index is the image's identity, so one image has one digest whatever tool produced the archive.
+- **A definition names an image as `op-images.invalid/<name>@sha256:<canonical index digest>`.** `.invalid`
+  is reserved (RFC 2606) and never resolves, so the reference cannot reach a real registry by accident;
+  the one index digest serves every platform. A definition on that host must be exactly this form
+  (`container.image_reference_invalid`); reads of stored definitions stay lenient about a tag.
+- **The catalog merges versions by index digest** across the storage servers a caller may read. "Latest"
+  is the newest **ready** version by build time, else by when the digest was first catalogued on any
+  server, never by import order. Hints and updates never move a definition to an older version.
+- **Retention** keeps the newest N ready versions per `(storage server, name)` (setting
+  `workload_images_retention`, default 3) ranked like the catalog, and deletes an older one only when no
+  definition of any owner pins its digest and no job, exclusion or metadata problem speaks against it;
+  under the catalog lock it re-checks that at least N ready versions remain.
+- **An identical image is refused, not merged:** a second upload with a ready package's index digest for
+  the same name on the same server fails `image.duplicate` and is removed.
 
-**Rejected:**
+**Consequence:** an operator uploads an image once and it is a catalogued, verified storage package that
+definitions can already name; nothing new is trusted: the allowlist on each workload server remains the
+only gate for running an image, and the bytes on the copy path of a later stage keep going storage to
+target. Uploaded bytes pass through the gateway once, as every upload does ([ADR-134](#adr-134--upload-bytes-stream-chunk-by-chunk-through-the-gateway-to-a-per-session-secret-storage-listener-and-are-never-stored-there)).
+The canonical digest differs from what `docker` prints for the archive, so the portal shows the reference
+to pin. An archive carrying platforms beyond amd64 and arm64 is stored without them. A version that is
+pinned keeps the volume use of its layers until the definition moves. Later stages (copy and local
+import, switching, the reference build, monitoring) build on this catalog and add their own decisions.
 
-- **Storing the cost when the row is written.** The stored value would never be shown while the account
-  lives (live wins), would be overwritten at the delete anyway, and would put pricing, including the
-  subscription factor's database reads, on the request path, plus a backfill job over the whole history.
-- **A tombstone table keeping the deleted account's pricing inputs.** It would keep repricing a dead
-  account; values on the rows freeze the figures once.
-- **Dropping the budget spend with the account.** It keeps the loophole that a delete frees budget.
-
-**Consequence:**
-
-- A past report of a deleted account no longer changes, apart from the EUR conversion rate.
-- The sweeps leave gaps, whose rows stay on the old fallback: a gateway restart before the last late
-  sweep (the timers live in memory), a stream still running 24 hours after the delete, a late row in a
-  subscription slot the pricer had not memoized before the delete (it may get method `none`), and a
-  sweep after a failed pricing read (the read error is sticky for the shared pricer, so the later
-  sweeps fail too).
-- A delete's duration scales with the account's row count. A client or proxy that gives up earlier
-  sees an error while the delete still completes server-side; an account whose snapshot takes longer
-  than the 10 minute deadline cannot be deleted in one go (each retry rewrites every row).
-- Accounts deleted before this change stay unrecoverable: nothing is left to recompute from.
-- A delete can now fail (`500`) where it could not before, if the database cannot be read or written.
-
-→ [External Vendor Accounts §5.6](cross-cutting/external-vendor-accounts.md#56-cost-price-table-and-api-equivalent),
-[HTTP API Surface](reference/api-surface.md#vendor-accounts-anbieter),
-[Data Model §4](reference/data-model.md#4-migration-history-171-migrations).
+**Rejected:** running a registry (the dependency this removes); serving the catalog to targets as a
+registry through the storage mirror's OCI adapter (the reference would be rewritten per server, every
+server would need a mirror profile, and VM hosts would wait for the mirror's VM path); keeping the
+original archive's index digest (it changes with whatever the building tool wrote, so one image could
+have several names); merging a duplicate upload silently (the operator asked for a new version and gets
+none; an explicit refusal names the identical one).
+→ [Workload Images](cross-cutting/workload-images.md),
+[Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog).

@@ -4538,14 +4538,18 @@ paths:
       tags: [portal]
       summary: Start a chunked upload into a storage server
       description: >
-        Body {kind (binary or model), category, name, version, variant, platform, archive_format
-        (zip or tar.gz, binaries only), shared (optional boolean: a shared
+        Body {kind (binary, model or image), category, name, version, variant, platform, archive_format
+        (zip or tar.gz, binaries only; oci for an image), shared (optional boolean: a shared
         package, never changed afterwards), files: [{rel_path, size,
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
         {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid,
-        storage.variant_requires_version or storage.invalid_platform; 409 storage.agent_too_old (the
+        storage.variant_requires_version or storage.invalid_platform; an image
+        is exactly one OCI archive file of at most 64 GiB named image.tar by the
+        server, with no category, variant or platform (400 storage.image_invalid
+        with a fixed reason; 409 storage.images_unsupported for an agent that
+        does not declare storage_images); 409 storage.agent_too_old (the
         request needs storage_versions, which the storage agent does not
         declare), storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
@@ -8017,6 +8021,42 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-images:
+    get:
+      tags: [portal]
+      summary: The workload images of the storage servers the caller may read
+      description: >
+        {data: [{name, latest_version, latest_index_digest, versions,
+        platforms, in_use}]} ordered by name. An image is a name; its versions
+        are the image packages of that name merged by index digest.
+        latest_version is the newest ready version ("" while none is ready),
+        platforms are those of that version and in_use counts the definitions
+        the caller manages that pin one of its versions. 409
+        workload.module_disabled or storage.module_disabled while either module
+        is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-images/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: One workload image with its versions
+      description: >
+        {name, latest_version, versions: [{version, reference, index_digest,
+        image, created_at, storage: [{server_id, server_name, package_id,
+        state}], used_by: [{container_id, name, workload_type, server_id,
+        server_name}]}]}, versions newest first. reference is
+        op-images.invalid/<name>@<index digest>. 404 workload_image.not_found
+        for an unknown or invalid name and for one the caller sees no version of;
+        409 workload.module_disabled or storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/workload/enabled:
     get:
       tags: [portal]
@@ -9237,7 +9277,11 @@ paths:
       1800): how long a proxied container connection may go without a byte in
       either direction; on the PUT an omitted or null value keeps the stored
       one, a value outside 60 to 86400 is a 400
-      system.workload_container_idle_timeout_invalid.
+      system.workload_container_idle_timeout_invalid. They also include the
+      integer workload_images_retention (default 3): how many ready versions of
+      each workload image stay per storage server; on the PUT an omitted or
+      null value keeps the stored one, a value outside 1 to 100 is a 400
+      system.workload_images_retention_invalid.
       They also include the files module settings, always present in the GET,
       with an omitted or null PUT value keeping the stored one: the boolean
       files_enabled (default false; effective only while storage_enabled is

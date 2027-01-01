@@ -110,7 +110,9 @@ the storage server keeps byte-identical files once, in a content store of hard l
 ([§7](#7-the-storage-catalog), [ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)),
 and gates the extract into a shared package ([§7.2](#72-compare-and-extract)). `storage_shared_packages` (agent 0.34.0) gates shared
 packages and their dependants on a copy target ([§7.1](#71-shared-packages),
-[§16.4](#164-the-target-pulls-verifies-and-installs)). The security model as a whole is summarized in
+[§16.4](#164-the-target-pulls-verifies-and-installs)). `storage_images` (agent 0.43.0) gates the package
+kind `image` on a storage server: the gateway sends an image upload only to an agent declaring it
+([Workload Images](workload-images.md)). The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
@@ -436,17 +438,22 @@ Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
-**A package** is a binary or a model on one storage server.
+**A package** is a binary, a model or an image on one storage server.
 
-| | Binary | Model |
-|---|---|---|
-| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` |
-| `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` |
-| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) |
-| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
-| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
-| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
-| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` |
+| | Binary | Model | Image |
+|---|---|---|---|
+| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` | `(name, version)` |
+| `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` | none |
+| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) | required, a safe segment (an operator label; the portal defaults it to the upload time) |
+| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` | none |
+| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none | none (the platform set is metadata) |
+| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments | exactly one OCI archive, named `image.tar` by the server (archive format `oci`, at most 64 GiB); the installed files are the canonical layout `oci-layout`, `index.json` and `blobs/sha256/<hex>` |
+| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` | `<binaries_dir>/.images/<name>/<version>/` |
+
+An **image** is a multi-platform OCI container image kept as a canonical OCI layout: its upload, the
+agent's verification, its metadata (`storage_packages.image_json`), the catalog across storage servers
+and its retention are described in [Workload Images](workload-images.md) (feature `storage_images`, agent
+0.43.0; an image upload is `409 storage.images_unsupported` for an older agent).
 
 An empty string means unset in every key part. The recorded file `rel_path` is the truth
 after an upload: a descriptor that overrides the platform changes only the catalog key,

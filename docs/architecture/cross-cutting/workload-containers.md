@@ -94,7 +94,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `slug` | Set on create only, never changed: 2 to 63 characters of `[a-z0-9-]`, starting with a letter or digit, unique across the gateway (`container.slug_invalid`, `container.slug_taken`). It names the container URL |
 | `name` | Free text; an empty name becomes the slug, on create and on update alike |
 | `server_id` | The workload server it runs on; the caller needs the workload right on it (`404 server.not_found` otherwise). Moving a definition to another server needs the workload right on both |
-| `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`) |
+| `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`). On the reserved host `op-images.invalid` it must be exactly `op-images.invalid/<name>@sha256:<64 lowercase hex>`, the reference of a catalogued image, else `container.image_reference_invalid` ([Workload Images §1](workload-images.md#1-the-reference-form)) |
 | `port` | The container port the URL proxies to, 1 to 65535 (`container.port_invalid`), or `null` for a container without a URL. Required for `on_demand` (`container.port_required_for_on_demand`) |
 | `health_path` | Optional, must start with `/` (`container.health_path_invalid`); the readiness probe ([§3.4](#34-lifecycle)) |
 | `args`, `env` | The command arguments and the plain environment; env names match `[A-Za-z_][A-Za-z0-9_]{0,127}` (`container.env_invalid`). An env value may hold at most 32 KiB and all arguments together 32 KiB (`container.document_too_large`, [§1.7](#17-size-limits)) |

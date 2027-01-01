@@ -6632,7 +6632,8 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Workload Containers §4.5](workload-containers.md#45-mcp-containers-the-moved-jwt-and-per-user-instances)), `Since: "0.37.0"`, and `workload_agent`
 ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`, and `router_boot_id`, `instance_last_stderr` and `instance_mask`
 ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), all three `Since: "0.39.0"`, and
-`workload_vm` ([Workload Containers §14](workload-containers.md#14-vm-isolation)), `Since: "0.42.0"`
+`workload_vm` ([Workload Containers §14](workload-containers.md#14-vm-isolation)), `Since: "0.42.0"`, and
+`storage_images` ([Workload Images](workload-images.md)), `Since: "0.43.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
