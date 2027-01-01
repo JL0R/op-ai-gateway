@@ -178,15 +178,22 @@ func validatePricingSourceURL(raw string) error {
 // activePriceList reads the stored admin price list; a read failure counts as
 // "none" (logged once) so pricing never blocks a read.
 func (s *Service) activePriceList(ctx context.Context) (store.PriceList, bool) {
+	pl, ok, _ := s.readActivePriceList(ctx)
+	return pl, ok
+}
+
+// readActivePriceList is activePriceList that also returns a failed read (then
+// logged once and read as no list).
+func (s *Service) readActivePriceList(ctx context.Context) (store.PriceList, bool, error) {
 	if s.priceLists == nil {
-		return store.PriceList{}, false
+		return store.PriceList{}, false, nil
 	}
 	pl, ok, err := s.priceLists.ActivePriceList(ctx)
 	if err != nil {
 		s.warnPriceTable(err)
-		return store.PriceList{}, false
+		return store.PriceList{}, false, err
 	}
-	return pl, ok
+	return pl, ok, nil
 }
 
 // priceTable is the price table in force: the admin-loaded list (else the
@@ -196,15 +203,27 @@ func (s *Service) activePriceList(ctx context.Context) (store.PriceList, bool) {
 // so pricing never blocks a read. The built table is memoised on (overrides,
 // active list identity); only the two cheap reads happen per call.
 func (s *Service) priceTable(ctx context.Context) *pricing.Table {
+	table, _ := s.readPriceTable(ctx)
+	return table
+}
+
+// readPriceTable is priceTable that also returns the first failed read of its
+// inputs; the table is then the fallback priceTable would serve.
+func (s *Service) readPriceTable(ctx context.Context) (*pricing.Table, error) {
 	var rawOverrides string
+	var readErr error
 	if s.settings != nil {
 		if values, err := s.settings.SystemSettings(ctx); err != nil {
 			s.warnPriceTable(err)
+			readErr = err
 		} else {
 			rawOverrides = values[vendorModelPriceOverridesKey]
 		}
 	}
-	list, hasList := s.activePriceList(ctx)
+	list, hasList, err := s.readActivePriceList(ctx)
+	if readErr == nil {
+		readErr = err
+	}
 	key := rawOverrides
 	if hasList {
 		key += "\x00" + priceListSource(list)
@@ -213,11 +232,11 @@ func (s *Service) priceTable(ctx context.Context) *pricing.Table {
 	s.priceCache.mu.Lock()
 	defer s.priceCache.mu.Unlock()
 	if s.priceCache.table != nil && s.priceCache.key == key {
-		return s.priceCache.table
+		return s.priceCache.table, readErr
 	}
 	table := s.buildPriceTable(rawOverrides, list, hasList)
 	s.priceCache.key, s.priceCache.table = key, table
-	return table
+	return table, readErr
 }
 
 // priceListSource identifies one load of a list (source plus load time).

@@ -203,6 +203,7 @@ func (vp *vendorPricer) plan(info vendorAccountInfo) *subscriptionPlan {
 	prices, err := s.routes.VendorAccountPrices(vp.ctx, info.acc.ID)
 	if err != nil {
 		log.Printf("portal: vendor cost prices of %q failed: %v", info.acc.ID, err)
+		vp.noteReadErr(err)
 		return nil
 	}
 	if len(prices) == 0 {
@@ -211,6 +212,7 @@ func (vp *vendorPricer) plan(info vendorAccountInfo) *subscriptionPlan {
 	p = &subscriptionPlan{info: info, prices: prices, calibs: map[windowKey]windowCalibration{}}
 	if snap, ok, err := s.routes.VendorAccountUsageByID(vp.ctx, info.acc.ID); err != nil {
 		log.Printf("portal: vendor cost usage snapshot of %q failed: %v", info.acc.ID, err)
+		vp.noteReadErr(err)
 	} else if ok {
 		p.snap = &snap
 		if limit, ok := creditPlanLimit(snap); ok {
@@ -242,6 +244,7 @@ func (vp *vendorPricer) creditPeriods(accountID string, snapReset *time.Time, sn
 	readings, err := vp.s.routes.VendorCreditReadings(vp.ctx, accountID, time.Time{}, readingsHorizon)
 	if err != nil {
 		log.Printf("portal: vendor credit readings of %q failed: %v", accountID, err)
+		vp.noteReadErr(err)
 	}
 	byEnd := groupCreditReadings(readings)
 	if snapReset != nil {
@@ -320,6 +323,7 @@ func (vp *vendorPricer) windows(p *subscriptionPlan) {
 		buckets, err := s.usage.VendorTokenSums(ctx, usage.Query{ScopeAll: true, AccountID: id}, "")
 		if err != nil {
 			log.Printf("portal: vendor window index of %q failed: %v", id, err)
+			vp.noteReadErr(err)
 			return nil, 0
 		}
 		minutes := map[int64]int{}
@@ -435,6 +439,7 @@ func (vp *vendorPricer) calibrationRows(ctx context.Context, p *subscriptionPlan
 	events, err := vp.s.usage.VendorAccountEvents(ctx, p.info.acc.ID, from, per.End)
 	if err != nil {
 		log.Printf("portal: vendor cost calibration rows of %q failed: %v", p.info.acc.ID, err)
+		vp.noteReadErr(err)
 		return nil, false
 	}
 	rows := make([]calibrationRow, 0, len(events))

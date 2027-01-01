@@ -271,6 +271,19 @@ type vendorPricer struct {
 	// memoizes, per account id, whether the viewer may see a factor's evidence.
 	viewer   auth.Token
 	evidence map[string]bool
+	// readErr is the first failed read of a pricing input (price table,
+	// price history, usage snapshot, credit readings, window index,
+	// calibration rows). Pricing stays fail-soft and only logs it; the delete
+	// snapshot checks it so it never freezes figures priced without their
+	// inputs.
+	readErr error
+}
+
+// noteReadErr keeps the first failed read of a pricing input (nil is none).
+func (vp *vendorPricer) noteReadErr(err error) {
+	if vp.readErr == nil {
+		vp.readErr = err
+	}
 }
 
 func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
@@ -283,7 +296,9 @@ func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
 // priceTable is the call's price table, read once.
 func (vp *vendorPricer) priceTable() *pricing.Table {
 	if vp.table == nil {
-		vp.table = vp.s.priceTable(vp.ctx)
+		var err error
+		vp.table, err = vp.s.readPriceTable(vp.ctx)
+		vp.noteReadErr(err)
 	}
 	return vp.table
 }

@@ -51,7 +51,9 @@ func (vp *vendorPricer) rowSnapshot(info vendorAccountInfo, row usage.Row, delet
 // snapshotVendorAccount writes a snapshot onto the spend rows of info.acc (every
 // one, an earlier snapshot overwritten, or only the unsnapshotted ones when
 // unsnapshottedOnly), in batches of vendorSnapshotBatch, using vp (whose
-// memoized plan and shares must already hold the account's pricing inputs).
+// memoized plan and shares must already hold the account's pricing inputs). A
+// failed read of a pricing input (vp.readErr, sticky for vp) fails the pass
+// before the batch is written.
 func (s *Service) snapshotVendorAccount(ctx context.Context, vp *vendorPricer, info vendorAccountInfo, deletedAt time.Time, unsnapshottedOnly bool) error {
 	if s.usage == nil {
 		return nil
@@ -69,6 +71,10 @@ func (s *Service) snapshotVendorAccount(ctx context.Context, vp *vendorPricer, i
 		rows := make([]usage.RowSnapshot, len(events))
 		for i, e := range events {
 			rows[i] = usage.RowSnapshot{EventID: e.ID, Snapshot: vp.rowSnapshot(info, usage.Row{Event: e}, deletedAt)}
+		}
+		if vp.readErr != nil {
+			// a missing pricing input would freeze degraded figures for good
+			return fmt.Errorf("price rows of vendor account %q to snapshot: %w", info.acc.ID, vp.readErr)
 		}
 		if err := s.usage.WriteAccountSnapshots(ctx, rows); err != nil {
 			return fmt.Errorf("write snapshots of vendor account %q: %w", info.acc.ID, err)

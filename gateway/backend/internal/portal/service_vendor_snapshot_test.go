@@ -29,9 +29,9 @@ func enableVendorAccountsOn(t *testing.T, svc *Service) {
 // snapshotsByID reads every recorded row's snapshot back from the recorder.
 func snapshotsByID(t *testing.T, svc *Service) map[string]*usage.AccountSnapshot {
 	t.Helper()
-	rec, ok := svc.usage.(*usage.Recorder)
+	rec, ok := svc.usage.(interface{ All() []usage.Event })
 	if !ok {
-		t.Fatalf("usage store is %T, want *usage.Recorder", svc.usage)
+		t.Fatalf("usage store is %T, want one backed by a *usage.Recorder", svc.usage)
 	}
 	out := map[string]*usage.AccountSnapshot{}
 	for _, e := range rec.All() {
@@ -263,5 +263,67 @@ func TestRetriedDeleteOverwritesSnapshot(t *testing.T) {
 		if s == nil || !s.DeletedAt.Equal(second.Truncate(time.Second)) {
 			t.Fatalf("row %s snapshot = %+v, want DeletedAt of the second delete %v", id, s, second.Truncate(time.Second))
 		}
+	}
+}
+
+// failingPricesRoutes is a routing store whose price-history read fails.
+type failingPricesRoutes struct {
+	routing.Store
+	err error
+}
+
+func (f failingPricesRoutes) VendorAccountPrices(context.Context, string) ([]routing.VendorAccountPrice, error) {
+	return nil, f.err
+}
+
+// failingCalibrationUsage is a usage store whose calibration read (the
+// account's events of a window) fails.
+type failingCalibrationUsage struct {
+	*usage.Recorder
+	err error
+}
+
+func (f failingCalibrationUsage) VendorAccountEvents(context.Context, string, time.Time, time.Time) ([]usage.Event, error) {
+	return nil, f.err
+}
+
+// TestDeleteAbortsWhenPricingInputsFail: a subscription row priced without
+// its price history or its calibration rows would be frozen as degraded for
+// good (the inputs cascade away with the account), so such a read error
+// fails the delete; the live read path with the same stores still degrades
+// softly.
+func TestDeleteAbortsWhenPricingInputsFail(t *testing.T) {
+	boom := errors.New("pricing input boom")
+	for name, broken := range map[string]func(svc *Service){
+		"price history": func(svc *Service) { svc.routes = failingPricesRoutes{Store: svc.routes, err: boom} },
+		"calibration rows": func(svc *Service) {
+			svc.usage = failingCalibrationUsage{Recorder: svc.usage.(*usage.Recorder), err: boom}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 2)
+			events = append(events, subRow("t", at(2, 10, 30), 0.80, -1, &resW1, weekMinutes))
+			svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
+			enableVendorAccountsOn(t, svc)
+			broken(svc)
+
+			live := usageRowsByID(t, svc)["t"]
+			if live.APIEquivUSD == nil || !near(*live.APIEquivUSD, 0.80) || live.VendorCostMethod == string(vendorCostLearned) {
+				t.Fatalf("live row with a failing input = equiv %v method %q, want 0.80 and a degraded method", live.APIEquivUSD, live.VendorCostMethod)
+			}
+
+			deleted, err := svc.DeleteVendorAccount(context.Background(), vendorStatsPrincipal, "acc_1")
+			if !errors.Is(err, boom) || deleted {
+				t.Fatalf("DeleteVendorAccount = %v, %v, want false and the read error", deleted, err)
+			}
+			if _, err := svc.routes.VendorAccountByID(context.Background(), "acc_1"); err != nil {
+				t.Fatalf("account gone after a failed pricing read: %v", err)
+			}
+			for id, s := range snapshotsByID(t, svc) {
+				if s != nil {
+					t.Fatalf("row %s snapshotted with a failing input: %+v", id, s)
+				}
+			}
+		})
 	}
 }
