@@ -48,11 +48,6 @@ const ImageReasonNotReadyOnServer = "image.not_ready_on_server"
 // maxImageSwitchDefinitions bounds the definitions of one switch request.
 const maxImageSwitchDefinitions = 64
 
-// imageMovePrefix is the optional prefix of a registry repository's last
-// path component that a move to the catalog drops (op-agent-codex matches
-// agent-codex).
-const imageMovePrefix = "op-"
-
 // ImageSwitchRequest switches 1 to 64 definitions to version ToVersion of
 // the image Name; an empty ToVersion means the latest.
 type ImageSwitchRequest struct {
@@ -102,44 +97,6 @@ type WorkloadImageSwitchDTO struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 	AppliedAt   *time.Time `json:"applied_at"`
-}
-
-// WorkloadImageChoiceDTO is one image of the picker with its ready
-// versions, newest first.
-type WorkloadImageChoiceDTO struct {
-	Name     string                          `json:"name"`
-	Versions []WorkloadImageChoiceVersionDTO `json:"versions"`
-}
-
-// WorkloadImageChoiceVersionDTO is a version the picker offers: its label,
-// the reference an editor writes, what "newest" compares (the build time of
-// a reference build, else when the version was first catalogued) and whether
-// it is the latest.
-type WorkloadImageChoiceVersionDTO struct {
-	Version   string    `json:"version"`
-	Reference string    `json:"reference"`
-	BuiltAt   time.Time `json:"built_at"`
-	Latest    bool      `json:"latest"`
-}
-
-// WorkloadImageHintDTO is the "new version available" hint of a definition
-// on an older catalogued version: the image, its current and latest version,
-// the latest reference, and whether the latest is ready on the definition's
-// server.
-type WorkloadImageHintDTO struct {
-	Name            string `json:"name"`
-	CurrentVersion  string `json:"current_version"`
-	LatestVersion   string `json:"latest_version"`
-	LatestReference string `json:"latest_reference"`
-	ReadyOnServer   bool   `json:"ready_on_server"`
-}
-
-// WorkloadImageMoveDTO is the "move to the catalog image" offer of a
-// definition whose image the catalog does not know (imageMoveCandidate).
-type WorkloadImageMoveDTO struct {
-	Name            string `json:"name"`
-	LatestVersion   string `json:"latest_version"`
-	LatestReference string `json:"latest_reference"`
 }
 
 // --- rights -------------------------------------------------------------------
@@ -461,65 +418,135 @@ func (s *Service) PreviewWorkloadImageSwitch(ctx context.Context, principal auth
 }
 
 // ApplyWorkloadImageSwitch switches the requested definitions (spec §5.8).
-// Each one gets a switch initiated by the caller, manual, or move when the
-// catalog does not know its image; an open switch of the same definition is
-// superseded. A target ready on the definition's server is applied at once;
-// any other switch is queued and its copy starts (as the image-rollout
-// system, reason switch). A definition the preview refuses, and one already
-// on the target, get no switch.
+// Under imageSwitchMu each definition is read again: one that is gone or
+// moved to another server since the preview is left out. The definition's
+// open switches are superseded first, so the caller's latest choice wins,
+// and one already on the target gets nothing more. Any other gets a switch
+// initiated by the caller, manual, or move when the catalog does not know
+// its image. A target ready on the server is applied at once; any other
+// switch is queued and its copy starts (as the image-rollout system, reason
+// switch). A definition the preview refuses gets nothing.
 func (s *Service) ApplyWorkloadImageSwitch(ctx context.Context, principal auth.Token, req ImageSwitchRequest) ([]WorkloadImageSwitchDTO, error) {
 	plan, err := s.planImageSwitch(ctx, principal, req)
 	if err != nil {
 		return nil, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	out := []WorkloadImageSwitchDTO{}
 	for _, row := range plan.rows {
-		if row.preview.Refusal != "" || row.c.Image == plan.target.ref {
+		if row.preview.Refusal != "" {
 			continue
 		}
-		now := s.clock().UTC()
-		sw := routing.WorkloadImageSwitch{
-			ID: "wis_" + compactRandomHex(16), ContainerID: row.c.ID, ServerID: row.c.ServerID, ImageName: plan.target.name,
-			FromImage: row.c.Image, ToImage: plan.target.ref, Mode: imageSwitchMode(plan.versions, row.c.Image),
-			State: routing.WorkloadImageSwitchQueued, InitiatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
-		}
-		if sw, err = s.recordImageSwitch(ctx, sw, row.preview.ReadyOnServer); err != nil {
+		sw, recorded, err := s.switchImageRowLocked(ctx, principal, plan, row)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, imageSwitchDTO(sw, plan.versions))
+		if recorded {
+			out = append(out, imageSwitchDTO(sw, plan.versions))
+		}
 	}
 	return out, nil
 }
 
-// recordImageSwitch stores sw (queued) after superseding its definition's
-// open switches, then applies it when ready, else queues the copy of its
-// target. It returns the switch as stored.
-func (s *Service) recordImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch, ready bool) (routing.WorkloadImageSwitch, error) {
-	if err := s.endOpenImageSwitches(ctx, sw.ContainerID, routing.WorkloadImageSwitchSuperseded, sw.CreatedAt); err != nil {
-		return routing.WorkloadImageSwitch{}, err
+// switchImageRowLocked is ApplyWorkloadImageSwitch for one row; the caller
+// holds imageSwitchMu. recorded is false when the row gets no switch.
+func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token, plan imageSwitchPlan, row imageSwitchRow) (sw routing.WorkloadImageSwitch, recorded bool, err error) {
+	c, err := s.routes.WorkloadContainer(ctx, row.c.ID)
+	if errors.Is(err, storeerr.ErrNotFound) {
+		return routing.WorkloadImageSwitch{}, false, nil
+	}
+	if err != nil || c.ServerID != row.c.ServerID {
+		return routing.WorkloadImageSwitch{}, false, err
+	}
+	now := s.clock().UTC()
+	if err := s.endOpenImageSwitches(ctx, c.ID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+		return routing.WorkloadImageSwitch{}, false, err
+	}
+	if c.Image == plan.target.ref {
+		return routing.WorkloadImageSwitch{}, false, nil
+	}
+	sw = routing.WorkloadImageSwitch{
+		ID: "wis_" + compactRandomHex(16), ContainerID: c.ID, ServerID: c.ServerID, ImageName: plan.target.name,
+		FromImage: c.Image, ToImage: plan.target.ref, Mode: imageSwitchMode(plan.versions, c.Image),
+		State: routing.WorkloadImageSwitchQueued, InitiatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
 	}
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, sw); err != nil {
-		return routing.WorkloadImageSwitch{}, err
+		return routing.WorkloadImageSwitch{}, false, err
 	}
 	logImageSwitch("workload image: switch recorded", sw)
-	if ready {
-		return s.applyAndMarkImageSwitch(ctx, sw, sw.CreatedAt)
+	if row.preview.ReadyOnServer {
+		sw, _, err = s.applyImageSwitchLocked(ctx, sw.ID, routing.WorkloadImageSwitchQueued, now)
+		return sw, true, err
 	}
-	return sw, s.queueImageSwitchCopy(ctx, &sw, sw.CreatedAt)
+	return sw, true, s.queueImageSwitchCopy(ctx, &sw, now)
 }
 
-// applyAndMarkImageSwitch applies sw and records it applied at now.
-func (s *Service) applyAndMarkImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch, now time.Time) (routing.WorkloadImageSwitch, error) {
-	if err := s.applyImageSwitch(ctx, sw); err != nil {
-		return routing.WorkloadImageSwitch{}, err
+// errImageSwitchStale is a switch whose definition changed since it was
+// recorded: it moved to another server, or runs an image other than the
+// switch's from-image (or, for a switch waiting for idle, its target).
+var errImageSwitchStale = errors.New("workload image: the definition changed since the switch was recorded")
+
+// applyImageSwitchLocked applies switch id at now when it is still in state
+// expect; the caller holds imageSwitchMu. The switch and its definition are
+// read again: a switch in another state is left as it is, one whose
+// definition is gone is cancelled, and one whose definition changed
+// (errImageSwitchStale) is superseded; applied is false for all three. An
+// applied rollback marks the switch it reverses (the definition's latest
+// applied one, from its target back to its from-image) rolled_back. The
+// switch's AppliedAt is after every earlier applied switch of the
+// definition (nextImageSwitchAppliedAt).
+func (s *Service) applyImageSwitchLocked(ctx context.Context, id, expect string, now time.Time) (sw routing.WorkloadImageSwitch, applied bool, err error) {
+	if sw, err = s.routes.WorkloadImageSwitch(ctx, id); err != nil || sw.State != expect {
+		return sw, false, err
 	}
-	at := now
+	prev, hasPrev, err := s.latestAppliedImageSwitch(ctx, sw.ContainerID)
+	if err != nil {
+		return sw, false, err
+	}
+	err = s.applyImageSwitch(ctx, sw)
+	switch {
+	case errors.Is(err, ErrContainerNotFound):
+		return s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchCancelled, now)
+	case errors.Is(err, errImageSwitchStale):
+		return s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchSuperseded, now)
+	case err != nil:
+		return sw, false, err
+	}
+	if sw.Mode == routing.WorkloadImageSwitchRollback && hasPrev && prev.ToImage == sw.FromImage && prev.FromImage == sw.ToImage {
+		if _, _, err := s.endImageSwitch(ctx, prev, routing.WorkloadImageSwitchRolledBack, now); err != nil {
+			return sw, false, err
+		}
+	}
+	at := nextImageSwitchAppliedAt(prev, hasPrev, now)
 	sw.State, sw.ErrorCode, sw.UpdatedAt, sw.AppliedAt = routing.WorkloadImageSwitchApplied, "", now, &at
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
-		return routing.WorkloadImageSwitch{}, err
+		return sw, false, err
 	}
 	logImageSwitch("workload image: switch applied", sw)
-	return sw, nil
+	return sw, true, nil
+}
+
+// nextImageSwitchAppliedAt is when a switch applied at now is recorded as
+// applied: now, or a microsecond (the coarsest store precision) after the
+// definition's latest applied switch prev when now is not after it, so the
+// latest applied switch is always the one applied last
+// (imageSwitchAppliedLater).
+func nextImageSwitchAppliedAt(prev routing.WorkloadImageSwitch, hasPrev bool, now time.Time) time.Time {
+	if hasPrev && prev.AppliedAt != nil && !now.After(*prev.AppliedAt) {
+		return prev.AppliedAt.Add(time.Microsecond)
+	}
+	return now
+}
+
+// endImageSwitch moves sw to state at now; applied is always false.
+func (s *Service) endImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch, state string, now time.Time) (routing.WorkloadImageSwitch, bool, error) {
+	sw.State, sw.UpdatedAt = state, now
+	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
+		return sw, false, err
+	}
+	logImageSwitch("workload image: switch ended", sw)
+	return sw, false, nil
 }
 
 // queueImageSwitchCopy queues the copy of sw's catalog target onto its
@@ -552,8 +579,11 @@ func (s *Service) queueImageSwitchCopy(ctx context.Context, sw *routing.Workload
 
 // applyImageSwitch rewrites the image of sw's definition to sw.ToImage: the
 // store update, dropIfChanged (an agent definition's sessions end) and the
-// push of its server's workload document. A definition that is gone is
-// ErrContainerNotFound.
+// push of its server's workload document. The caller holds imageSwitchMu.
+// The definition is read again and must still be on sw's server and run
+// sw.FromImage (a switch waiting for idle may also find its target written
+// already, which is pushed again), else errImageSwitchStale and nothing is
+// written; a definition that is gone is ErrContainerNotFound.
 func (s *Service) applyImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch) error {
 	c, err := s.routes.WorkloadContainer(ctx, sw.ContainerID)
 	if errors.Is(err, storeerr.ErrNotFound) {
@@ -562,15 +592,21 @@ func (s *Service) applyImageSwitch(ctx context.Context, sw routing.WorkloadImage
 	if err != nil {
 		return err
 	}
-	drop := s.agentDropCheckOf(ctx, c)
-	c.Image, c.UpdatedAt = sw.ToImage, s.clock().UTC()
-	if err := s.routes.UpdateWorkloadContainer(ctx, c); err != nil {
-		if errors.Is(err, storeerr.ErrNotFound) {
-			return ErrContainerNotFound
-		}
-		return err
+	expected := c.Image == sw.FromImage || (sw.State == routing.WorkloadImageSwitchWaitingIdle && c.Image == sw.ToImage)
+	if c.ServerID != sw.ServerID || !expected {
+		return errImageSwitchStale
 	}
-	s.dropIfChanged(ctx, drop, c)
+	if c.Image != sw.ToImage {
+		drop := s.agentDropCheckOf(ctx, c)
+		c.Image, c.UpdatedAt = sw.ToImage, s.clock().UTC()
+		if err := s.routes.UpdateWorkloadContainer(ctx, c); err != nil {
+			if errors.Is(err, storeerr.ErrNotFound) {
+				return ErrContainerNotFound
+			}
+			return err
+		}
+		s.dropIfChanged(ctx, drop, c)
+	}
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }
@@ -578,6 +614,7 @@ func (s *Service) applyImageSwitch(ctx context.Context, sw routing.WorkloadImage
 // endOpenImageSwitches moves every open (queued or waiting_idle) switch of
 // the definition containerID to state at now: superseded by a newer switch
 // or an editor change of the image, cancelled by the definition's delete.
+// The caller holds imageSwitchMu.
 func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, state string, now time.Time) error {
 	list, err := s.routes.WorkloadImageSwitchesByContainer(ctx, containerID)
 	if err != nil {
@@ -587,11 +624,9 @@ func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, state s
 		if sw.State != routing.WorkloadImageSwitchQueued && sw.State != routing.WorkloadImageSwitchWaitingIdle {
 			continue
 		}
-		sw.State, sw.UpdatedAt = state, now
-		if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
+		if _, _, err := s.endImageSwitch(ctx, sw, state, now); err != nil {
 			return err
 		}
-		logImageSwitch("workload image: switch ended", sw)
 	}
 	return nil
 }
@@ -599,6 +634,8 @@ func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, state s
 // cancelOpenImageSwitches cancels the open switches of a deleted definition;
 // a failure is logged (the delete itself went through).
 func (s *Service) cancelOpenImageSwitches(ctx context.Context, containerID string) {
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	if err := s.endOpenImageSwitches(ctx, containerID, routing.WorkloadImageSwitchCancelled, s.clock().UTC()); err != nil {
 		slog.Warn("workload image: cancelling the switches of a deleted definition failed", "definition", containerID, "err", err)
 	}
@@ -640,24 +677,34 @@ func (s *Service) imageSwitchDTOOf(ctx context.Context, sw routing.WorkloadImage
 // RollbackWorkloadImageSwitch goes back from switch id to the image it left
 // (spec §5.8): only the definition's latest applied switch, still in effect
 // (the definition runs its target on its server), else
-// ErrWorkloadImageRollbackNotLatest. It records a rollback switch from the
-// target back to the switch's from-image and applies it at once, with no
-// copy: the held rollback version is on the server, and a registry
-// reference is written as is. The switch becomes rolled_back.
+// ErrWorkloadImageRollbackNotLatest. It supersedes the definition's open
+// switches and records a rollback switch from the target back to the
+// switch's from-image. A registry reference, and a catalog version ready on
+// the server, are applied at once, and the switch becomes rolled_back; a
+// catalog version that is not ready there is queued with its copy (as the
+// image-rollout system, reason switch) and applied by
+// ApplyQueuedImageSwitches once ready. A rollback whose apply fails is
+// cancelled, so no later pass applies it behind the caller's back.
 func (s *Service) RollbackWorkloadImageSwitch(ctx context.Context, principal auth.Token, id string) (WorkloadImageSwitchDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	sw, c, err := s.authorizedImageSwitch(ctx, principal, id)
 	if err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
-	latest, ok, err := s.latestAppliedImageSwitch(ctx, sw.ContainerID)
+	latest, ok, err := s.rollbackableImageSwitch(ctx, c)
 	if err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
-	if !ok || latest.ID != sw.ID || c.Image != sw.ToImage || c.ServerID != sw.ServerID {
+	if !ok || latest.ID != sw.ID {
 		return WorkloadImageSwitchDTO{}, ErrWorkloadImageRollbackNotLatest
+	}
+	ready, err := s.imageReadyOn(ctx, c.ServerID, sw.FromImage)
+	if err != nil {
+		return WorkloadImageSwitchDTO{}, err
 	}
 	now := s.clock().UTC()
 	if err := s.endOpenImageSwitches(ctx, c.ID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
@@ -675,39 +722,103 @@ func (s *Service) RollbackWorkloadImageSwitch(ctx context.Context, principal aut
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, back); err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
-	if back, err = s.applyAndMarkImageSwitch(ctx, back, now); err != nil {
+	logImageSwitch("workload image: rollback recorded", back)
+	if !ready {
+		if err := s.queueImageSwitchCopy(ctx, &back, now); err != nil {
+			return WorkloadImageSwitchDTO{}, err
+		}
+		return s.imageSwitchDTOOf(ctx, back), nil
+	}
+	applied, _, err := s.applyImageSwitchLocked(ctx, back.ID, routing.WorkloadImageSwitchQueued, now)
+	if err != nil {
+		if _, _, endErr := s.endImageSwitch(ctx, back, routing.WorkloadImageSwitchCancelled, now); endErr != nil {
+			slog.Warn("workload image: cancelling a failed rollback failed", "switch", back.ID, "err", endErr)
+		}
 		return WorkloadImageSwitchDTO{}, err
 	}
-	sw.State, sw.UpdatedAt = routing.WorkloadImageSwitchRolledBack, now
-	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
-		return WorkloadImageSwitchDTO{}, err
-	}
-	logImageSwitch("workload image: switch rolled back", sw)
-	return s.imageSwitchDTOOf(ctx, back), nil
+	return s.imageSwitchDTOOf(ctx, applied), nil
 }
 
-// latestAppliedImageSwitch is the newest applied switch of the definition
-// containerID; ok is false when it has none.
+// imageReadyOn reports whether image can run on serverID without a copy: a
+// registry reference always (Docker pulls it as before), a catalog reference
+// when its version is ready there.
+func (s *Service) imageReadyOn(ctx context.Context, serverID, image string) (bool, error) {
+	_, digest, ok := routing.ParseImageReference(image)
+	if !ok {
+		return true, nil
+	}
+	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{{ID: serverID}})
+	if err != nil {
+		return false, err
+	}
+	return states[imageServerKey{IndexDigest: digest, ServerID: serverID}].State == WorkloadImageStateReady, nil
+}
+
+// imageSwitchAppliedLater reports whether the applied switch a is later than
+// b: the later AppliedAt wins, then the later UpdatedAt, then the later
+// CreatedAt, and the greater id as the last resort. It is the one order of
+// "the latest applied switch" (latestAppliedImageSwitch), which the
+// rollback, its hold and the definition's DTO share.
+func imageSwitchAppliedLater(a, b routing.WorkloadImageSwitch) bool {
+	var at, bt time.Time
+	if a.AppliedAt != nil {
+		at = *a.AppliedAt
+	}
+	if b.AppliedAt != nil {
+		bt = *b.AppliedAt
+	}
+	switch {
+	case !at.Equal(bt):
+		return at.After(bt)
+	case !a.UpdatedAt.Equal(b.UpdatedAt):
+		return a.UpdatedAt.After(b.UpdatedAt)
+	case !a.CreatedAt.Equal(b.CreatedAt):
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
+}
+
+// latestAppliedImageSwitch is the latest applied switch of the definition
+// containerID (imageSwitchAppliedLater); ok is false when it has none.
 func (s *Service) latestAppliedImageSwitch(ctx context.Context, containerID string) (routing.WorkloadImageSwitch, bool, error) {
 	list, err := s.routes.WorkloadImageSwitchesByContainer(ctx, containerID)
 	if err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
-	for _, sw := range list { // newest first
-		if sw.State == routing.WorkloadImageSwitchApplied {
-			return sw, true, nil
+	var latest routing.WorkloadImageSwitch
+	found := false
+	for _, sw := range list {
+		if sw.State == routing.WorkloadImageSwitchApplied && (!found || imageSwitchAppliedLater(sw, latest)) {
+			latest, found = sw, true
 		}
 	}
-	return routing.WorkloadImageSwitch{}, false, nil
+	return latest, found, nil
+}
+
+// rollbackableImageSwitch is the switch a rollback of the definition c may
+// reverse: its latest applied switch (latestAppliedImageSwitch) while still
+// in effect, so c runs its target on its server. The rollback, the rollback
+// hold of its from-image and the definition's latest_applied_switch share
+// it. ok is false when there is none.
+func (s *Service) rollbackableImageSwitch(ctx context.Context, c routing.WorkloadContainer) (routing.WorkloadImageSwitch, bool, error) {
+	sw, ok, err := s.latestAppliedImageSwitch(ctx, c.ID)
+	if err != nil || !ok || sw.ToImage != c.Image || sw.ServerID != c.ServerID {
+		return routing.WorkloadImageSwitch{}, false, err
+	}
+	return sw, true, nil
 }
 
 // ForceWorkloadImageSwitch is "switch now" on a switch waiting for its
 // definition to be idle: it is applied at once, which ends the live work the
-// preview named. Any other state is ErrWorkloadImageSwitchNotWaiting.
+// preview named. Any other state is ErrWorkloadImageSwitchNotWaiting. A
+// switch whose definition changed since is superseded instead
+// (applyImageSwitchLocked), and the answer shows it.
 func (s *Service) ForceWorkloadImageSwitch(ctx context.Context, principal auth.Token, id string) (WorkloadImageSwitchDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	sw, _, err := s.authorizedImageSwitch(ctx, principal, id)
 	if err != nil {
 		return WorkloadImageSwitchDTO{}, err
@@ -715,7 +826,7 @@ func (s *Service) ForceWorkloadImageSwitch(ctx context.Context, principal auth.T
 	if sw.State != routing.WorkloadImageSwitchWaitingIdle {
 		return WorkloadImageSwitchDTO{}, ErrWorkloadImageSwitchNotWaiting
 	}
-	if sw, err = s.applyAndMarkImageSwitch(ctx, sw, s.clock().UTC()); err != nil {
+	if sw, _, err = s.applyImageSwitchLocked(ctx, sw.ID, routing.WorkloadImageSwitchWaitingIdle, s.clock().UTC()); err != nil {
 		return WorkloadImageSwitchDTO{}, err
 	}
 	return s.imageSwitchDTOOf(ctx, sw), nil
@@ -726,12 +837,13 @@ func (s *Service) ForceWorkloadImageSwitch(ctx context.Context, principal auth.T
 // ApplyQueuedImageSwitches is one pass over the queued manual, rollback and
 // move switches (auto switches are the auto-switch pass's): a switch whose
 // catalog target is ready on its server is applied at now. A switch whose
-// definition is gone or moved to another server is cancelled; one whose
-// definition's image changed since it was recorded is superseded. A target
-// with no state on the server (its copy was never queued, or was cancelled)
-// gets its copy queued again. Both modules must be on, else the pass does
-// nothing. A failing switch is logged and left for the next pass; the
-// errors are joined.
+// definition is gone is cancelled; one whose definition moved to another
+// server or runs another image than the switch's from-image is superseded.
+// A target with no state on the server (its copy was never queued, or was
+// cancelled) gets its copy queued again; a failed copy is left. Each switch
+// is handled under imageSwitchMu and read again there. Both modules must be
+// on, else the pass does nothing. A failing switch is logged and left for
+// the next pass; the errors are joined.
 func (s *Service) ApplyQueuedImageSwitches(ctx context.Context, now time.Time) error {
 	if s.requireWorkloadImageModules(ctx) != nil {
 		return nil
@@ -758,7 +870,7 @@ func (s *Service) ApplyQueuedImageSwitches(ctx context.Context, now time.Time) e
 	}
 	var errs []error
 	for _, sw := range open {
-		if err := s.applyQueuedImageSwitch(ctx, sw, states, now); err != nil {
+		if err := s.applyQueuedImageSwitch(ctx, sw.ID, states, now); err != nil {
 			slog.Warn("workload image: applying a queued switch failed", "switch", sw.ID, "definition", sw.ContainerID, "err", err)
 			errs = append(errs, fmt.Errorf("switch %s: %w", sw.ID, err))
 		}
@@ -766,26 +878,25 @@ func (s *Service) ApplyQueuedImageSwitches(ctx context.Context, now time.Time) e
 	return errors.Join(errs...)
 }
 
-// applyQueuedImageSwitch is ApplyQueuedImageSwitches for one switch.
-func (s *Service) applyQueuedImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch, states map[imageServerKey]WorkloadImageServerState, now time.Time) error {
-	end := func(state string) error {
-		sw.State, sw.UpdatedAt = state, now
-		if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
-			return err
-		}
-		logImageSwitch("workload image: switch ended", sw)
-		return nil
+// applyQueuedImageSwitch is ApplyQueuedImageSwitches for the switch id,
+// under imageSwitchMu.
+func (s *Service) applyQueuedImageSwitch(ctx context.Context, id string, states map[imageServerKey]WorkloadImageServerState, now time.Time) error {
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
+	sw, err := s.routes.WorkloadImageSwitch(ctx, id)
+	if err != nil || sw.State != routing.WorkloadImageSwitchQueued {
+		return err
 	}
 	c, err := s.routes.WorkloadContainer(ctx, sw.ContainerID)
 	switch {
 	case errors.Is(err, storeerr.ErrNotFound):
-		return end(routing.WorkloadImageSwitchCancelled)
+		_, _, err = s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchCancelled, now)
+		return err
 	case err != nil:
 		return err
-	case c.ServerID != sw.ServerID:
-		return end(routing.WorkloadImageSwitchCancelled)
-	case c.Image != sw.FromImage:
-		return end(routing.WorkloadImageSwitchSuperseded)
+	case c.ServerID != sw.ServerID || c.Image != sw.FromImage:
+		_, _, err = s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchSuperseded, now)
+		return err
 	}
 	if _, digest, ok := routing.ParseImageReference(sw.ToImage); ok {
 		st, known := states[imageServerKey{IndexDigest: digest, ServerID: sw.ServerID}]
@@ -796,7 +907,7 @@ func (s *Service) applyQueuedImageSwitch(ctx context.Context, sw routing.Workloa
 			return s.queueImageSwitchCopy(ctx, &sw, now)
 		}
 	}
-	_, err = s.applyAndMarkImageSwitch(ctx, sw, now)
+	_, _, err = s.applyImageSwitchLocked(ctx, sw.ID, routing.WorkloadImageSwitchQueued, now)
 	return err
 }
 
@@ -847,7 +958,8 @@ func (e editorImageChange) written() string {
 
 // finishEditorImage runs what follows an editor save of c (as stored) by
 // principal that changed the image as change says (the zero change for a
-// create): a changed image supersedes the definition's open switches, and a
+// create); the caller holds imageSwitchMu when change changes the image: a
+// changed image supersedes the definition's open switches, and a
 // change to a catalog image is recorded as a switch, applied when it was
 // written, else queued with its copy. With firstCopy (a create, or a move to
 // another server) the copy of the catalog image c runs is queued when it is
@@ -888,10 +1000,16 @@ func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c
 }
 
 // recordEditorImageSwitch stores the switch of an editor save: applied when
-// the save wrote its target, else queued with its copy.
+// the save wrote its target (after every earlier applied switch of the
+// definition, nextImageSwitchAppliedAt), else queued with its copy. The
+// caller holds imageSwitchMu.
 func (s *Service) recordEditorImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch, written bool) error {
 	if written {
-		at := sw.CreatedAt
+		prev, hasPrev, err := s.latestAppliedImageSwitch(ctx, sw.ContainerID)
+		if err != nil {
+			return err
+		}
+		at := nextImageSwitchAppliedAt(prev, hasPrev, sw.CreatedAt)
 		sw.State, sw.AppliedAt = routing.WorkloadImageSwitchApplied, &at
 	}
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, sw); err != nil {
@@ -906,8 +1024,12 @@ func (s *Service) recordEditorImageSwitch(ctx context.Context, sw routing.Worklo
 
 // latestAgentCodexReference is the reference of the latest catalog version
 // of agent-codex, the default image of a new agent template (spec §5.5); ok
-// is false when the catalog has none.
+// is false when the catalog has none, or the storage module is off (a
+// catalog image cannot be copied to a server then).
 func (s *Service) latestAgentCodexReference(ctx context.Context) (string, bool, error) {
+	if s.RequireStorageModule(ctx) != nil {
+		return "", false, nil
+	}
 	versions, err := s.allImageVersions(ctx)
 	if err != nil {
 		return "", false, err
@@ -922,143 +1044,3 @@ func (s *Service) latestAgentCodexReference(ctx context.Context) (string, bool, 
 // defaultAgentImageName is the catalog image a new agent template defaults
 // to.
 const defaultAgentImageName = "agent-codex"
-
-// --- picker and hints -------------------------------------------------------------
-
-// WorkloadImageChoices lists the catalog for the image picker of the
-// definition editors: every image with its ready versions, newest first,
-// the latest marked. It needs the workload module and no storage right: it
-// shows only image names, versions and references (spec §5.11). With the
-// storage module off the list is empty.
-func (s *Service) WorkloadImageChoices(ctx context.Context, _ auth.Token) ([]WorkloadImageChoiceDTO, error) {
-	if err := s.RequireWorkloadModule(ctx); err != nil {
-		return nil, err
-	}
-	out := []WorkloadImageChoiceDTO{}
-	if s.RequireStorageModule(ctx) != nil {
-		return out, nil
-	}
-	versions, err := s.allImageVersions(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, name := range slices.Sorted(maps.Keys(versions)) {
-		latest := latestImageVersion(versions[name])
-		choice := WorkloadImageChoiceDTO{Name: name, Versions: []WorkloadImageChoiceVersionDTO{}}
-		for _, v := range versions[name] {
-			if !v.ready() || !v.hasMeta {
-				continue
-			}
-			choice.Versions = append(choice.Versions, WorkloadImageChoiceVersionDTO{
-				Version: v.head.Version, Reference: routing.ImageReference(name, v.meta.IndexDigest), BuiltAt: v.newness, Latest: v == latest,
-			})
-		}
-		if len(choice.Versions) > 0 {
-			out = append(out, choice)
-		}
-	}
-	return out, nil
-}
-
-// imageMoveCandidate is the catalog image of names a registry reference image
-// can move to: the last path component of its repository (without tag and
-// digest), or that component with an optional "op-" prefix dropped, equals
-// a name. ok is false when none does.
-func imageMoveCandidate(image string, names []string) (string, bool) {
-	repo, _, _ := strings.Cut(image, "@")
-	last := repo[strings.LastIndex(repo, "/")+1:]
-	last, _, _ = strings.Cut(last, ":")
-	for _, cand := range []string{last, strings.TrimPrefix(last, imageMovePrefix)} {
-		if cand != "" && slices.Contains(names, cand) {
-			return cand, true
-		}
-	}
-	return "", false
-}
-
-// imageHintSource computes the image hints of definitions, reading the
-// catalog once and each server's image states at most once.
-type imageHintSource struct {
-	s        *Service
-	loaded   bool
-	versions map[string][]*workloadImageVersion
-	names    []string
-	states   map[string]map[imageServerKey]WorkloadImageServerState
-}
-
-// newImageHintSource starts an empty hint source.
-func (s *Service) newImageHintSource() *imageHintSource {
-	return &imageHintSource{s: s, states: map[string]map[imageServerKey]WorkloadImageServerState{}}
-}
-
-// load reads the catalog once: nothing while the storage module is off.
-func (h *imageHintSource) load(ctx context.Context) error {
-	if h.loaded {
-		return nil
-	}
-	h.loaded = true
-	if h.s.RequireStorageModule(ctx) != nil {
-		return nil
-	}
-	versions, err := h.s.allImageVersions(ctx)
-	if err != nil {
-		return err
-	}
-	h.versions = versions
-	for name, vs := range versions {
-		if latest := latestImageVersion(vs); latest != nil && latest.hasMeta {
-			h.names = append(h.names, name)
-		}
-	}
-	slices.Sort(h.names)
-	return nil
-}
-
-// hints are the "new version" hint (c runs an older catalogued version) and
-// the "move to the catalog image" offer (the catalog does not know c's image
-// and imageMoveCandidate matches) of c; at most one is set. A nil source
-// gives none.
-func (h *imageHintSource) hints(ctx context.Context, c routing.WorkloadContainer) (*WorkloadImageHintDTO, *WorkloadImageMoveDTO, error) {
-	if h == nil {
-		return nil, nil, nil
-	}
-	if err := h.load(ctx); err != nil || len(h.versions) == 0 {
-		return nil, nil, err
-	}
-	if name, digest, ok := routing.ParseImageReference(c.Image); ok {
-		vs := h.versions[name]
-		if r := imageVersionRank(vs, digest); r >= 0 {
-			next, newer := newerLatestImage(vs, digest)
-			if !newer {
-				return nil, nil, nil
-			}
-			ready, err := h.readyOn(ctx, c.ServerID, next)
-			if err != nil {
-				return nil, nil, err
-			}
-			return &WorkloadImageHintDTO{
-				Name: name, CurrentVersion: vs[r].head.Version, LatestVersion: latestImageVersion(vs).head.Version,
-				LatestReference: routing.ImageReference(name, next), ReadyOnServer: ready,
-			}, nil, nil
-		}
-	}
-	name, ok := imageMoveCandidate(c.Image, h.names)
-	if !ok {
-		return nil, nil, nil
-	}
-	latest := latestImageVersion(h.versions[name])
-	return nil, &WorkloadImageMoveDTO{Name: name, LatestVersion: latest.head.Version, LatestReference: routing.ImageReference(name, latest.meta.IndexDigest)}, nil
-}
-
-// readyOn reports whether the version digest is ready on serverID.
-func (h *imageHintSource) readyOn(ctx context.Context, serverID, digest string) (bool, error) {
-	states, ok := h.states[serverID]
-	if !ok {
-		var err error
-		if states, err = h.s.imageServerStatesFor(ctx, []routing.AIServer{{ID: serverID}}); err != nil {
-			return false, err
-		}
-		h.states[serverID] = states
-	}
-	return states[imageServerKey{IndexDigest: digest, ServerID: serverID}].State == WorkloadImageStateReady, nil
-}

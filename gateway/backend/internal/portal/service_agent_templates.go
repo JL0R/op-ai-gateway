@@ -151,11 +151,12 @@ type AgentTemplateContainerDTO struct {
 	// runs with (vm on a vm-only server, a personal template's included).
 	Isolation          string `json:"isolation"`
 	EffectiveIsolation string `json:"effective_isolation"`
-	// ImageAutoUpdate, ImageUpdate and ImageMove are the definition's, as in
-	// WorkloadContainerDTO.
-	ImageAutoUpdate bool                  `json:"image_auto_update"`
-	ImageUpdate     *WorkloadImageHintDTO `json:"image_update,omitempty"`
-	ImageMove       *WorkloadImageMoveDTO `json:"image_move,omitempty"`
+	// ImageAutoUpdate, ImageUpdate, ImageMove and LatestAppliedSwitch are
+	// the definition's, as in WorkloadContainerDTO.
+	ImageAutoUpdate     bool                       `json:"image_auto_update"`
+	ImageUpdate         *WorkloadImageHintDTO      `json:"image_update,omitempty"`
+	ImageMove           *WorkloadImageMoveDTO      `json:"image_move,omitempty"`
+	LatestAppliedSwitch *WorkloadImageSwitchRefDTO `json:"latest_applied_switch,omitempty"`
 }
 
 // AgentTemplateDTO is one agent template. State is the gateway-side effective
@@ -560,6 +561,9 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 	if dto.Container.ImageUpdate, dto.Container.ImageMove, err = hints.hints(ctx, c); err != nil {
 		return AgentTemplateDTO{}, err
 	}
+	if dto.Container.LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
+		return AgentTemplateDTO{}, err
+	}
 	if groupIDs != nil {
 		dto.ResourceGroupIDs = groupIDs
 	}
@@ -824,11 +828,14 @@ func managerListsTemplate(principal auth.Token, t routing.AgentTemplate, c routi
 // UpdateAgentTemplate replaces the editable fields of a template and of its
 // container definition (see AgentTemplateInput for what a nil or empty field
 // keeps). The slug, the owner and the container stay. Moving to another server
-// needs the same right there that creating would.
+// needs the same right there that creating would. It runs under
+// imageSwitchMu like UpdateWorkloadContainer.
 func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token, id string, in AgentTemplateInput) (AgentTemplateDTO, error) {
 	if err := s.RequireAgentsModule(ctx); err != nil {
 		return AgentTemplateDTO{}, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	t, c, err := s.authorizeAgentTemplate(ctx, principal, id)
 	if err != nil {
 		return AgentTemplateDTO{}, err

@@ -1248,6 +1248,12 @@ type Service struct {
 	mirror mirrorRuntime
 	// workload is the agents' latest workload blocks (service_workload_servers.go).
 	workload workloadRuntime
+	// imageSwitchMu serializes every write of a definition's image: switch
+	// apply, rollback, force, supersede and cancel, and the editor saves that
+	// write the whole definition row (service_workload_image_switches.go).
+	// Under it a switch and its definition are re-read before anything is
+	// written, so a switch never reverts a save and never applies twice.
+	imageSwitchMu sync.Mutex
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.

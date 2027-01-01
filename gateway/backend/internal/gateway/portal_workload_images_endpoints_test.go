@@ -230,7 +230,7 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 	var choices struct {
 		Data []portal.WorkloadImageChoiceDTO `json:"data"`
 	}
-	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", nil, http.StatusOK, &choices)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-image-choices", nil, http.StatusOK, &choices)
 	if len(choices.Data) != 1 || choices.Data[0].Name != "agent-codex" || len(choices.Data[0].Versions) != 1 ||
 		choices.Data[0].Versions[0].Reference != "op-images.invalid/agent-codex@"+digest || !choices.Data[0].Versions[0].Latest {
 		t.Fatalf("choices = %+v", choices)
@@ -274,9 +274,12 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 		{http.MethodPost, path, `{"definition_ids":[],"name":"agent-codex"}`, http.StatusBadRequest, "workload_image.switch_invalid"},
 		{http.MethodPost, path, `{"definition_ids":["ctr_sw"],"name":"agent-codex","to_version":"9.9.9"}`, http.StatusNotFound, "workload_image.not_found"},
 		{http.MethodPost, path, `{"definition_ids":"ctr_sw"}`, http.StatusBadRequest, "request.invalid_json"},
-		{http.MethodGet, path, "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		// A GET of …/switches is the image detail: no image has that name, and
+		// neither has "choices" (the picker has its own route).
+		{http.MethodGet, path, "", http.StatusNotFound, "workload_image.not_found"},
+		{http.MethodGet, "/api/portal/workload-images/choices", "", http.StatusNotFound, "workload_image.not_found"},
 		{http.MethodGet, path + "/" + id + "/rollback", "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
-		{http.MethodPost, "/api/portal/workload-images/choices", "{}", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{http.MethodPost, "/api/portal/workload-image-choices", "{}", http.StatusMethodNotAllowed, "request.method_not_allowed"},
 	} {
 		rec := doJSON(t, env.srv, env.owner, c.method, c.path, c.body)
 		if rec.Code != c.status || errorCode(t, rec) != c.code {
@@ -292,12 +295,12 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 	if err := env.settings.SetSystemSetting(ctx, "storage_enabled", "false", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", nil, http.StatusOK, &choices)
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-image-choices", nil, http.StatusOK, &choices)
 	if len(choices.Data) != 0 {
 		t.Fatalf("choices with storage off = %+v", choices)
 	}
 	setWorkloadSwitch(t, env.settings, false)
-	rec = doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", "")
+	rec = doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-image-choices", "")
 	if rec.Code != http.StatusConflict || errorCode(t, rec) != "workload.module_disabled" {
 		t.Fatalf("workload off = %d %s", rec.Code, rec.Body.String())
 	}

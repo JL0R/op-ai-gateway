@@ -133,11 +133,13 @@ type WorkloadContainerDTO struct {
 	// ImageAutoUpdate moves the definition to a newer catalog version of its
 	// image automatically. ImageUpdate is the "new version" hint of a
 	// definition on an older catalogued version, ImageMove the "move to the
-	// catalog image" offer of one the catalog does not know; each is omitted
-	// when it does not apply.
-	ImageAutoUpdate bool                  `json:"image_auto_update"`
-	ImageUpdate     *WorkloadImageHintDTO `json:"image_update,omitempty"`
-	ImageMove       *WorkloadImageMoveDTO `json:"image_move,omitempty"`
+	// catalog image" offer of one the catalog does not know, and
+	// LatestAppliedSwitch the latest applied image switch while in effect,
+	// the one a rollback reverses; each is omitted when it does not apply.
+	ImageAutoUpdate     bool                       `json:"image_auto_update"`
+	ImageUpdate         *WorkloadImageHintDTO      `json:"image_update,omitempty"`
+	ImageMove           *WorkloadImageMoveDTO      `json:"image_move,omitempty"`
+	LatestAppliedSwitch *WorkloadImageSwitchRefDTO `json:"latest_applied_switch,omitempty"`
 	// State is the gateway-side part of the effective state (ready for an
 	// instanced definition the agent reports idle); Reason refines it.
 	State  string `json:"state"`
@@ -492,7 +494,7 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 
 // workloadContainerDTO builds the DTO of c for principal; the principal only
 // decides how much of a lease holder the DTO names (leaseHolder). hints gives
-// the image hints.
+// the image hints and the latest applied switch.
 func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, values map[string]string, settingsOK bool, hints *imageHintSource) (WorkloadContainerDTO, error) {
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
@@ -513,6 +515,9 @@ func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token
 		ImageAutoUpdate: c.ImageAutoUpdate,
 	}
 	if dto.ImageUpdate, dto.ImageMove, err = hints.hints(ctx, c); err != nil {
+		return WorkloadContainerDTO{}, err
+	}
+	if dto.LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
 	if dto.Env == nil {
@@ -739,11 +744,15 @@ func (s *Service) reloadContainerDTO(ctx context.Context, principal auth.Token, 
 // UpdateWorkloadContainer replaces a definition's editable fields. The slug,
 // the admin state, the secrets and (when RegistryAuth is nil) the registry
 // credential are kept, and so is the isolation when Isolation is empty.
-// Moving to another server needs the right on both.
+// Moving to another server needs the right on both. The read, the write and
+// the image switch it records run under imageSwitchMu, so a switch applied
+// at the same time neither reverts this save nor is reverted by it.
 func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.Token, id string, req WorkloadContainerRequest) (WorkloadContainerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	cur, err := s.authorizeContainer(ctx, principal, id)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -1000,11 +1009,14 @@ func (s *Service) sealContainerSecrets(set map[string]string) (map[string]string
 }
 
 // SetWorkloadContainerAdminState applies start (force_running), stop
-// (force_stopped) or reset (back to the mode's default).
+// (force_stopped) or reset (back to the mode's default). It writes the whole
+// row, so it runs under imageSwitchMu like the image writers.
 func (s *Service) SetWorkloadContainerAdminState(ctx context.Context, principal auth.Token, id, action string) (WorkloadContainerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
 	var state string
 	switch action {
 	case "start":

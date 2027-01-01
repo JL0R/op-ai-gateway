@@ -14,7 +14,10 @@ import (
 
 const (
 	pathPortalWorkloadImages = "/api/portal/workload-images"
-	codeWorkloadImagesFailed = "workload_image.request_failed"
+	// pathPortalWorkloadImageChoices is the picker's own route, beside the
+	// catalog: under it, "choices" would shadow an image of that name.
+	pathPortalWorkloadImageChoices = "/api/portal/workload-image-choices"
+	codeWorkloadImagesFailed       = "workload_image.request_failed"
 )
 
 // workloadImageErrRows are the catalog's lookup rows; the module guards live
@@ -40,11 +43,10 @@ const maxWorkloadImageRolloutBodyBytes = 16 << 10
 // ids, an image name and a version).
 const maxWorkloadImageSwitchBodyBytes = 16 << 10
 
-// The path segments of the switch routes under pathPortalWorkloadImages.
-const (
-	workloadImageChoicesSegment  = "choices"
-	workloadImageSwitchesSegment = "switches"
-)
+// workloadImageSwitchesSegment is the path segment of the switch routes
+// under pathPortalWorkloadImages. Only a POST to it is the switch route; a
+// GET is the image detail, so an image named "switches" stays readable.
+const workloadImageSwitchesSegment = "switches"
 
 // writeWorkloadImageError never includes request values in the message.
 func writeWorkloadImageError(w http.ResponseWriter, err error) {
@@ -79,8 +81,7 @@ func (s *Server) handlePortalWorkloadImages(w http.ResponseWriter, r *http.Reque
 // handlePortalWorkloadImageItem backs GET /api/portal/workload-images/{name}
 // (one image with its versions and their matrix), POST
 // /api/portal/workload-images/{name}/versions/{version}/rollouts, and the
-// picker and switch routes: GET …/choices, POST …/switches and POST
-// …/switches/{id}/rollback|force.
+// switch routes: POST …/switches and POST …/switches/{id}/rollback|force.
 func (s *Server) handlePortalWorkloadImageItem(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, pathPortalWorkloadImages+"/")
 	parts := strings.Split(rest, "/")
@@ -88,10 +89,7 @@ func (s *Server) handlePortalWorkloadImageItem(w http.ResponseWriter, r *http.Re
 	case len(parts) == 4 && parts[0] != "" && parts[1] == "versions" && parts[2] != "" && parts[3] == "rollouts":
 		s.handlePortalWorkloadImageRollout(w, r, parts[0], parts[2])
 		return
-	case rest == workloadImageChoicesSegment:
-		s.handlePortalWorkloadImageChoices(w, r)
-		return
-	case rest == workloadImageSwitchesSegment:
+	case rest == workloadImageSwitchesSegment && r.Method == http.MethodPost:
 		s.handlePortalWorkloadImageSwitches(w, r)
 		return
 	case len(parts) == 3 && parts[0] == workloadImageSwitchesSegment && parts[1] != "" && (parts[2] == "rollback" || parts[2] == "force"):
@@ -143,7 +141,7 @@ func (s *Server) handlePortalWorkloadImageRollout(w http.ResponseWriter, r *http
 }
 
 // handlePortalWorkloadImageChoices backs GET
-// /api/portal/workload-images/choices: the images and ready versions the
+// /api/portal/workload-image-choices: the images and ready versions the
 // definition editors' picker offers, as {data: [...]}. It needs gateway:use
 // and the workload module, no storage right.
 func (s *Server) handlePortalWorkloadImageChoices(w http.ResponseWriter, r *http.Request) {

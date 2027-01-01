@@ -184,11 +184,11 @@ func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []
 		}
 	}
 	for _, c := range defs {
-		sw, ok, err := s.latestAppliedImageSwitch(ctx, c.ID)
+		sw, ok, err := s.rollbackableImageSwitch(ctx, c)
 		if err != nil {
 			return err
 		}
-		if ok && sw.ToImage == c.Image {
+		if ok {
 			hold(sw.FromImage, HeldReasonRollback)
 		}
 	}

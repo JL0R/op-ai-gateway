@@ -11,7 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 )
@@ -37,10 +37,9 @@ func newSwitchFixture(t *testing.T) *switchFixture {
 	}
 	x.e.svc.SetAgentInstancesDroppedHook(func(id string, _ bool) { x.dropped = append(x.dropped, id) })
 	x.version(t, "spk_img2", "2.17.0", "9", x.e.now.Add(time.Hour))
-	// Each reading of the clock is a millisecond later, so the switches of
-	// one test are ordered by their creation as in production.
-	var ticks atomic.Int64
-	x.e.svc.clock = func() time.Time { return x.e.now.Add(time.Duration(ticks.Add(1)) * time.Millisecond) }
+	// The clock stays frozen: the latest applied switch is well defined with
+	// equal timestamps too (imageSwitchAppliedLater).
+	x.e.svc.clock = func() time.Time { return x.e.now }
 	return x
 }
 
@@ -446,7 +445,8 @@ func TestImageSwitchRights(t *testing.T) {
 
 // TestHeldImagesFromSwitches: an open switch holds its target as next, a
 // definition's latest applied switch holds the version it left as rollback
-// (only while the definition still runs the switch's target); a registry
+// (only while the definition still runs the switch's target on the
+// switch's server); a registry
 // from-image, an older applied switch and another server's switch hold
 // nothing.
 func TestHeldImagesFromSwitches(t *testing.T) {
@@ -458,6 +458,7 @@ func TestHeldImagesFromSwitches(t *testing.T) {
 	f.definition(t, "wlc_reg", f.wl1.ID, testImageRef("2"))
 	f.definition(t, "wlc_edit", f.wl1.ID, testImageRef("2"))
 	f.definition(t, "wlc_far", f.wl2.ID, testImageRef("2"))
+	f.definition(t, "wlc_moved", f.wl1.ID, testImageRef("2"))
 	at := func(m int) time.Time { return f.e.now.Add(time.Duration(m) * time.Minute) }
 	for _, sw := range []routing.WorkloadImageSwitch{
 		{ID: "wis_old", ContainerID: "wlc_one", ServerID: f.wl1.ID, FromImage: testImageRef("b"), ToImage: testImageRef("1"), State: routing.WorkloadImageSwitchApplied, CreatedAt: at(1)},
@@ -467,6 +468,9 @@ func TestHeldImagesFromSwitches(t *testing.T) {
 		// The definition was edited since: the switch is no longer in effect.
 		{ID: "wis_edit", ContainerID: "wlc_edit", ServerID: f.wl1.ID, FromImage: testImageRef("c"), ToImage: testImageRef("d"), State: routing.WorkloadImageSwitchApplied, CreatedAt: at(1)},
 		{ID: "wis_far", ContainerID: "wlc_far", ServerID: f.wl2.ID, FromImage: testImageRef("e"), ToImage: testImageRef("f"), State: routing.WorkloadImageSwitchQueued, CreatedAt: at(1)},
+		// Applied on wl2; an editor moved the definition to wl1 since, with
+		// the same image: a rollback is refused, so nothing is held.
+		{ID: "wis_moved", ContainerID: "wlc_moved", ServerID: f.wl2.ID, FromImage: testImageRef("g"), ToImage: testImageRef("2"), State: routing.WorkloadImageSwitchApplied, CreatedAt: at(1)},
 	} {
 		sw.ImageName, sw.Mode, sw.UpdatedAt = testImageName, routing.WorkloadImageSwitchManual, sw.CreatedAt
 		if err := f.e.routes.CreateWorkloadImageSwitch(f.e.ctx, sw); err != nil {
@@ -622,8 +626,9 @@ func TestImageEditorUpdateQueuesSwitch(t *testing.T) {
 		t.Fatalf("the queued switch = %+v", sw)
 	}
 	list, _ := x.e.routes.WorkloadImageSwitchesByContainer(x.e.ctx, "wlc_gen")
-	if len(list) != 2 || list[0].State != routing.WorkloadImageSwitchApplied || list[0].FromImage != testImageRef("1") {
-		t.Fatalf("switches = %+v", list)
+	latest, ok, err := x.e.svc.latestAppliedImageSwitch(x.e.ctx, "wlc_gen")
+	if len(list) != 2 || err != nil || !ok || latest.ID == open[0].ID || latest.FromImage != testImageRef("1") || latest.ToImage != testImageRef("9") {
+		t.Fatalf("switches = %+v, latest %+v", list, latest)
 	}
 }
 
@@ -723,5 +728,322 @@ func TestImageChoicesNeedNoStorageRight(t *testing.T) {
 	setWorkloadModule(t, x.e.svc, false)
 	if _, err := x.e.svc.WorkloadImageChoices(x.e.ctx, wlOnly); !errors.Is(err, ErrWorkloadModuleDisabled) {
 		t.Fatalf("module off = %v", err)
+	}
+}
+
+// queuedSwitch stores a queued manual switch of the definition id on
+// serverID from the image from to the version imageDigest(to).
+func (x *switchFixture) queuedSwitch(t *testing.T, swID, id, serverID, from, to string) {
+	t.Helper()
+	if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, routing.WorkloadImageSwitch{
+		ID: swID, ContainerID: id, ServerID: serverID, ImageName: testImageName, FromImage: from, ToImage: testImageRef(to),
+		Mode: routing.WorkloadImageSwitchManual, State: routing.WorkloadImageSwitchQueued, InitiatedBy: "usr_owner",
+		CreatedAt: x.e.now, UpdatedAt: x.e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wantSwitchState fails unless the switch id is in state.
+func (x *switchFixture) wantSwitchState(t *testing.T, id, state string) {
+	t.Helper()
+	if sw := x.switchRecord(t, id); sw.State != state {
+		t.Fatalf("switch %s = %+v, want %s", id, sw, state)
+	}
+}
+
+// TestImageSwitchEditorSaveRacesQueuedPass: an editor save of another field
+// and the queued pass run at the same time. Whichever runs first, the
+// definition ends on the image its latest applied switch wrote: the save
+// never writes back the image the pass replaced, and the pass never applies
+// a switch whose from-image the save replaced.
+func TestImageSwitchEditorSaveRacesQueuedPass(t *testing.T) {
+	for i := range 20 {
+		x := newSwitchFixture(t)
+		var mu sync.Mutex
+		x.e.svc.SetWorkloadContainerDocumentChangedHook(func(id string) { mu.Lock(); x.pushed = append(x.pushed, id); mu.Unlock() })
+		x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+		x.queuedSwitch(t, "wis_q", "wlc_gen", x.wl1.ID, testImageRef("1"), "9")
+		x.readyOn(t, x.wl1.ID, "9")
+		// 2.16.1 is ready too: a save after the pass asks for it explicitly
+		// and writes it at once.
+		x.readyOn(t, x.wl1.ID, "1")
+		req := WorkloadContainerRequest{Name: "renamed", ServerID: x.wl1.ID, Image: testImageRef("1"), MemoryMB: 256, Mode: routing.WorkloadModeManual}
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		wg.Go(func() { _, errs[0] = x.e.svc.UpdateWorkloadContainer(x.e.ctx, x.owner, "wlc_gen", req) })
+		wg.Go(func() { errs[1] = x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now) })
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+		c := x.container(t, "wlc_gen")
+		latest, ok, err := x.e.svc.latestAppliedImageSwitch(x.e.ctx, "wlc_gen")
+		if err != nil || !ok || latest.ToImage != c.Image || c.Name != "renamed" {
+			t.Fatalf("run %d: image %s, latest applied %+v, %v", i, c.Image, latest, err)
+		}
+		if open, _ := x.e.routes.OpenWorkloadImageSwitches(x.e.ctx); len(open) != 0 {
+			t.Fatalf("run %d: open switches %+v", i, open)
+		}
+	}
+}
+
+// TestImageSwitchTwoOpenSwitches: two queued switches of one definition
+// (left by an older writer) both become ready. The pass applies one; the
+// other's from-image is gone then, so it is superseded, not applied on top.
+func TestImageSwitchTwoOpenSwitches(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.version(t, "spk_img3", "2.18.0", "8", x.e.now.Add(2*time.Hour))
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	x.queuedSwitch(t, "wis_a", "wlc_gen", x.wl1.ID, testImageRef("1"), "9")
+	x.queuedSwitch(t, "wis_b", "wlc_gen", x.wl1.ID, testImageRef("1"), "8")
+	x.readyOn(t, x.wl1.ID, "9")
+	x.readyOn(t, x.wl1.ID, "8")
+	if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now); err != nil {
+		t.Fatal(err)
+	}
+	a, b := x.switchRecord(t, "wis_a"), x.switchRecord(t, "wis_b")
+	applied, other := a, b
+	if b.State == routing.WorkloadImageSwitchApplied {
+		applied, other = b, a
+	}
+	if applied.State != routing.WorkloadImageSwitchApplied || other.State != routing.WorkloadImageSwitchSuperseded {
+		t.Fatalf("switches = %+v, %+v", a, b)
+	}
+	if c := x.container(t, "wlc_gen"); c.Image != applied.ToImage {
+		t.Fatalf("image %s, applied %+v", c.Image, applied)
+	}
+}
+
+// TestImageSwitchQueuedPassChecksTheDefinition: the pass cancels the switch
+// of a definition that is gone, supersedes one whose definition moved to
+// another server or runs another image now, and queues the copy again of a
+// target with no state on the server.
+func TestImageSwitchQueuedPassChecksTheDefinition(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.readyOn(t, x.wl1.ID, "9")
+	x.definition(t, "wlc_gone", x.wl1.ID, testImageRef("1"))
+	x.definition(t, "wlc_moved", x.wl1.ID, testImageRef("1"))
+	x.definition(t, "wlc_edited", x.wl1.ID, testImageRef("1"))
+	x.definition(t, "wlc_nocopy", x.wl2.ID, testImageRef("1"))
+	for _, id := range []string{"wlc_gone", "wlc_moved", "wlc_edited"} {
+		x.queuedSwitch(t, "wis_"+id, id, x.wl1.ID, testImageRef("1"), "9")
+	}
+	x.queuedSwitch(t, "wis_wlc_nocopy", "wlc_nocopy", x.wl2.ID, testImageRef("1"), "9")
+	// Writers outside the portal's editors: the store directly.
+	if err := x.e.routes.DeleteWorkloadContainer(x.e.ctx, "wlc_gone"); err != nil {
+		t.Fatal(err)
+	}
+	moved := x.container(t, "wlc_moved")
+	moved.ServerID = x.wl2.ID
+	edited := x.container(t, "wlc_edited")
+	edited.Image = testContainerImage
+	for _, c := range []routing.WorkloadContainer{moved, edited} {
+		if err := x.e.routes.UpdateWorkloadContainer(x.e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now); err != nil {
+		t.Fatal(err)
+	}
+	x.wantSwitchState(t, "wis_wlc_gone", routing.WorkloadImageSwitchCancelled)
+	x.wantSwitchState(t, "wis_wlc_moved", routing.WorkloadImageSwitchSuperseded)
+	x.wantSwitchState(t, "wis_wlc_edited", routing.WorkloadImageSwitchSuperseded)
+	x.wantSwitchState(t, "wis_wlc_nocopy", routing.WorkloadImageSwitchQueued)
+	if c := x.container(t, "wlc_edited"); c.Image != testContainerImage {
+		t.Fatalf("the pass overwrote an edit: %s", c.Image)
+	}
+	if jobs := x.switchJobs(t, x.wl2.ID); len(jobs) != 1 {
+		t.Fatalf("re-queued copies = %+v", jobs)
+	}
+}
+
+// TestImageSwitchRollbackWaitsForItsImage: a rollback to a catalog version
+// that is not ready on the server is queued with its copy and applied by the
+// pass once ready; the switch it reverses is rolled back then.
+func TestImageSwitchRollbackWaitsForItsImage(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	x.readyOn(t, x.wl1.ID, "9")
+	first := x.apply(t, x.owner, "2.17.0", "wlc_gen")[0]
+	back, err := x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, x.owner, first.ID)
+	if err != nil || back.State != routing.WorkloadImageSwitchQueued || back.ToImage != testImageRef("1") || back.Mode != routing.WorkloadImageSwitchRollback {
+		t.Fatalf("rollback = %+v, %v", back, err)
+	}
+	if c := x.container(t, "wlc_gen"); c.Image != testImageRef("9") {
+		t.Fatalf("rolled back before ready: %s", c.Image)
+	}
+	jobs := x.switchJobs(t, x.wl1.ID)
+	if len(jobs) != 1 {
+		t.Fatalf("switch copies = %+v", jobs)
+	}
+	if _, digest, _ := imageCopyVersion(jobs[0]); digest != imageDigest("1") {
+		t.Fatalf("copy sends %s", digest)
+	}
+	x.wantSwitchState(t, first.ID, routing.WorkloadImageSwitchApplied)
+	x.readyOn(t, x.wl1.ID, "1")
+	if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now); err != nil {
+		t.Fatal(err)
+	}
+	x.wantSwitchState(t, back.ID, routing.WorkloadImageSwitchApplied)
+	x.wantSwitchState(t, first.ID, routing.WorkloadImageSwitchRolledBack)
+	if c := x.container(t, "wlc_gen"); c.Image != testImageRef("1") {
+		t.Fatalf("image after the rollback = %s", c.Image)
+	}
+	// A rollback to a registry image needs no copy: applied at once.
+	x.definition(t, "wlc_reg", x.wl1.ID, testContainerImage)
+	move := x.apply(t, x.owner, "", "wlc_reg")[0]
+	back, err = x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, x.owner, move.ID)
+	if err != nil || back.State != routing.WorkloadImageSwitchApplied {
+		t.Fatalf("registry rollback = %+v, %v", back, err)
+	}
+}
+
+// TestImageSwitchToTheRunningVersion: applying the version a definition runs
+// supersedes its open switch and records nothing else.
+func TestImageSwitchToTheRunningVersion(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	queued := x.apply(t, x.owner, "2.17.0", "wlc_gen")[0]
+	if out := x.apply(t, x.owner, "2.16.1", "wlc_gen"); len(out) != 0 {
+		t.Fatalf("apply to the running version = %+v", out)
+	}
+	x.wantSwitchState(t, queued.ID, routing.WorkloadImageSwitchSuperseded)
+	if list, _ := x.e.routes.WorkloadImageSwitchesByContainer(x.e.ctx, "wlc_gen"); len(list) != 1 {
+		t.Fatalf("switches = %+v", list)
+	}
+	if c := x.container(t, "wlc_gen"); c.Image != testImageRef("1") {
+		t.Fatalf("image = %s", c.Image)
+	}
+}
+
+// TestLatestAppliedSwitchOnDefinitions: a definition's DTO carries its latest
+// applied switch while it is in effect, and none once an editor moved the
+// definition to another server (the rollback hold goes with it).
+func TestLatestAppliedSwitchOnDefinitions(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	dto, err := x.e.svc.reloadContainerDTO(x.e.ctx, x.owner, "wlc_gen")
+	if err != nil || dto.LatestAppliedSwitch != nil {
+		t.Fatalf("before any switch = %+v, %v", dto.LatestAppliedSwitch, err)
+	}
+	x.readyOn(t, x.wl1.ID, "9")
+	sw := x.apply(t, x.owner, "2.17.0", "wlc_gen")[0]
+	dto, err = x.e.svc.reloadContainerDTO(x.e.ctx, x.owner, "wlc_gen")
+	want := &WorkloadImageSwitchRefDTO{
+		ID: sw.ID, Mode: routing.WorkloadImageSwitchManual, FromVersion: "2.16.1", ToVersion: "2.17.0",
+		FromImage: testImageRef("1"), ToImage: testImageRef("9"), AppliedAt: sw.AppliedAt,
+	}
+	if err != nil || !reflect.DeepEqual(dto.LatestAppliedSwitch, want) {
+		t.Fatalf("latest applied = %+v, %v", dto.LatestAppliedSwitch, err)
+	}
+	// The owner manages both servers, so the editor may move the definition.
+	if err := x.e.routes.SetServerOwners(x.e.ctx, x.wl2.ID, []string{"usr_owner"}); err != nil {
+		t.Fatal(err)
+	}
+	req := WorkloadContainerRequest{Name: "n", ServerID: x.wl2.ID, Image: testImageRef("9"), MemoryMB: 256, Mode: routing.WorkloadModeManual}
+	if dto, err = x.e.svc.UpdateWorkloadContainer(x.e.ctx, x.owner, "wlc_gen", req); err != nil || dto.LatestAppliedSwitch != nil {
+		t.Fatalf("after a move = %+v, %v", dto.LatestAppliedSwitch, err)
+	}
+	// The move keeps the image, so it records no switch; the image's first
+	// copy onto the new server is queued.
+	if jobs := x.switchJobs(t, x.wl2.ID); len(jobs) != 1 {
+		t.Fatalf("copies onto the new server = %+v", jobs)
+	}
+	if _, err := x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, x.owner, sw.ID); !errors.Is(err, ErrWorkloadImageRollbackNotLatest) {
+		t.Fatalf("rollback after a move = %v", err)
+	}
+}
+
+// TestImageSwitchTemplateRights: rollback and force on an agent template go
+// by template management: the server's manager on an operator template, the
+// owner alone on a personal one.
+func TestImageSwitchTemplateRights(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.readyOn(t, x.wl1.ID, "9")
+	x.readyOn(t, x.wl1.ID, "1")
+	owner := "usr_member"
+	x.agentDefinition(t, "wlc_op", x.wl1.ID, testImageRef("1"), nil)
+	x.agentDefinition(t, "wlc_own", x.wl1.ID, testImageRef("1"), &owner)
+	for _, c := range []struct {
+		id             string
+		manager, other auth.Token
+	}{
+		{"wlc_op", x.owner, x.member},
+		{"wlc_own", x.member, x.owner},
+	} {
+		sw := x.apply(t, c.manager, "2.17.0", c.id)[0]
+		if _, err := x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, c.other, sw.ID); !errors.Is(err, ErrWorkloadImageSwitchNotFound) {
+			t.Fatalf("rollback of %s by %s = %v", c.id, c.other.UserID, err)
+		}
+		if back, err := x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, c.manager, sw.ID); err != nil || back.State != routing.WorkloadImageSwitchApplied {
+			t.Fatalf("rollback of %s by %s = %+v, %v", c.id, c.manager.UserID, back, err)
+		}
+		wait := routing.WorkloadImageSwitch{
+			ID: "wis_wait_" + c.id, ContainerID: c.id, ServerID: x.wl1.ID, ImageName: testImageName,
+			FromImage: testImageRef("1"), ToImage: testImageRef("9"), Mode: routing.WorkloadImageSwitchAuto,
+			State: routing.WorkloadImageSwitchWaitingIdle, InitiatedBy: imageRolloutPrincipal.UserID, CreatedAt: x.e.now, UpdatedAt: x.e.now,
+		}
+		if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, wait); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, c.other, wait.ID); !errors.Is(err, ErrWorkloadImageSwitchNotFound) {
+			t.Fatalf("force of %s by %s = %v", c.id, c.other.UserID, err)
+		}
+		if dto, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, c.manager, wait.ID); err != nil || dto.State != routing.WorkloadImageSwitchApplied {
+			t.Fatalf("force of %s by %s = %+v, %v", c.id, c.manager.UserID, dto, err)
+		}
+	}
+}
+
+// TestImageSwitchForceSupersedesAStaleSwitch: a switch waiting for idle whose
+// definition was changed since is superseded by force, not applied.
+func TestImageSwitchForceSupersedesAStaleSwitch(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	wait := routing.WorkloadImageSwitch{
+		ID: "wis_wait", ContainerID: "wlc_gen", ServerID: x.wl1.ID, ImageName: testImageName,
+		FromImage: testImageRef("1"), ToImage: testImageRef("9"), Mode: routing.WorkloadImageSwitchAuto,
+		State: routing.WorkloadImageSwitchWaitingIdle, InitiatedBy: imageRolloutPrincipal.UserID, CreatedAt: x.e.now, UpdatedAt: x.e.now,
+	}
+	if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, wait); err != nil {
+		t.Fatal(err)
+	}
+	c := x.container(t, "wlc_gen")
+	c.Image = testContainerImage
+	if err := x.e.routes.UpdateWorkloadContainer(x.e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	dto, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, x.owner, wait.ID)
+	if err != nil || dto.State != routing.WorkloadImageSwitchSuperseded {
+		t.Fatalf("force = %+v, %v", dto, err)
+	}
+	if c := x.container(t, "wlc_gen"); c.Image != testContainerImage {
+		t.Fatalf("image = %s", c.Image)
+	}
+}
+
+// TestImageSwitchAppliedLater: the later AppliedAt wins, then the later
+// UpdatedAt, then the later CreatedAt, then the greater id.
+func TestImageSwitchAppliedLater(t *testing.T) {
+	t0 := time.Date(2026, 8, 8, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Microsecond)
+	sw := func(id string, applied, updated, created time.Time) routing.WorkloadImageSwitch {
+		return routing.WorkloadImageSwitch{ID: id, AppliedAt: &applied, UpdatedAt: updated, CreatedAt: created}
+	}
+	for _, c := range []struct {
+		name  string
+		later routing.WorkloadImageSwitch
+		than  routing.WorkloadImageSwitch
+	}{
+		{"applied", sw("wis_a", t1, t0, t0), sw("wis_b", t0, t1, t1)},
+		{"updated", sw("wis_a", t0, t1, t0), sw("wis_b", t0, t0, t1)},
+		{"created", sw("wis_a", t0, t0, t1), sw("wis_b", t0, t0, t0)},
+		{"id", sw("wis_b", t0, t0, t0), sw("wis_a", t0, t0, t0)},
+		{"applied over none", sw("wis_a", t0, t0, t0), routing.WorkloadImageSwitch{ID: "wis_b", UpdatedAt: t1, CreatedAt: t1}},
+	} {
+		if !imageSwitchAppliedLater(c.later, c.than) || imageSwitchAppliedLater(c.than, c.later) {
+			t.Fatalf("%s: order is wrong", c.name)
+		}
 	}
 }
