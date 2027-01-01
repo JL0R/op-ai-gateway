@@ -1171,7 +1171,7 @@ own disk, bind-mounts it into the container and snapshots it; it follows the mou
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks).
 
-**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-170-migrations),
+**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-171-migrations),
 `text not null default '[]'`) holds a JSON array; the create and update bodies carry `volumes`
 (`routing.WorkloadVolume`):
 
@@ -1284,7 +1284,7 @@ the install steps are in the ServerAgent README's section "VM isolation prerequi
 ### 14.1 The isolation setting and the effective isolation
 
 - **The definition's setting.** `workload_containers.isolation` is `container` (the default, also for every
-  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-170-migrations)).
+  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-171-migrations)).
   The create body takes `isolation` (empty is `container`), the update body keeps the stored value when it is
   empty; anything else is `400 container.isolation_invalid`. An agent template carries it too
   ([§12](#12-workload-type-agent)).

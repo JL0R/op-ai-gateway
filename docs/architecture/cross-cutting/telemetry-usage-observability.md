@@ -823,15 +823,18 @@ Activity renders it as never measured. Two things make it readable:
   a credential rather than shared infrastructure. For every other viewer
   (a plain admin or a project member looking at someone else's row) the name is
   withheld and the row still carries `account_id`. It is fail-soft by
-  construction — a nil routing store, a hard-deleted account (`usage_events.account_id`
-  has no foreign key, so ids dangle on purpose) or any lookup error leaves the name
-  empty rather than failing the list — and it is deliberately **not** gated on the
+  construction — a nil routing store, an account deleted without a snapshot
+  (`usage_events.account_id` has no foreign key, so ids dangle on purpose) or any lookup
+  error leaves the name empty rather than failing the list — and it is deliberately **not** gated on the
   `vendor_accounts_enabled` flag, so history keeps its names after an operator
   switches the feature off. The portal's Server cell (`vendorServerLabel.ts`,
   `ServerLabelText`) renders a vendor row as `<vendor label> · <account_name>`, or,
   when no name was resolved for this viewer, `<vendor label> · <short account_id>`
   with the full id in a tooltip; a self-hosted row is unchanged (`server_name`,
-  else `host`).
+  else `host`). A row of a deleted account that carries a delete snapshot
+  ([ADR-198](../09-architecture-decisions.md#adr-198--a-vendor-account-delete-freezes-its-read-time-cost-and-name-onto-its-usage-rows)) is flagged `account_deleted` with `account_deleted_at`, and
+  `account_name` is then the stored name for the former owner and a system admin only; the
+  label renders muted with ` · deleted` and a tooltip with the snapshot date.
 - **A derived rate over the generation window.** The stored row's
   `tokens_per_second` is the exact output-token count over the **generation
   window** — first token of any kind (reasoning included) to the end of the stream —
@@ -1933,7 +1936,7 @@ live-progress verdict of `""` on every path, because Ollama exposes no
 
 The verdict is persisted as the mapping's **`live_progress` capability row**
 (`model_mapping_capabilities`, migration 78 — see [Data Model
-§4](../reference/data-model.md#4-migration-history-170-migrations)), where the
+§4](../reference/data-model.md#4-migration-history-171-migrations)), where the
 `supported`/`unsupported` vocabulary above is the row's `yes`/`no` and the
 undetermined `""` is the **absence of a row**. Both probe write paths
 translate through the one function, `routing.LiveProgressCapabilityVerdict`,
@@ -2437,7 +2440,7 @@ llama.cpp's `/props`, Ollama's `/api/show`, stable-diffusion.cpp's
 `model_mapping_capabilities` row keyed by `(mapping_id, capability)`
 (migration 78; migration 79 then dropped the eleven `model_mappings` columns
 that used to hold these verdicts — [Data Model
-§4](../reference/data-model.md#4-migration-history-170-migrations)). The four
+§4](../reference/data-model.md#4-migration-history-171-migrations)). The four
 names the `/props` detector reads are `vision`/`video`/`audio`/`tools`; every
 OTHER capability name an agent reports on the wire becomes its own row too,
 carried verbatim even when this codebase has never heard of it, so the open
