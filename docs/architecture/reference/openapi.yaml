@@ -8355,7 +8355,7 @@ paths:
         dismissing again is harmless. Answers 204. 404
         workload_image.problem_not_found for a key the caller sees no open
         problem of; 409 workload_image.problem_action_unavailable for a kind
-        without dismiss (drift_exhausted, no_image_storage) or a row that does
+        without dismiss (import_failed, drift_exhausted, no_image_storage) or a row that does
         not offer it; 409 workload.module_disabled or storage.module_disabled.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:

@@ -903,7 +903,7 @@ right on ([§6](#6-api)).
 |---|---|
 | Agent stopped between the commit and the end of the import | The record stays; the job, still in the document, hands it over again at start ([§9](#9-the-copy-on-the-workload-server)). A job the gateway dropped meanwhile loses its record at the startup reconcile or after the first live document |
 | Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample |
-| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout. The state is `missing` and the self-heal queues a copy, within its bound ([§18.2](#182-drift-and-the-self-heal)). The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again |
+| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The state is `missing` while the gateway wants the version there and the sample judges the copy (else there is no state, and a new rollout is admitted). The self-heal queues a copy, within its bound ([§18.2](#182-drift-and-the-self-heal)). The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again |
 | Docker image store switched (classic to containerd) | The entries of the old store read `missing` |
 | Image in use at collection | Docker refuses the removal; the entry is kept and retried at the next collection |
 | Index unreadable | Moved aside to `<index>.corrupt-<time>`; the well-formed entries are kept. Images of lost entries stay in Docker untracked |
@@ -1510,7 +1510,7 @@ or deleted, is no problem.
 server, or the storage catalog read right on the storage server its copy came from; a switch's or
 definition's problem also to whoever manages the definition. The build and import problems need the
 read right on an image storage server, `no_image_storage` the read right on any storage server. A row
-offers only the actions the caller may run; `dismiss` is for whoever sees the row.
+offers only the actions the caller may run; `dismiss` is offered on a row of the kinds that offer it (not `import_failed`, `no_image_storage` or `drift_exhausted`) to whoever sees the row.
 
 **The key** is `kind|server|subject|code|id`, where the subject is the index digest (the image name for
 a build entry, empty when neither applies) and the id is the job, switch, definition or build the
@@ -1526,8 +1526,8 @@ path-escaped.
   - a `copy_failed` or `stalled` retry queues a copy of the version onto the server for the caller
     (the plan of [§8](#8-rollout-to-workload-servers)). A stalled copy still running is ended only
     once the new copy's verdict admits it;
-  - a `drift_exhausted` retry queues a self-heal copy at once as the system principal, and only after
-    its verdict admits it resets the bound (the reset point is stored in the dismissals table under
+  - a `drift_exhausted` retry queues a self-heal copy at once as the system principal, and, once
+    its verdict admits it, resets the bound before the copy is inserted (the reset point is stored in the dismissals table under
     `drift_reset|<server>|<digest>`, which no problem key starts with).
 - Both answer `204`. `404 workload_image.problem_not_found` is a key the caller sees no open problem of
   (including a problem that closed meanwhile), `409 workload_image.problem_action_unavailable` an action
@@ -1864,11 +1864,25 @@ fixed.
 | `image_not_delivered` | A definition names a reserved-host image the store does not hold; roll the version out to the server, or wait for the self-heal |
 | `image_ref_invalid` | A reserved-host image in another spelling, or with a malformed name or digest; pin the catalog's `reference` |
 
-**Drift**
+**Failures of the copy itself.** An image copy is a storage copy job, so a `copy_failed` problem and
+a `failed` matrix cell can carry any code of the job; the full semantics are in
+[Storage Servers §23](storage-servers.md#23-error-codes). The ones an image copy meets, and what to
+do in the image context (retry the copy from the problems list once the cause is fixed):
 
 | Code | Meaning and remedy |
 |---|---|
-| `missing` (state) | The server reports a version the gateway wants there as `missing` (pruned by hand, a wiped image store); the self-heal copies it again within its bound. Nothing to do |
+| `copy.source_unreachable`, `copy.no_network_path`, `copy.tls_verify_failed`, `copy.plaintext_refused`, `copy.bad_response`, `copy.secret_missing`, `copy.secret_unavailable` | The server could not pull from the storage server: it is offline, has no network path or secure transport to it, or the grant could not be derived. Check the path between the two servers (NetBird, TLS), then retry |
+| `copy.grant_expired`, `copy.refused`, `copy.source_refused`, `copy.source_changed` | The storage listener refused the pull, the grant ran out (24 h) or the source package changed meanwhile; retry |
+| `copy.size_mismatch`, `copy.hash_mismatch`, `copy.verify_failed` | The pulled bytes do not match the layout; retry, and if it repeats check the source package and the storage server's disk |
+| `copy.space_unknown`, `copy.space_insufficient`, `install.space_unknown` | The free space of the image root is unknown or too small for the copy; free space on its volume |
+| `copy.io_failed`, `copy.transfer_failed`, `copy.helper_unavailable` | A read or write failed on the way; the agent log has the cause. Retry |
+| `install.record_failed`, `install.verify_mismatch`, `install.target_nested` | The install could not be recorded, or the final path clashes with another package's directory; the agent log has the cause. Retry; if it repeats, leave no stray files under the image root |
+| `copy.package_deleted` | The source package was deleted while the copy waited; roll the version out again if it still exists |
+
+**Drift.** The state `missing` (the server reports a version the gateway wants there as missing: pruned by hand, a wiped image store) has no code; the self-heal copies it again within its bound and nothing needs doing. Only an exhausted bound has a code:
+
+| Code | Meaning and remedy |
+|---|---|
 | `image.drift_retries_exhausted` | The version was copied again three times in 24 hours and is still missing; find out why the server loses the image (pruned by hand, a wiped or switched image store, too little space), then retry in the problems list |
 
 **The reference build and the import**
