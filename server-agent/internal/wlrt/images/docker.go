@@ -26,26 +26,31 @@ const (
 // store tags a loaded image with.
 const annotationImageName = "io.containerd.image.name"
 
-// dockerTagRE is Docker's tag grammar: a version that does not match cannot
-// name the loaded image.
+// dockerTagRE is Docker's tag grammar. A storage segment (the version) may
+// start with "-", which it refuses.
 var dockerTagRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 
 // errLoadEnded ends the archive writer once the load returned.
 var errLoadEnded = errors.New("images: the load ended")
 
-// tagOf is the tag a load gives the image:
-// op-images.invalid/<name>:<version>.
-func tagOf(name, version string) string {
-	return ociimage.RegistryHost + "/" + name + ":" + version
+// dockerTag is the tag a load gives the image:
+// op-images.invalid/<name>:<version>, or, for a version Docker's tag grammar
+// refuses, op-images.invalid/<name>:idx-<index digest hex>: deterministic,
+// valid, and unique per reference. The tag only names the image for
+// collection; starts and identity checks go by digest.
+func dockerTag(name, version, indexDigest string) string {
+	if dockerTagRE.MatchString(version) {
+		return ociimage.RegistryHost + "/" + name + ":" + version
+	}
+	return ociimage.RegistryHost + "/" + name + ":idx-" + strings.TrimPrefix(indexDigest, ocipull.DigestPrefix)
 }
 
-// dockerImport is the outcome of importDocker: the verified image ID, or
-// loaded, the ID of whatever the load produced when the identity check
-// failed ("" when unknown).
+// dockerImport is the outcome of importDocker: the verified image, or
+// loaded, whatever the load produced when the identity check failed (nil
+// when unknown).
 type dockerImport struct {
-	store   string
-	imageID string
-	loaded  string
+	entry  DockerEntry
+	loaded *DockerEntry
 }
 
 // importDocker streams the platform image pi of the layout dir below src to
@@ -61,26 +66,28 @@ type dockerImport struct {
 //     digest to inspect; OpenPlatform verified the staged config instead.
 //
 // LoadTimeout bounds the load and the check (image.import_timeout). A failed
-// check is image.import_mismatch with the loaded ID for the caller to remove.
+// check is image.import_mismatch with the loaded image for the caller to
+// remove. After a failed load, a tag that landed anyway is removed
+// (cleanupTag).
 func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Request, pi ociimage.PlatformImage) (dockerImport, error) {
 	info, err := s.opts.Docker.Info(ctx)
 	if err != nil {
 		return dockerImport{}, s.dockerErr(ctx, ctx, err, "info")
 	}
-	out := dockerImport{store: storeClassic}
+	out := dockerImport{entry: DockerEntry{Store: storeClassic, Tag: dockerTag(r.Name, r.Version, r.Image.IndexDigest)}}
 	if info.ContainerdStore {
-		out.store = storeContainerd
+		out.entry.Store = storeContainerd
 	}
-	s.setKind(out.store)
+	s.setKind(out.entry.Store)
 
-	tag := tagOf(r.Name, r.Version)
+	tag := out.entry.Tag
 	lctx, cancel := context.WithTimeout(ctx, s.opts.LoadTimeout)
 	defer cancel()
 	pr, pw := io.Pipe()
 	written := make(chan error, 1)
 	go func() {
 		var err error
-		if out.store == storeContainerd {
+		if out.entry.Store == storeContainerd {
 			err = writeOCILayout(pw, src, dir, pi, tag)
 		} else {
 			err = writeDockerArchive(pw, src, dir, pi, tag)
@@ -95,29 +102,50 @@ func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Re
 		lerr = werr
 	}
 	if lerr != nil {
+		s.cleanupTag(ctx, out.entry)
 		return dockerImport{}, s.dockerErr(ctx, lctx, lerr, "load")
 	}
 
 	want, checkRef := r.Image.ConfigDigest, r.Image.ConfigDigest
-	if out.store == storeContainerd {
+	if out.entry.Store == storeContainerd {
 		want, checkRef = r.Image.ManifestDigest, tag
 	}
 	got, err := s.opts.Docker.InspectImage(lctx, checkRef)
 	switch {
 	case err == nil && got.ID == want:
-		out.imageID = want
+		out.entry.ImageID = want
 		return out, nil
 	case err == nil:
-		out.loaded = got.ID
+		out.loaded = &DockerEntry{Store: out.entry.Store, ImageID: got.ID, Tag: tag}
 	case docker.ReasonOf(err) == docker.ReasonNotFound:
 		// Whatever the load produced carries the tag.
 		if g, terr := s.opts.Docker.InspectImage(lctx, tag); terr == nil {
-			out.loaded = g.ID
+			out.loaded = &DockerEntry{Store: out.entry.Store, ImageID: g.ID, Tag: tag}
 		}
 	default:
+		s.cleanupTag(ctx, out.entry)
 		return dockerImport{}, s.dockerErr(ctx, lctx, err, "inspect")
 	}
-	return out, &Error{Code: CodeImportMismatch}
+	return dockerImport{loaded: out.loaded}, &Error{Code: CodeImportMismatch}
+}
+
+// cleanupTag removes the tag of d when a failed load or check left it on an
+// image (the daemon may finish a load the agent stopped waiting for), under
+// dropDocker's rules: never an image another entry holds. Best effort,
+// bounded by cleanupTimeout past the job's cancel. A load that lands after
+// this check stays tagged and untracked until a later import of the same
+// reference loads over it.
+func (s *Store) cleanupTag(ctx context.Context, d DockerEntry) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	got, err := s.opts.Docker.InspectImage(cctx, d.Tag)
+	if err != nil {
+		return
+	}
+	d.ImageID = got.ID
+	if err := s.dropDocker(cctx, "", d); err != nil {
+		slog.Warn("images: a tag a failed load left could not be removed", "reason", docker.ReasonOf(err))
+	}
 }
 
 // dockerErr maps a Docker failure of step to the import's error: the job's
@@ -137,19 +165,6 @@ func (s *Store) dockerErr(ctx, lctx context.Context, err error, step string) err
 	}
 	slog.Warn("images: the Docker import failed", "step", step, "reason", reason)
 	return &Error{Code: CodeImportFailed}
-}
-
-// removeDocker removes the Docker image id after a failed import; an absent
-// image is removed. It runs past the job's cancel, bounded by
-// cleanupTimeout.
-func (s *Store) removeDocker(ctx context.Context, id string) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	err := s.opts.Docker.RemoveImage(ctx, id)
-	if docker.ReasonOf(err) == docker.ReasonNotFound {
-		return nil
-	}
-	return err
 }
 
 // blobsOf is the config and layer blobs of pi, each once, config first and

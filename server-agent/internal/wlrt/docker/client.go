@@ -100,17 +100,7 @@ type Client struct {
 	// failure, so a restarted or upgraded daemon is negotiated afresh).
 	mu      sync.Mutex
 	version string
-	// store is the image store the last Info reported (storeClassic or
-	// storeContainerd; "" before Info and after a connection-level
-	// failure). InspectImage reads it to tell whether an image ID is a
-	// config digest.
-	store string
 }
-
-const (
-	storeClassic    = "classic"
-	storeContainerd = "containerd"
-)
 
 // New returns a client that reaches the daemon only through dial (network
 // "unix", addr socket).
@@ -311,7 +301,7 @@ func (c *Client) apiVersion(ctx context.Context) (string, error) {
 // failure: the daemon may come back as another version.
 func (c *Client) forgetVersion() {
 	c.mu.Lock()
-	c.version, c.store = "", ""
+	c.version = ""
 	c.mu.Unlock()
 }
 
@@ -1052,7 +1042,7 @@ type DaemonInfo struct {
 
 // Info reads the daemon's image store and data root (GET /info). The
 // containerd store is recognised by a DriverStatus value of
-// io.containerd.snapshotter.v1. The answer is remembered for InspectImage.
+// io.containerd.snapshotter.v1.
 func (c *Client) Info(ctx context.Context) (DaemonInfo, error) {
 	var raw struct {
 		DockerRootDir string     `json:"DockerRootDir"`
@@ -1069,42 +1059,36 @@ func (c *Client) Info(ctx context.Context) (DaemonInfo, error) {
 			}
 		}
 	}
-	store := storeClassic
-	if info.ContainerdStore {
-		store = storeContainerd
-	}
-	c.mu.Lock()
-	c.store = store
-	c.mu.Unlock()
 	return info, nil
 }
-
-// maxLoadDetail bounds the daemon text LoadImage logs.
-const maxLoadDetail = 512
 
 // LoadImage streams tar (a docker-archive or an OCI layout) to
 // POST /images/load?quiet=1 and reads the daemon's message stream to its
 // end. The daemon can answer 200 and carry a failure only in that stream
 // ({"errorDetail":…,"error":…}): such a message, or a stream that is not
-// JSON, fails with image_load_failed. The daemon's text is logged (bounded)
-// and never returned. There is no deadline of its own: the caller bounds
-// the load with ctx.
+// JSON, fails with image_load_failed. A failure is logged as one fixed line
+// with the HTTP status and a reason class (http_error, stream_error,
+// stream_unreadable, timeout); the daemon's words, which can carry paths,
+// are neither logged nor returned. There is no deadline of its own: the
+// caller bounds the load with ctx.
 func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
 	resp, err := c.do(ctx, http.MethodPost, "/images/load", url.Values{"quiet": {"1"}}, nil, tar)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			logLoadFailure(0, "timeout")
+		}
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		logLoadFailure(resp.StatusCode, "http_error")
 		return statusErr(resp, false)
 	}
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody))
 	for {
 		var msg struct {
-			Error       string `json:"error"`
-			ErrorDetail *struct {
-				Message string `json:"message"`
-			} `json:"errorDetail"`
+			Error       string          `json:"error"`
+			ErrorDetail json.RawMessage `json:"errorDetail"`
 		}
 		err := dec.Decode(&msg)
 		if errors.Is(err, io.EOF) {
@@ -1112,23 +1096,25 @@ func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
 		}
 		if err != nil {
 			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					logLoadFailure(resp.StatusCode, "timeout")
+				}
 				return ctx.Err()
 			}
-			slog.Warn("docker: the image load answered an unreadable message stream")
+			logLoadFailure(resp.StatusCode, "stream_unreadable")
 			return fail(ReasonImageLoadFailed)
 		}
-		if msg.Error != "" || msg.ErrorDetail != nil {
-			detail := msg.Error
-			if detail == "" {
-				detail = msg.ErrorDetail.Message
-			}
-			if len(detail) > maxLoadDetail {
-				detail = detail[:maxLoadDetail]
-			}
-			slog.Warn("docker: the image load failed", "detail", detail)
+		if msg.Error != "" || (len(msg.ErrorDetail) > 0 && string(msg.ErrorDetail) != "null") {
+			logLoadFailure(resp.StatusCode, "stream_error")
 			return fail(ReasonImageLoadFailed)
 		}
 	}
+}
+
+// logLoadFailure writes the one log line of a failed load: the HTTP status
+// (0 when there was no answer) and the reason class, never daemon text.
+func logLoadFailure(status int, reason string) {
+	slog.Warn("docker: the image load failed", "http_status", status, "reason", reason)
 }
 
 // ImageInfo is the part of an image inspect the image store needs.
@@ -1136,28 +1122,39 @@ type ImageInfo struct {
 	// ID is the image ID: the config digest in the classic store, the
 	// manifest (or index) digest in the containerd store.
 	ID string
-	// ConfigDigest is the image's config digest when the daemon reveals
-	// it: the ID, once Info reported the classic store. It is empty in the
-	// containerd store, whose inspect carries no config digest and which
-	// cannot look an image up by it, and before Info was called.
+	// ConfigDigest is the ID when the inspect answer shows a classic-store
+	// image (graph driver data present, and no repo digest naming the ID),
+	// and empty otherwise: the containerd store's inspect carries no config
+	// digest, and its repo digests name the ID itself (Task 13 live runs).
 	ConfigDigest string
+	// RepoTags are the image's repository tags.
+	RepoTags []string
 }
 
 // InspectImage inspects the image ref (a name, name:tag or ID) with
 // GET /images/{ref}/json. An absent image is ReasonNotFound.
 func (c *Client) InspectImage(ctx context.Context, ref string) (ImageInfo, error) {
 	var raw struct {
-		ID string `json:"Id"`
+		ID          string   `json:"Id"`
+		RepoTags    []string `json:"RepoTags"`
+		RepoDigests []string `json:"RepoDigests"`
+		GraphDriver struct {
+			Data map[string]string `json:"Data"`
+		} `json:"GraphDriver"`
 	}
 	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/images/" + ref + "/json"}, &raw, http.StatusOK); err != nil {
 		return ImageInfo{}, err
 	}
-	info := ImageInfo{ID: raw.ID}
-	c.mu.Lock()
-	if c.store == storeClassic {
+	info := ImageInfo{ID: raw.ID, RepoTags: raw.RepoTags}
+	namesID := false
+	for _, d := range raw.RepoDigests {
+		if _, digest, ok := strings.Cut(d, "@"); ok && digest == raw.ID {
+			namesID = true
+		}
+	}
+	if len(raw.GraphDriver.Data) > 0 && !namesID {
 		info.ConfigDigest = raw.ID
 	}
-	c.mu.Unlock()
 	return info, nil
 }
 

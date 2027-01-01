@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // indexFile is the persisted index (server-agent-images.json): every image
@@ -20,56 +22,81 @@ type indexFile struct {
 	Entries []Entry `json:"entries"`
 }
 
-// loadIndex reads the index at path. A missing file is an empty index; an
-// unreadable or undecodable one is empty too, and logged (never the path).
-// Entries that are not well-formed are skipped and logged.
-func loadIndex(path string) map[string]*Entry {
+// loadIndex reads the index at path. A missing file is an empty index. A
+// file that cannot be read or decoded, or that holds a malformed entry, is
+// renamed to <path>.corrupt-<unix seconds> (so the next write cannot
+// overwrite what it held) and logged, never with the path; the well-formed
+// entries of a decodable file are kept.
+func loadIndex(path string, now func() time.Time) map[string]*Entry {
 	out := map[string]*Entry{}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return out
 	}
 	if err != nil {
-		slog.Warn("images: the image index is unreadable; starting with an empty one", "err_class", "read")
+		setAside(path, now, "read")
 		return out
 	}
 	var f indexFile
 	if err := json.Unmarshal(b, &f); err != nil {
-		slog.Warn("images: the image index is undecodable; starting with an empty one", "err_class", "decode")
+		setAside(path, now, "decode")
 		return out
 	}
+	malformed := false
 	for i := range f.Entries {
 		e := f.Entries[i]
+		if e.Docker != nil && e.Docker.Tag == "" {
+			e.Docker.Tag = dockerTag(e.Name, e.Version, strings.TrimPrefix(e.Ref, ociimage.RegistryHost+"/"+e.Name+"@"))
+		}
 		if !validEntry(e) {
-			slog.Warn("images: a malformed image index entry is skipped", "job", e.JobID)
+			malformed = true
 			continue
 		}
+		slices.Sort(e.JobIDs)
+		e.JobIDs = slices.Compact(e.JobIDs)
 		e.State, e.Code = StatePresent, ""
 		out[e.Ref] = &e
+	}
+	if malformed {
+		setAside(path, now, "entry")
 	}
 	return out
 }
 
+// setAside renames the index at path to <path>.corrupt-<unix seconds> and
+// logs why (the class only).
+func setAside(path string, now func() time.Time, class string) {
+	aside := path + ".corrupt-" + strconv.FormatInt(now().Unix(), 10)
+	if err := os.Rename(path, aside); err != nil {
+		slog.Warn("images: the image index is unusable and could not be moved aside; starting without it", "err_class", class)
+		return
+	}
+	slog.Warn("images: the image index is unusable; moved it aside to <index>.corrupt-<time> and starting without it",
+		"err_class", class, "suffix", filepath.Ext(aside))
+}
+
 // validEntry checks a persisted entry's shape: a storage-delivered ref whose
-// name is the entry's, a job, a version, and a known Docker store with an
-// image ID. An entry with neither a Docker image nor a prepared VM image is
-// valid: a collection removed both and still has to remove its job's files.
+// name is the entry's, at least one job, a version, and a known Docker
+// store with an image ID and a tag. An entry with neither a Docker image
+// nor a prepared VM image is valid: a collection removed both and still has
+// to remove its jobs' files.
 func validEntry(e Entry) bool {
 	name, _, ok := ociimage.ParseImageRef(e.Ref)
-	if !ok || name != e.Name || e.JobID == "" || e.Version == "" {
+	if !ok || name != e.Name || len(e.JobIDs) == 0 || slices.Contains(e.JobIDs, "") || e.Version == "" {
 		return false
 	}
 	if e.Docker != nil {
-		if e.Docker.Store != storeClassic && e.Docker.Store != storeContainerd || !strings.HasPrefix(e.Docker.ImageID, ocipull.DigestPrefix) {
+		if e.Docker.Store != storeClassic && e.Docker.Store != storeContainerd ||
+			!strings.HasPrefix(e.Docker.ImageID, ocipull.DigestPrefix) || e.Docker.Tag == "" {
 			return false
 		}
 	}
 	return true
 }
 
-// writeIndex writes entries to path: a dot-prefixed temp file
-// in the same directory, mode 0600, renamed into place. A failure leaves the
-// previous index untouched.
+// writeIndex writes entries to path: a dot-prefixed temp file in the same
+// directory, synced, mode 0600, renamed into place, then the directory
+// synced. A failure leaves the previous index untouched.
 func writeIndex(path string, entries map[string]*Entry) error {
 	f := indexFile{Entries: make([]Entry, 0, len(entries))}
 	for _, e := range entries {
@@ -104,6 +131,19 @@ func writeIndex(path string, entries map[string]*Entry) error {
 	}
 	if werr != nil {
 		_ = os.Remove(name)
+		return werr
 	}
-	return werr
+	syncDir(dir)
+	return nil
+}
+
+// syncDir makes a rename in dir durable. Best effort: a platform that cannot
+// sync a directory (Windows) keeps the rename as its file system does.
+func syncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

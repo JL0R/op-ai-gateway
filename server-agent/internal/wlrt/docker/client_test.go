@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -754,43 +755,74 @@ func TestLoadImageVersionRefusedIsNotResent(t *testing.T) {
 }
 
 func TestInspectImageNotFound(t *testing.T) {
-	containerd := false
 	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1.41/info":
-			ds := `[]`
-			if containerd {
-				ds = `[["driver-type","io.containerd.snapshotter.v1"]]`
-			}
-			_, _ = io.WriteString(w, `{"DriverStatus":`+ds+`}`)
-		case "/v1.41/images/op-images.invalid/agent-codex:1.2.0/json":
-			_, _ = io.WriteString(w, `{"Id":"sha256:aaa","RepoTags":["op-images.invalid/agent-codex:1.2.0"]}`)
+		case "/v1.41/images/op-images.invalid/classic:1.2.0/json":
+			// As Docker 29 answers in the classic store (Task 13 live run).
+			_, _ = io.WriteString(w, `{"Id":"sha256:aaa","RepoTags":["op-images.invalid/classic:1.2.0"],"RepoDigests":[],`+
+				`"GraphDriver":{"Name":"overlay2","Data":{"MergedDir":"/var/lib/docker/overlay2/x/merged"}}}`)
+		case "/v1.41/images/op-images.invalid/containerd:1.2.0/json":
+			// As Docker 29 answers in the containerd store.
+			_, _ = io.WriteString(w, `{"Id":"sha256:bbb","RepoTags":["op-images.invalid/containerd:1.2.0"],`+
+				`"RepoDigests":["op-images.invalid/containerd@sha256:bbb"],"GraphDriver":{"Name":"overlayfs","Data":null}}`)
+		case "/v1.41/images/op-images.invalid/pulled:1/json":
+			// A classic-store image pulled from a registry: its repo digest
+			// is the manifest's, not the ID.
+			_, _ = io.WriteString(w, `{"Id":"sha256:ccc","RepoDigests":["r.example/p@sha256:ddd"],"GraphDriver":{"Name":"overlay2","Data":{"UpperDir":"/x"}}}`)
 		default:
 			w.WriteHeader(404)
 			_, _ = io.WriteString(w, `{"message":"No such image: TOPSECRET"}`)
 		}
 	})
-	if _, err := c.InspectImage(t.Context(), "sha256:bbb"); ReasonOf(err) != ReasonNotFound || strings.Contains(err.Error(), "TOPSECRET") {
+	if _, err := c.InspectImage(t.Context(), "sha256:eee"); ReasonOf(err) != ReasonNotFound || strings.Contains(err.Error(), "TOPSECRET") {
 		t.Fatalf("err = %v", err)
 	}
-	// The store is unknown before Info: no config digest.
-	info, err := c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0")
-	if err != nil || info.ID != "sha256:aaa" || info.ConfigDigest != "" {
-		t.Fatalf("before Info: %+v %v", info, err)
+	for ref, want := range map[string]ImageInfo{
+		"op-images.invalid/classic:1.2.0":    {ID: "sha256:aaa", ConfigDigest: "sha256:aaa"},
+		"op-images.invalid/containerd:1.2.0": {ID: "sha256:bbb"},
+		"op-images.invalid/pulled:1":         {ID: "sha256:ccc", ConfigDigest: "sha256:ccc"},
+	} {
+		got, err := c.InspectImage(t.Context(), ref)
+		if err != nil || got.ID != want.ID || got.ConfigDigest != want.ConfigDigest {
+			t.Errorf("%s: %+v %v, want %+v", ref, got, err, want)
+		}
 	}
-	// The classic store's image ID is its config digest.
-	if _, err := c.Info(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if info, _ = c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0"); info.ConfigDigest != "sha256:aaa" {
-		t.Errorf("classic: %+v", info)
-	}
-	// The containerd store's ID is a manifest digest; it reports no config digest.
-	containerd = true
-	if _, err := c.Info(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if info, _ = c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0"); info.ID != "sha256:aaa" || info.ConfigDigest != "" {
-		t.Errorf("containerd: %+v", info)
+}
+
+// TestLoadImageLogsNoDaemonText: a failed load logs its HTTP status and a
+// reason class, never the daemon's words (which can carry paths).
+func TestLoadImageLogsNoDaemonText(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	body := ""
+	status := http.StatusOK
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	})
+	for _, tc := range []struct {
+		status int
+		body   string
+		reason string
+	}{
+		{200, `{"error":"open /var/lib/docker/tmp/TOPSECRET: no such file","errorDetail":{"message":"open /var/lib/docker/tmp/TOPSECRET"}}`, "reason=stream_error"},
+		{200, `TOPSECRET /var/lib/docker`, "reason=stream_unreadable"},
+		{500, `{"message":"TOPSECRET /var/lib/docker"}`, "reason=http_error"},
+	} {
+		buf.Reset()
+		status, body = tc.status, tc.body
+		if err := c.LoadImage(t.Context(), bytes.NewReader([]byte("tar"))); err == nil {
+			t.Fatalf("%s: no error", tc.reason)
+		}
+		out := buf.String()
+		if strings.Contains(out, "TOPSECRET") || strings.Contains(out, "/var/lib/docker") {
+			t.Errorf("the log carries daemon text: %s", out)
+		}
+		if !strings.Contains(out, tc.reason) || !strings.Contains(out, "http_status="+strconv.Itoa(tc.status)) {
+			t.Errorf("log %q, want %s and the status", out, tc.reason)
+		}
 	}
 }

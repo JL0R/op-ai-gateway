@@ -109,7 +109,7 @@ func liveImport(t *testing.T, containerd bool) {
 	platform := "linux/" + arch
 	f := ocitest.LoadableImageTitled(t, "op591-live-"+store, "linux/amd64", "linux/arm64")
 	r := ts.stage(t, f, "job-live", "op591-live", "t13", platform)
-	tag := tagOf(r.Name, r.Version)
+	tag := tagOf(r)
 	want := r.Image.ConfigDigest
 	if containerd {
 		want = r.Image.ManifestDigest
@@ -179,11 +179,46 @@ func liveImport(t *testing.T, containerd bool) {
 		t.Errorf("the collected image still inspects: %v", err)
 	}
 
+	t.Run("shared image", func(t *testing.T) {
+		// Two references, one image ID: the first collection only untags,
+		// the second deletes the image. Nothing is forced.
+		sf := ocitest.LoadableImageTitled(t, "op591-live-shared-"+store, "linux/amd64", "linux/arm64")
+		a := ts.stage(t, sf, "job-sa", "op591-live-sa", "t13", platform)
+		b := ts.stage(t, sf, "job-sb", "op591-live-sb", "t13", platform)
+		id := a.Image.ConfigDigest
+		if containerd {
+			id = a.Image.ManifestDigest
+		}
+		rm := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = client.RemoveImage(ctx, tagOf(a))
+			_ = client.RemoveImage(ctx, tagOf(b))
+		}
+		rm()
+		t.Cleanup(rm)
+		ts.mustImport(t, a)
+		ts.mustImport(t, b)
+		ts.Collect(t.Context(), []string{refOf(b)})
+		if _, err := client.InspectImage(t.Context(), tagOf(a)); docker.ReasonOf(err) != docker.ReasonNotFound {
+			t.Errorf("the first reference's tag is still there: %v", err)
+		}
+		if got, err := client.InspectImage(t.Context(), id); err != nil || got.ID != id {
+			t.Fatalf("the shared image went with the first reference: %+v %v", got, err)
+		}
+		ts.Collect(t.Context(), nil)
+		_, err := client.InspectImage(t.Context(), id)
+		t.Logf("RECORD %s: shared image %s after both collections: reason %q", store, id, docker.ReasonOf(err))
+		if docker.ReasonOf(err) != docker.ReasonNotFound {
+			t.Errorf("the shared image outlived both references: %v", err)
+		}
+	})
+
 	t.Run("unloadable image", func(t *testing.T) {
 		// ocitest.Image's layer is no tar and its config has no
 		// rootfs.diff_ids.
 		bad := ts.stage(t, ocitest.Image(t, platform), "job-bad", "op591-live-bad", "t13", platform)
-		badTag := tagOf(bad.Name, bad.Version)
+		badTag := tagOf(bad)
 		rm := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
