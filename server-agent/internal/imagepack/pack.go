@@ -601,6 +601,11 @@ func writeLayer(ctx context.Context, entries []entry, blobDir string) (desc ocii
 			_ = os.Remove(tmp.Name())
 		}
 	}()
+	// CreateTemp makes a 0600 file; every other file of the layout is 0644, and the layout is
+	// read by another user (the gateway runs as nonroot, the packer as root).
+	if err := tmp.Chmod(0o644); err != nil {
+		return ociimage.Descriptor{}, "", err
+	}
 	blobHash, diffHash := sha256.New(), sha256.New()
 	counter := &countWriter{}
 	gz, err := gzip.NewWriterLevel(io.MultiWriter(tmp, blobHash, counter), gzip.BestCompression)
