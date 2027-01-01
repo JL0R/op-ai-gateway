@@ -82,16 +82,24 @@ type WorkloadImageUserDTO struct {
 var workloadImageCatalogStates = []string{routing.StoragePackageReady, routing.StoragePackageIngesting, routing.StoragePackageFailed}
 
 // workloadImageVersion is a version while the catalog is built: its copies
-// and the definitions that run it.
+// and the definitions that run it. settle fills head, meta and newness
+// once the copies are collected, so sorting parses nothing.
 type workloadImageVersion struct {
-	copies []routing.StoragePackage
-	users  []WorkloadImageUserDTO
+	copies  []routing.StoragePackage
+	users   []WorkloadImageUserDTO
+	head    routing.StoragePackage
+	meta    routing.StorageImageMeta
+	hasMeta bool
+	newness time.Time
 }
 
-// head is the copy that speaks for the version: a ready one before any
-// other, then the earliest catalogued, then the smallest id.
-func (v *workloadImageVersion) head() routing.StoragePackage {
-	return slices.MinFunc(v.copies, func(a, b routing.StoragePackage) int {
+// settle picks the head, the copy that speaks for the version (a ready one
+// before any other, then the earliest catalogued, then the smallest id),
+// parses its metadata and sets newness, what "newest" compares: the build
+// time of a reference build, else when the version was first catalogued
+// (spec §5.5). A later copy does not make a version newer.
+func (v *workloadImageVersion) settle() {
+	v.head = slices.MinFunc(v.copies, func(a, b routing.StoragePackage) int {
 		ar, br := a.State == routing.StoragePackageReady, b.State == routing.StoragePackageReady
 		if ar != br {
 			if ar {
@@ -101,6 +109,11 @@ func (v *workloadImageVersion) head() routing.StoragePackage {
 		}
 		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
 	})
+	v.meta, v.hasMeta = routing.ParseStorageImageMeta(v.head.ImageJSON)
+	v.newness = v.createdAt()
+	if v.hasMeta && v.meta.BuiltAt != nil {
+		v.newness = *v.meta.BuiltAt
+	}
 }
 
 // ready reports whether a copy of the version is ready.
@@ -119,21 +132,10 @@ func (v *workloadImageVersion) createdAt() time.Time {
 	return at
 }
 
-// newness is what "newest" compares: the build time of a reference build,
-// else when the version was first catalogued (spec §5.5). A later copy does
-// not make a version newer.
-func (v *workloadImageVersion) newness() time.Time {
-	if meta, ok := routing.ParseStorageImageMeta(v.head().ImageJSON); ok && meta.BuiltAt != nil {
-		return *meta.BuiltAt
-	}
-	return v.createdAt()
-}
-
-// newestImageVersionFirst orders versions newest first, then by version
-// label (descending) and package id for a stable order.
+// newestImageVersionFirst orders settled versions newest first, then by
+// version label (descending) and package id for a stable order.
 func newestImageVersionFirst(a, b *workloadImageVersion) int {
-	ha, hb := a.head(), b.head()
-	return cmp.Or(b.newness().Compare(a.newness()), strings.Compare(hb.Version, ha.Version), cmp.Compare(ha.ID, hb.ID))
+	return cmp.Or(b.newness.Compare(a.newness), strings.Compare(b.head.Version, a.head.Version), cmp.Compare(a.head.ID, b.head.ID))
 }
 
 // latestImageVersion is the newest ready version of versions (sorted newest
@@ -188,9 +190,9 @@ func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]W
 		versions := cat.images[name]
 		dto := WorkloadImageDTO{Name: name, Versions: len(versions), Platforms: []string{}}
 		if latest := latestImageVersion(versions); latest != nil {
-			dto.LatestVersion = latest.head().Version
-			if meta, ok := routing.ParseStorageImageMeta(latest.head().ImageJSON); ok {
-				for _, p := range meta.Platforms {
+			dto.LatestVersion = latest.head.Version
+			if latest.hasMeta {
+				for _, p := range latest.meta.Platforms {
 					dto.Platforms = append(dto.Platforms, p.Platform)
 				}
 			}
@@ -223,7 +225,7 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 	}
 	dto := WorkloadImageDetailDTO{Name: name, Versions: make([]WorkloadImageVersionDTO, 0, len(versions))}
 	if latest := latestImageVersion(versions); latest != nil {
-		dto.LatestVersion = latest.head().Version
+		dto.LatestVersion = latest.head.Version
 	}
 	for _, v := range versions {
 		dto.Versions = append(dto.Versions, workloadImageVersionDTO(v, cat.serverNames))
@@ -234,7 +236,7 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 // workloadImageVersionDTO is v as the API shows it: its head copy speaks for
 // the version label and metadata, copies and users sorted by server name.
 func workloadImageVersionDTO(v *workloadImageVersion, serverNames map[string]string) WorkloadImageVersionDTO {
-	head := v.head()
+	head := v.head
 	dto := WorkloadImageVersionDTO{
 		Version: head.Version, CreatedAt: v.createdAt(),
 		Image:   StorageImageDTO{Platforms: []StorageImagePlatformDTO{}},
@@ -304,7 +306,7 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 		return workloadImageCatalog{}, err
 	}
 	for _, c := range defs {
-		name, digest, ok := routing.ParseImageReference(c.Image)
+		name, digest, ok := reservedImageDigest(c.Image)
 		if !ok {
 			continue
 		}
@@ -316,6 +318,9 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 		}
 	}
 	for _, versions := range cat.images {
+		for _, v := range versions {
+			v.settle()
+		}
 		slices.SortFunc(versions, newestImageVersionFirst)
 	}
 	return cat, nil
@@ -367,19 +372,22 @@ var errWorkloadImageReferenced = errors.New("retention: a definition runs the im
 
 // retainWorkloadImages applies the image retention of name on the storage
 // server serverID after an ingest of it settled (spec §5.4): the newest
-// WorkloadImagesRetention ready versions stay; an older one is deleted
-// through the normal package delete, with reason retention and no
-// initiating user, unless a definition of any owner pins its digest, a job
-// works on it (a copy included) or it is excluded from clean-up. A refusal
-// is logged and left for the next ingest of the name. Errors are logged:
-// retention never fails the ingest.
+// WorkloadImagesRetention ready versions stay (ranked like the catalog,
+// imageRetentionRanking); an older one is deleted through the normal
+// package delete, with reason retention and no initiating user, unless a
+// definition of any owner pins its digest, a job works on it (a copy
+// included) or it is excluded from clean-up. A package whose metadata does
+// not parse is never judged, so never deleted. A refusal is logged and left
+// for the next ingest of the name. Errors are logged: retention never fails
+// the ingest.
 func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name string) {
 	values, ok := s.systemSettingsSnapshot(ctx)
 	if !ok && s.settings != nil {
 		slog.Warn("workload image retention: the system settings cannot be read; nothing is deleted", "server_id", serverID)
 		return
 	}
-	ids, err := s.workloadImageRetentionPlan(ctx, serverID, name, WorkloadImagesRetention(values))
+	keep := WorkloadImagesRetention(values)
+	ids, err := s.workloadImageRetentionPlan(ctx, serverID, name, keep)
 	if err != nil {
 		slog.Warn("workload image retention: planning failed", "server_id", serverID, "err", err)
 		return
@@ -394,7 +402,7 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 	}
 	for _, id := range ids {
 		err := s.runStoragePackageDelete(ctx, func() ([]string, error) {
-			return s.workloadImageRetentionDeleteLocked(ctx, srv, id)
+			return s.workloadImageRetentionDeleteLocked(ctx, srv, id, name, keep)
 		})
 		switch {
 		case err == nil:
@@ -407,43 +415,98 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 	}
 }
 
-// workloadImageRetentionPlan lists the ready image packages of name on
-// serverID beyond the keep newest (newness, then creation, then id) that
-// no definition pins, oldest first.
-func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name string, keep int) ([]string, error) {
-	pkgs, err := s.routes.StoragePackagesByServer(ctx, serverID)
+// imageRetentionEntry is a ready image package of the retained server with
+// its parsed digest and its version's newness.
+type imageRetentionEntry struct {
+	pkg     routing.StoragePackage
+	digest  string
+	newness time.Time
+}
+
+// imageRetentionRanking ranks the ready image packages of name on serverID
+// newest first, the way the catalog ranks versions: by build time when
+// set, else by when the version (its index digest) was first catalogued on
+// any storage server, so an older version that arrives later by copy never
+// outranks a newer one. A ready package whose metadata does not parse is
+// left out (it can be neither ranked nor checked for pins) and logged.
+func (s *Service) imageRetentionRanking(ctx context.Context, serverID, name string) ([]imageRetentionEntry, error) {
+	servers, err := s.routes.AIServers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var ready []*workloadImageVersion
-	for _, p := range pkgs {
-		if p.Kind == routing.StorageKindImage && p.Name == name && p.State == routing.StoragePackageReady {
-			ready = append(ready, &workloadImageVersion{copies: []routing.StoragePackage{p}})
+	first := map[string]time.Time{}
+	var out []imageRetentionEntry
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleStorage) {
+			continue
+		}
+		pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range pkgs {
+			if p.Kind != routing.StorageKindImage || p.Name != name || !slices.Contains(workloadImageCatalogStates, p.State) {
+				continue
+			}
+			meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
+			if !ok {
+				if p.ServerID == serverID && p.State == routing.StoragePackageReady {
+					slog.Warn("workload image retention: a ready image has no readable metadata; it is kept", "server_id", serverID, "package_id", p.ID)
+				}
+				continue
+			}
+			if at, seen := first[meta.IndexDigest]; !seen || p.CreatedAt.Before(at) {
+				first[meta.IndexDigest] = p.CreatedAt
+			}
+			if p.ServerID == serverID && p.State == routing.StoragePackageReady {
+				e := imageRetentionEntry{pkg: p, digest: meta.IndexDigest}
+				if meta.BuiltAt != nil {
+					e.newness = *meta.BuiltAt
+				}
+				out = append(out, e)
+			}
 		}
 	}
-	if len(ready) <= keep {
-		return nil, nil
+	for i := range out {
+		if out[i].newness.IsZero() {
+			out[i].newness = first[out[i].digest]
+		}
 	}
-	slices.SortFunc(ready, newestImageVersionFirst)
+	slices.SortFunc(out, func(a, b imageRetentionEntry) int {
+		return cmp.Or(b.newness.Compare(a.newness), strings.Compare(b.pkg.Version, a.pkg.Version), cmp.Compare(a.pkg.ID, b.pkg.ID))
+	})
+	return out, nil
+}
+
+// workloadImageRetentionPlan lists the ranked ready image packages of name
+// on serverID beyond the keep newest that no definition pins, oldest first.
+func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name string, keep int) ([]string, error) {
+	ranked, err := s.imageRetentionRanking(ctx, serverID, name)
+	if err != nil || len(ranked) <= keep {
+		return nil, err
+	}
 	pinned, err := s.pinnedImageDigests(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	var ids []string
-	for i := len(ready) - 1; i >= keep; i-- {
-		p := ready[i].copies[0]
-		if meta, ok := routing.ParseStorageImageMeta(p.ImageJSON); ok && pinned[meta.IndexDigest] {
-			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", p.ID, "code", errWorkloadImageReferenced.Error())
+	for i := len(ranked) - 1; i >= keep; i-- {
+		e := ranked[i]
+		if pinned[e.digest] {
+			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", e.pkg.ID, "code", errWorkloadImageReferenced.Error())
 			continue
 		}
-		ids = append(ids, p.ID)
+		ids = append(ids, e.pkg.ID)
 	}
 	return ids, nil
 }
 
 // pinnedImageDigests are the digests of name that a container definition of
 // any owner pins (an agent template's through its definition): an
-// unfiltered read, never the caller-scoped list.
+// unfiltered read, never the caller-scoped list. Any reference on the
+// reserved host that ends in @sha256:<d> pins d, tagged or not
+// (reservedImageDigest), although a definition save only accepts the
+// canonical form.
 func (s *Service) pinnedImageDigests(ctx context.Context, name string) (map[string]bool, error) {
 	defs, err := s.routes.WorkloadContainers(ctx)
 	if err != nil {
@@ -451,37 +514,61 @@ func (s *Service) pinnedImageDigests(ctx context.Context, name string) (map[stri
 	}
 	out := map[string]bool{}
 	for _, c := range defs {
-		if n, digest, ok := routing.ParseImageReference(c.Image); ok && n == name {
+		if n, digest, ok := reservedImageDigest(c.Image); ok && n == name {
 			out[digest] = true
 		}
 	}
 	return out, nil
 }
 
+// reservedImageDigest reads a reference on the reserved image host leniently:
+// the repository name (up to a tag) and the sha256 digest after the last
+// '@'. ok is false for another host or a reference without such a digest.
+func reservedImageDigest(ref string) (name, digest string, ok bool) {
+	rest, found := strings.CutPrefix(ref, routing.ImageRegistryHost+"/")
+	if !found {
+		return "", "", false
+	}
+	at := strings.LastIndex(rest, "@")
+	if at < 0 || !containerImagePattern.MatchString(rest[at:]) {
+		return "", "", false
+	}
+	name, _, _ = strings.Cut(rest[:at], ":")
+	return name, rest[at+1:], true
+}
+
 // workloadImageRetentionDeleteLocked re-checks a planned package under
-// catalogMu (still a ready image, not excluded, pinned by no definition, no
-// job on it, a copy included, which the normal delete would cancel) and
-// deletes it with reason retention, like retentionDeleteLocked. The
-// installed-inventory epoch that one checks does not apply: an image on a
-// workload server is in use through the definition that pins it.
-func (s *Service) workloadImageRetentionDeleteLocked(ctx context.Context, srv routing.AIServer, packageID string) ([]string, error) {
-	pkg, err := s.routes.StoragePackage(ctx, packageID)
+// catalogMu against a fresh ranking (it is still a ready image with
+// readable metadata and still beyond the keep newest, so the delete leaves
+// at least keep ready versions; it is not excluded, pinned by no
+// definition, and no job works on it, a copy included, which the normal
+// delete would cancel) and deletes it with reason retention, like
+// retentionDeleteLocked. The installed-inventory epoch that one checks does
+// not apply: an image on a workload server is in use through the
+// definition that pins it.
+func (s *Service) workloadImageRetentionDeleteLocked(ctx context.Context, srv routing.AIServer, packageID, name string, keep int) ([]string, error) {
+	ranked, err := s.imageRetentionRanking(ctx, srv.ID, name)
 	if err != nil {
 		return nil, err
 	}
-	if pkg.Kind != routing.StorageKindImage || pkg.State != routing.StoragePackageReady || pkg.ExcludeFromCleanup {
+	idx := slices.IndexFunc(ranked, func(e imageRetentionEntry) bool { return e.pkg.ID == packageID })
+	if idx < keep {
+		// Gone, no longer ready, or within the keep newest now (idx -1
+		// included).
 		return nil, errRetentionSkip
 	}
-	if meta, ok := routing.ParseStorageImageMeta(pkg.ImageJSON); ok {
-		pinned, err := s.pinnedImageDigests(ctx, pkg.Name)
-		if err != nil {
-			return nil, err
-		}
-		if pinned[meta.IndexDigest] {
-			return nil, errWorkloadImageReferenced
-		}
+	e := ranked[idx]
+	if e.pkg.ExcludeFromCleanup {
+		return nil, errRetentionSkip
 	}
-	busy, err := s.packageHasActiveJob(ctx, pkg.ID)
+	pinned, err := s.pinnedImageDigests(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if pinned[e.digest] {
+		return nil, errWorkloadImageReferenced
+	}
+	busy, err := s.packageHasActiveJob(ctx, packageID)
 	if err != nil {
 		return nil, err
 	}

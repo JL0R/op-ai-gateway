@@ -275,6 +275,7 @@ func TestRetainWorkloadImages(t *testing.T) {
 		referenced []int
 		busy       int // 1-based version with a running copy, 0 none
 		excluded   int
+		tagged     bool // the definitions write the reference with a tag
 		deleted    []int
 	}{
 		{name: "four versions keep three", versions: 4, deleted: []int{1}},
@@ -283,6 +284,7 @@ func TestRetainWorkloadImages(t *testing.T) {
 		{name: "a busy oldest is skipped and nothing else goes", versions: 4, busy: 1},
 		{name: "an excluded oldest is skipped", versions: 4, excluded: 1},
 		{name: "three versions keep all", versions: 3},
+		{name: "a tagged reference in the store still pins", versions: 4, referenced: []int{1}, tagged: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -298,7 +300,12 @@ func TestRetainWorkloadImages(t *testing.T) {
 			f.image(t, "spk_both1", f.both.ID, testImageName, "1", "1", routing.StoragePackageReady, f.hours(-20), nil)
 			for _, v := range tc.referenced {
 				// A definition nobody but system scope manages still counts.
-				f.definition(t, "wlc_ref"+ids[v], f.wl2.ID, testImageRef(string(rune('0'+v))))
+				ref := testImageRef(string(rune('0' + v)))
+				if tc.tagged {
+					// Saved before the canonical form was enforced.
+					ref = routing.ImageRegistryHost + "/" + testImageName + ":1.0@" + imageDigest(string(rune('0'+v)))
+				}
+				f.definition(t, "wlc_ref"+ids[v], f.wl2.ID, ref)
 			}
 			if tc.busy > 0 {
 				f.runningCopy(t, "sjb_busy", ids[tc.busy])
@@ -331,6 +338,79 @@ func TestRetainWorkloadImages(t *testing.T) {
 			}
 			f.wantStates(t, routing.StoragePackageReady, "spk_tool", "spk_both1")
 		})
+	}
+}
+
+func TestRetainWorkloadImagesRanksByFirstCatalogued(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	// Version 0 was catalogued on the other storage server long before
+	// versions 1-3, and copied here only now: it is the oldest version.
+	f.image(t, "spk_v0_both", f.both.ID, testImageName, "0", "9", routing.StoragePackageReady, f.hours(-20), nil)
+	f.ready(t, "spk_v0", "0", "9", f.hours(-1))
+	for v := 1; v <= 3; v++ {
+		f.ready(t, "spk_v"+string(rune('0'+v)), string(rune('0'+v)), string(rune('0'+v)), f.hours(v-10))
+	}
+	f.e.svc.retainWorkloadImages(f.e.ctx, f.st.ID, testImageName)
+	f.wantStates(t, routing.StoragePackageDeleting, "spk_v0")
+	f.wantStates(t, routing.StoragePackageReady, "spk_v1", "spk_v2", "spk_v3", "spk_v0_both")
+}
+
+func TestRetainWorkloadImagesKeepsUnreadableMetadata(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	// The oldest ready image has no metadata that parses: it cannot be
+	// judged, so it stays, and the three readable versions are all kept.
+	f.image(t, "spk_broken", f.st.ID, testImageName, "0", "", routing.StoragePackageReady, f.hours(-20), nil)
+	for v := 1; v <= 3; v++ {
+		f.ready(t, "spk_v"+string(rune('0'+v)), string(rune('0'+v)), string(rune('0'+v)), f.hours(v-10))
+	}
+	f.e.svc.retainWorkloadImages(f.e.ctx, f.st.ID, testImageName)
+	f.wantStates(t, routing.StoragePackageReady, "spk_broken", "spk_v1", "spk_v2", "spk_v3")
+	if jobs := f.deleteJobs(t); len(jobs) != 0 {
+		t.Fatalf("delete jobs = %v", jobs)
+	}
+}
+
+func TestWorkloadImageRetentionDeleteRechecksTheRanking(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	for v := 1; v <= 3; v++ {
+		f.ready(t, "spk_v"+string(rune('0'+v)), string(rune('0'+v)), string(rune('0'+v)), f.hours(v-10))
+	}
+	// A plan made while four versions were ready names spk_v1; by the time
+	// the delete runs only three are, so deleting it would leave two.
+	var err error
+	_ = f.e.svc.runStoragePackageDelete(f.e.ctx, func() ([]string, error) {
+		_, err = f.e.svc.workloadImageRetentionDeleteLocked(f.e.ctx, f.server(), "spk_v1", testImageName, 3)
+		return nil, err
+	})
+	if !errors.Is(err, errRetentionSkip) {
+		t.Fatalf("err = %v, want errRetentionSkip", err)
+	}
+	f.wantStates(t, routing.StoragePackageReady, "spk_v1")
+}
+
+func TestWorkloadDefinitionCatalogImageMustBeCanonical(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	f.e.svc.cipher = newTestCipher(t)
+	for i, img := range []string{
+		routing.ImageRegistryHost + "/" + testImageName + ":2.16.1@" + imageDigest("1"),
+		routing.ImageRegistryHost + "/Agent_Codex@" + imageDigest("1"),
+		routing.ImageRegistryHost + "/" + testImageName + "/sub@" + imageDigest("1"),
+	} {
+		req := validContainerRequest(f.wl1.ID)
+		req.Slug, req.Image = "bad-"+string(rune('a'+i)), img
+		if _, err := f.e.svc.CreateWorkloadContainer(f.e.ctx, f.owner, req); !errors.Is(err, ErrContainerImageReferenceInvalid) {
+			t.Fatalf("create %q = %v, want ErrContainerImageReferenceInvalid", img, err)
+		}
+	}
+	req := validContainerRequest(f.wl1.ID)
+	req.Image = testImageRef("1")
+	dto, err := f.e.svc.CreateWorkloadContainer(f.e.ctx, f.owner, req)
+	if err != nil {
+		t.Fatalf("canonical create = %v", err)
+	}
+	req.Image = routing.ImageRegistryHost + "/" + testImageName + ":2@" + imageDigest("1")
+	if _, err := f.e.svc.UpdateWorkloadContainer(f.e.ctx, f.owner, dto.ID, req); !errors.Is(err, ErrContainerImageReferenceInvalid) {
+		t.Fatalf("tagged update = %v, want ErrContainerImageReferenceInvalid", err)
 	}
 }
 

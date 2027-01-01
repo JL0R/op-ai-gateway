@@ -63,6 +63,9 @@ func TestPortalWorkloadContainersRoutes(t *testing.T) {
 		containerBody(func(m map[string]any) { m["server_id"] = "srv_missing" }):          "server.not_found",
 		containerBody(func(m map[string]any) { m["registry_auth"] = `{"password":"p"}` }): "container.registry_auth_invalid",
 		containerBody(func(m map[string]any) { m["isolation"] = "kata" }):                 "container.isolation_invalid",
+		containerBody(func(m map[string]any) {
+			m["image"] = "op-images.invalid/agent-codex:1@sha256:" + strings.Repeat("1", 64)
+		}): "container.image_reference_invalid",
 	} {
 		if code, ec, _ := do(http.MethodPost, "/api/portal/workload-containers", body); ec != want {
 			t.Fatalf("%s = %d %q, want %s", body, code, ec, want)

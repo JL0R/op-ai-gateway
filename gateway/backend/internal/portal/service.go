@@ -314,7 +314,11 @@ var (
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
 	// id and for a definition the caller does not manage (no existence leak).
+	// ErrContainerImageReferenceInvalid is an image on the reserved catalog
+	// host (routing.ImageRegistryHost) that is not exactly
+	// op-images.invalid/<name>@sha256:<digest>.
 	ErrContainerImageDigestRequired     = errors.New("container.image_digest_required")
+	ErrContainerImageReferenceInvalid   = errors.New("container.image_reference_invalid")
 	ErrContainerSlugInvalid             = errors.New("container.slug_invalid")
 	ErrContainerSlugTaken               = errors.New("container.slug_taken")
 	ErrContainerPortRequiredForOnDemand = errors.New("container.port_required_for_on_demand")

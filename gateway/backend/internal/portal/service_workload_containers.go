@@ -235,6 +235,13 @@ func validateContainerRun(req *WorkloadContainerRequest, checkSlug bool) error {
 	if !containerImagePattern.MatchString(req.Image) || strings.ContainsAny(req.Image, " \t\r\n") {
 		return ErrContainerImageDigestRequired
 	}
+	if strings.HasPrefix(req.Image, routing.ImageRegistryHost+"/") {
+		// A catalog image is written in its one canonical form, which the
+		// catalog and the image retention read.
+		if _, _, ok := routing.ParseImageReference(req.Image); !ok {
+			return ErrContainerImageReferenceInvalid
+		}
+	}
 	switch req.Mode {
 	case routing.WorkloadModeOnDemand, routing.WorkloadModePinned, routing.WorkloadModeManual:
 	default:
