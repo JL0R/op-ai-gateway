@@ -326,7 +326,7 @@ func (c *ctr) idleInstance() bool {
 }
 
 // staleInstance: c is an instance still on an older spec hash than its
-// definition's (kept while busy under ApplyWhenIdle, dropStaleInstances).
+// definition's (kept while in use under ApplyWhenIdle, dropStaleInstances).
 func (r *Runtime) staleInstance(c *ctr) bool {
 	if c.parent == "" {
 		return false
@@ -355,9 +355,9 @@ func (c *ctr) usedBefore(o *ctr) bool {
 // dropStaleInstances removes the instances whose definition is gone, changed
 // (a new spec hash) or no longer per_user: they cannot keep a spec the
 // gateway no longer holds, and their environment is not kept to restart them.
-// Under ApplyWhenIdle an instance of a changed definition goes only once it
-// is quiet: until then it serves its user on the old spec, and
-// switchWhenQuiet removes it in its first quiet moment.
+// Under ApplyWhenIdle an instance of a changed definition that is up and in
+// use goes only once it is quiet: until then it serves its user on the old
+// spec, and switchWhenQuiet removes it in its first quiet moment.
 func (r *Runtime) dropStaleInstances() {
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
@@ -366,7 +366,7 @@ func (r *Runtime) dropStaleInstances() {
 		}
 		p := r.ctrs[c.parent]
 		gone := p == nil || p.removed || !p.spec.PerUser
-		if !gone && p.spec.SpecHash != c.spec.SpecHash && p.spec.Apply == ApplyWhenIdle && !c.quiet() {
+		if !gone && p.spec.SpecHash != c.spec.SpecHash && p.spec.Apply == ApplyWhenIdle && c.holdsOldSpec() {
 			continue
 		}
 		if gone || p.spec.SpecHash != c.spec.SpecHash {

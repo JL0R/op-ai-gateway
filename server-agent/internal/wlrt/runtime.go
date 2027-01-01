@@ -727,13 +727,25 @@ func (r *Runtime) respec(c *ctr) {
 	}
 }
 
-// upOrComingUp: c runs, starts or pulls under its spec.
+// upOrComingUp: c runs, starts or pulls under its spec. A start still
+// waiting for admission (admitWait) has no container yet: not up.
 func (c *ctr) upOrComingUp() bool {
 	switch c.state {
-	case StatePulling, StateStarting, StateRunning:
+	case StatePulling, StateRunning:
 		return true
+	case StateStarting:
+		return !c.admitWait
 	}
 	return false
+}
+
+// holdsOldSpec: c is up or coming up under its spec and not quiet (a call,
+// pin or waiter uses it, or its start is in flight) -- what keeps a new
+// spec waiting under ApplyWhenIdle. A container that is down (stopped,
+// stopping, backing off, failed) holds nothing: its waiters only want a
+// container, and the new spec serves them.
+func (c *ctr) holdsOldSpec() bool {
+	return c.upOrComingUp() && !c.quiet()
 }
 
 // heldSpec is the spec a container keeps while next waits for its quiet
@@ -755,13 +767,14 @@ func heldSpec(running, next ContainerSpec) ContainerSpec {
 func (c *ctr) quiet() bool { return !c.busy && c.pins == 0 && len(c.waiters) == 0 }
 
 // switchWhenQuiet applies what waits for c's first quiet moment
-// (ApplyWhenIdle) and reports whether it did: c takes its pending spec
-// (respec: a container up under the old one restarts, once), or, as an
-// instance still on the old spec of its definition, it is removed (a new
-// instance takes the new one). The caller reconciles c.
+// (ApplyWhenIdle), or for c going down, and reports whether it did: c takes
+// its pending spec (respec: a container up under the old one restarts,
+// once), or, as an instance still on the old spec of its definition, it is
+// removed and its waiters retry on a new instance of the new one. The caller
+// reconciles c.
 func (r *Runtime) switchWhenQuiet(c *ctr) bool {
-	if c.removed || !c.quiet() {
-		return false
+	if c.removed || c.busy || c.holdsOldSpec() {
+		return false // (a stop in flight: its end reconciles c)
 	}
 	if s := c.pending; s != nil {
 		c.pending = nil
@@ -772,6 +785,7 @@ func (r *Runtime) switchWhenQuiet(c *ctr) bool {
 	}
 	if r.staleInstance(c) {
 		c.removed = true
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonInstanceStopping})
 		return true
 	}
 	return false
