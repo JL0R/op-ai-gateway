@@ -204,6 +204,7 @@ var migrations = []migration{
 	{version: 168, name: "workload_container_volumes", up: migration168Up},
 	{version: 169, name: "workload_vm_isolation", up: migration169Up},
 	{version: 171, name: "agent_templates_catalog_allow_http", up: migration171Up},
+	{version: 172, name: "usage_vendor_account_snapshot", up: migration172Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7201,4 +7202,27 @@ func migration169Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // behaviour. addColumnIfMissing keeps the migration re-runnable.
 func migration171Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "agent_templates", "catalog_allow_http integer not null default 0")
+}
+
+// migration172Up adds the vendor account snapshot columns to usage_events
+// (ADR-198): what deleting an account froze onto its rows so the cost and the
+// account name survive the delete. account_deleted_at non-NULL marks a
+// snapshotted row; every existing row keeps the defaults (no snapshot).
+// addColumnIfMissing keeps the migration re-runnable.
+func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"account_name text not null default ''",
+		"account_owner_user_id text not null default ''",
+		"account_deleted_at " + dl.timestampType() + " null",
+		"snap_api_equiv_usd double precision null",
+		"snap_vendor_cost double precision null",
+		"snap_vendor_cost_unit text not null default ''",
+		"snap_vendor_cost_method text not null default ''",
+		"snap_vendor_cost_factor double precision null",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "usage_events", col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

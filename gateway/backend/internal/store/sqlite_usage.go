@@ -226,17 +226,10 @@ func (s *SQLiteStore) UsageEventsForServerWindow(ctx context.Context, serverID s
 
 func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 	rows, err := s.query(context.Background(), `
-		select id, user_id, token_id, session_id, session_source, agent_id, agent_session_id, api_flavor, model, requested_model, provider,
-			route_id, host, account_id, vendor_group_id, input_tokens, output_tokens, total_tokens, latency_ms, status,
-			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
-			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
-			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
-			billing_unit, billing_quantity, decision_emulated,
-			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
-			vendor_cost_usd
-		from usage_events
-		where user_id = ?
-		order by created_at, id`, userID)
+		select `+usageEventColumns+`
+		from usage_events e
+		where e.user_id = ?
+		order by e.created_at, e.id`, userID)
 	if err != nil {
 		s.setLastUsageError("by_user.query", err)
 		return nil
@@ -252,16 +245,9 @@ func (s *SQLiteStore) ByUser(userID string) []usage.Event {
 
 func (s *SQLiteStore) All() []usage.Event {
 	rows, err := s.query(context.Background(), `
-		select id, user_id, token_id, session_id, session_source, agent_id, agent_session_id, api_flavor, model, requested_model, provider,
-			route_id, host, account_id, vendor_group_id, input_tokens, output_tokens, total_tokens, latency_ms, status,
-			error_code, cached_tokens, cache_write_tokens, prompt_per_second, tokens_per_second, http_status,
-			content_type, req_path, provider_path, provider_model, stream, token_name, server_name,
-			service_id, service_name, project_id, project_name, energy_wh, energy_marginal_wh, energy_source, created_at,
-			billing_unit, billing_quantity, decision_emulated,
-			vendor_window_pct, vendor_window_reset_at, vendor_window_minutes, vendor_window_family_other,
-			vendor_cost_usd
-		from usage_events
-		order by created_at, id`)
+		select `+usageEventColumns+`
+		from usage_events e
+		order by e.created_at, e.id`)
 	if err != nil {
 		s.setLastUsageError("all.query", err)
 		return nil
@@ -390,6 +376,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 		var decisionEmulatedInt, windowFamilyOtherInt int64
 		var vendorCost sql.NullFloat64
 		var windowReset sql.NullTime
+		var snap accountSnapshotScan
 		if err := rows.Scan(
 			&event.ID,
 			&event.UserID,
@@ -440,6 +427,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 			&event.VendorWindowMinutes,
 			&windowFamilyOtherInt,
 			&vendorCost,
+			&snap.name, &snap.owner, &snap.deletedAt, &snap.apiEquiv, &snap.cost, &snap.unit, &snap.method, &snap.factor,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage event: %w", err)
 		}
@@ -452,6 +440,7 @@ func scanUsageEvents(rows *sql.Rows) ([]usage.Event, error) {
 		if windowReset.Valid {
 			event.VendorWindowResetAt = &windowReset.Time
 		}
+		event.AccountSnapshot = snap.snapshot()
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -469,7 +458,9 @@ const usageEventColumns = `e.id, e.user_id, e.token_id, e.session_id, e.session_
 	e.service_id, e.service_name, e.project_id, e.project_name, e.energy_wh, e.energy_marginal_wh, e.energy_source, e.created_at,
 	e.billing_unit, e.billing_quantity, e.decision_emulated,
 	e.vendor_window_pct, e.vendor_window_reset_at, e.vendor_window_minutes, e.vendor_window_family_other,
-	e.vendor_cost_usd`
+	e.vendor_cost_usd,
+	e.account_name, e.account_owner_user_id, e.account_deleted_at, e.snap_api_equiv_usd, e.snap_vendor_cost,
+	e.snap_vendor_cost_unit, e.snap_vendor_cost_method, e.snap_vendor_cost_factor`
 
 var usageSortColumns = map[string]string{
 	"created_at":        "e.created_at",
@@ -763,6 +754,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 		var decisionEmulatedInt, windowFamilyOtherInt int64
 		var vendorCost sql.NullFloat64
 		var windowReset sql.NullTime
+		var snap accountSnapshotScan
 		if err := rows.Scan(
 			&row.ID,
 			&row.UserID,
@@ -813,6 +805,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 			&row.VendorWindowMinutes,
 			&windowFamilyOtherInt,
 			&vendorCost,
+			&snap.name, &snap.owner, &snap.deletedAt, &snap.apiEquiv, &snap.cost, &snap.unit, &snap.method, &snap.factor,
 			&row.UserName,
 		); err != nil {
 			return nil, fmt.Errorf("scan usage row: %w", err)
@@ -826,6 +819,7 @@ func scanUsageRows(rows *sql.Rows) ([]usage.Row, error) {
 		if windowReset.Valid {
 			row.VendorWindowResetAt = &windowReset.Time
 		}
+		row.AccountSnapshot = snap.snapshot()
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1241,6 +1235,10 @@ func (s *SQLiteStore) UsageGroups(ctx context.Context, q usage.Query, groupBy st
 	return append(out, members...), nil
 }
 
+// vendorSpendRowPredicate is usage.IsVendorSpendRow in SQL: token-metered, or a
+// non-token row with a vendor-stated cost.
+const vendorSpendRowPredicate = "(e.billing_unit = '' or e.vendor_cost_usd is not null)"
+
 // VendorTokenSums sums the vendor spend rows (account_id set, and either
 // token-metered -- billing_unit empty -- or a non-token row with a
 // vendor-stated cost, usage.IsVendorSpendRow) of the set usageWhere(q)
@@ -1281,7 +1279,7 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	} else {
 		where += " and "
 	}
-	where += "e.account_id <> '' and (e.billing_unit = '' or e.vendor_cost_usd is not null)"
+	where += "e.account_id <> '' and " + vendorSpendRowPredicate
 	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
 	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
 	statedExpr := "case when e.vendor_cost_usd is null then 0 else 1 end"
@@ -1687,4 +1685,78 @@ func (s *SQLiteStore) EnergyParts(ctx context.Context, eventID string) ([]usage.
 		return nil, fmt.Errorf("iterate usage event energy parts: %w", err)
 	}
 	return out, nil
+}
+
+// accountSnapshotScan receives the eight snapshot columns of a usage_events row
+// (migration 172); snapshot maps them to usage.Event.AccountSnapshot.
+type accountSnapshotScan struct {
+	name, owner, unit, method string
+	deletedAt                 sql.NullTime
+	apiEquiv, cost, factor    sql.NullFloat64
+}
+
+// snapshot is nil while account_deleted_at is NULL (never snapshotted).
+func (a *accountSnapshotScan) snapshot() *usage.AccountSnapshot {
+	if !a.deletedAt.Valid {
+		return nil
+	}
+	snap := &usage.AccountSnapshot{
+		Name: a.name, OwnerUserID: a.owner, DeletedAt: a.deletedAt.Time.UTC(),
+		VendorCostUnit: a.unit, VendorCostMethod: a.method,
+	}
+	if a.apiEquiv.Valid {
+		snap.APIEquivUSD = &a.apiEquiv.Float64
+	}
+	if a.cost.Valid {
+		snap.VendorCost = &a.cost.Float64
+	}
+	if a.factor.Valid {
+		snap.VendorCostFactor = &a.factor.Float64
+	}
+	return snap
+}
+
+// UnsnapshottedVendorRows lists the vendor spend rows of accountID that carry no
+// snapshot yet (the same spend-row predicate as VendorTokenSums), keyset-paged
+// by (created_at, id) strictly after the cursor; a zero cursor starts at the
+// beginning.
+func (s *SQLiteStore) UnsnapshottedVendorRows(ctx context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]usage.Event, error) {
+	where := "e.account_id = ? and e.account_deleted_at is null and " + vendorSpendRowPredicate
+	args := []any{accountID}
+	if !afterCreated.IsZero() {
+		where += " and (e.created_at > ? or (e.created_at = ? and e.id > ?))"
+		args = append(args, afterCreated, afterCreated, afterID)
+	}
+	args = append(args, limit)
+	rows, err := s.query(ctx, `select `+usageEventColumns+` from usage_events e where `+where+
+		` order by e.created_at, e.id limit ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("unsnapshotted vendor rows: %w", err)
+	}
+	defer rows.Close()
+	return scanUsageEvents(rows)
+}
+
+// WriteAccountSnapshots sets the snapshot columns of every listed event in one
+// transaction, replacing an earlier snapshot.
+func (s *SQLiteStore) WriteAccountSnapshots(ctx context.Context, rows []usage.RowSnapshot) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("write account snapshots: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt := s.dl.rebind(`update usage_events set account_name = ?, account_owner_user_id = ?, account_deleted_at = ?,
+		snap_api_equiv_usd = ?, snap_vendor_cost = ?, snap_vendor_cost_unit = ?, snap_vendor_cost_method = ?,
+		snap_vendor_cost_factor = ? where id = ?`)
+	for _, r := range rows {
+		sn := r.Snapshot
+		if _, err := tx.ExecContext(ctx, stmt, sn.Name, sn.OwnerUserID, sn.DeletedAt.UTC(),
+			sn.APIEquivUSD, sn.VendorCost, sn.VendorCostUnit, sn.VendorCostMethod, sn.VendorCostFactor, r.EventID); err != nil {
+			return fmt.Errorf("write account snapshot %s: %w", r.EventID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("write account snapshots commit: %w", err)
+	}
+	return nil
 }

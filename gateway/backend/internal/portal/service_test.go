@@ -2345,3 +2345,9 @@ func (f *fakeUsage) MemberPartEnergy(ctx context.Context, q usage.Query, hosts [
 func (f *fakeUsage) EnergyPartsByEvents(ctx context.Context, eventIDs []string) (map[string][]usage.EnergyPart, error) {
 	return f.recorder().EnergyPartsByEvents(ctx, eventIDs)
 }
+
+func (f *fakeUsage) UnsnapshottedVendorRows(context.Context, string, time.Time, string, int) ([]usage.Event, error) {
+	return nil, nil
+}
+
+func (f *fakeUsage) WriteAccountSnapshots(context.Context, []usage.RowSnapshot) error { return nil }

@@ -121,6 +121,9 @@ func TestUsageEventsSchemaColumnsAllCovered(t *testing.T) {
 				"service_name", "session_id", "session_source", "status",
 				"token_id", "token_name", "tokens_per_second", "total_tokens",
 				"user_id", "vendor_cost_usd", "vendor_group_id", "vendor_window_minutes", "vendor_window_pct", "vendor_window_reset_at",
+				// The account snapshot (migration 172) is seeded by TestConformanceAccountSnapshotRoundTrip.
+				"account_name", "account_owner_user_id", "account_deleted_at", "snap_api_equiv_usd", "snap_vendor_cost",
+				"snap_vendor_cost_unit", "snap_vendor_cost_method", "snap_vendor_cost_factor",
 			},
 			ignored: map[string]string{
 				"request_id": "written by Record's INSERT but never selected back by any reader (id already identifies the row; usageEventColumns, ByUser and All all omit it)",

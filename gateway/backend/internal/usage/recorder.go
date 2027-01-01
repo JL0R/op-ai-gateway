@@ -148,6 +148,27 @@ type Event struct {
 	// scanner (Record/scanUsageEvents/scanUsageRows). A store-returned Event
 	// always carries CostEUR==0 until the portal layer sets it.
 	CostEUR float64 `json:"cost_eur"`
+	// AccountSnapshot is what deleting the vendor account froze onto this row
+	// (migration 172, ADR-198); nil = never snapshotted (the account is live, or
+	// the row predates the delete flow). Never sent to a client as-is.
+	AccountSnapshot *AccountSnapshot `json:"-"`
+}
+
+// AccountSnapshot is what a vendor account delete froze onto one row (ADR-198).
+type AccountSnapshot struct {
+	Name, OwnerUserID string
+	DeletedAt         time.Time
+	APIEquivUSD       *float64 // nil = the model was unpriced
+	VendorCost        *float64 // in VendorCostUnit, before EUR conversion; nil = no cost
+	VendorCostUnit    string   // "USD" or the plan currency; "" when VendorCost is nil
+	VendorCostMethod  string   // api_price | learned | fallback_learned | manual | stated | none
+	VendorCostFactor  *float64 // the subscription factor, tooltip only
+}
+
+// RowSnapshot pairs an event id with its snapshot for WriteAccountSnapshots.
+type RowSnapshot struct {
+	EventID  string
+	Snapshot AccountSnapshot
 }
 
 // EventHostRoleHead and EventHostRoleMember are the roles of an event's hosts
@@ -272,6 +293,13 @@ type Store interface {
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
+	// UnsnapshottedVendorRows lists the vendor spend rows (IsVendorSpendRow) of
+	// accountID with no snapshot yet, ordered by (created_at, id), strictly
+	// after the cursor (zero cursor = from the start), at most limit.
+	UnsnapshottedVendorRows(ctx context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]Event, error)
+	// WriteAccountSnapshots sets the snapshot columns of each listed event,
+	// overwriting any earlier snapshot, in one transaction.
+	WriteAccountSnapshots(ctx context.Context, rows []RowSnapshot) error
 	// CompareTokenSums sums the token-metered rows (billing_unit empty) of the
 	// filtered set, restricted to q.IDs when non-nil, per (groupBy value,
 	// long-context flag), each row's prompt split by CompareSplit. A chained
@@ -979,6 +1007,49 @@ func (r *Recorder) VendorAccountEvents(_ context.Context, accountID string, from
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
+}
+
+// UnsnapshottedVendorRows mirrors the SQL stores: the account's spend rows
+// without a snapshot, (created_at, id) ascending, strictly after the cursor.
+func (r *Recorder) UnsnapshottedVendorRows(_ context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]Event, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Event
+	for _, e := range r.events {
+		if e.AccountID != accountID || !IsVendorSpendRow(e) || e.AccountSnapshot != nil {
+			continue
+		}
+		if !afterCreated.IsZero() && (e.CreatedAt.Before(afterCreated) || (e.CreatedAt.Equal(afterCreated) && e.ID <= afterID)) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit >= 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// WriteAccountSnapshots mirrors the SQL stores: each listed event gets its
+// snapshot, replacing an earlier one; an unknown id is a no-op.
+func (r *Recorder) WriteAccountSnapshots(_ context.Context, rows []RowSnapshot) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rs := range rows {
+		for i := range r.events {
+			if r.events[i].ID == rs.EventID {
+				snap := rs.Snapshot
+				r.events[i].AccountSnapshot = &snap
+			}
+		}
+	}
+	return nil
 }
 
 // MemberPartEnergy sums the parts drawn on hosts for events served by any
