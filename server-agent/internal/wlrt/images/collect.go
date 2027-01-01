@@ -3,8 +3,10 @@ package images
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"slices"
+	"strings"
 )
 
 // Collect removes every image the store imported whose reference is not in
@@ -56,17 +58,19 @@ func (s *Store) collect(ctx context.Context, ref string) {
 	}
 	if e.Docker != nil && s.opts.Docker != nil {
 		if err := s.dropDocker(ctx, ref, *e.Docker); err != nil {
-			s.logEntry(e, "kept", "docker:"+docker.ReasonOf(err))
+			s.logKept(e, "docker", "docker:"+docker.ReasonOf(err))
 			return
 		}
 		s.update(ref, func(e *Entry) { e.Docker = nil })
+		s.clearKept(ref, "docker")
 	}
 	if e.VMPrepared && s.opts.VM != nil {
 		if err := s.opts.VM.RemoveImage(ctx, ref); err != nil {
-			s.logEntry(e, "kept", "vm")
+			s.logKept(e, "vm", "vm")
 			return
 		}
 		s.update(ref, func(e *Entry) { e.VMPrepared = false })
+		s.clearKept(ref, "vm")
 	}
 	if s.opts.Remove != nil {
 		removedAll := true
@@ -77,13 +81,14 @@ func (s *Store) collect(ctx context.Context, ref string) {
 				if errors.As(err, &c) {
 					code = c.ErrorCode()
 				}
-				s.logEntry(&Entry{Name: e.Name, Version: e.Version, JobIDs: []string{job}}, "kept", code)
+				s.logKept(&Entry{Ref: ref, Name: e.Name, Version: e.Version, JobIDs: []string{job}}, "job:"+job, code)
 				removedAll = false
 				continue
 			}
 			s.update(ref, func(e *Entry) {
 				e.JobIDs = slices.DeleteFunc(e.JobIDs, func(j string) bool { return j == job })
 			})
+			s.clearKept(ref, "job:"+job)
 		}
 		if !removedAll {
 			return
@@ -92,9 +97,50 @@ func (s *Store) collect(ctx context.Context, ref string) {
 	s.mu.Lock()
 	delete(s.entries, ref)
 	delete(s.failed, ref)
+	s.clearKeptLocked(ref, "")
 	s.persistLocked()
 	s.mu.Unlock()
 	s.logEntry(e, "collected", "")
+}
+
+// logKept logs that a collection kept e (e.Ref) at step (docker, vm or
+// job:<id>) with code: at Warn the first time, at Debug while later
+// collections keep it at the same step with the same code. Collections run
+// after every apply, stop and forget, so a stuck entry would warn on each.
+// A new code, a step that succeeded (clearKept), a collected entry and a
+// new import of the reference warn again.
+func (s *Store) logKept(e *Entry, step, code string) {
+	key := e.Ref + "\x00" + step
+	s.mu.Lock()
+	repeat := s.keptLogged[key] == code
+	s.keptLogged[key] = code
+	s.mu.Unlock()
+	level := slog.LevelWarn
+	if repeat {
+		level = slog.LevelDebug
+	}
+	slog.Log(context.Background(), level, "images: image state", "image", e.Name, "version", e.Version, "job", e.jobs(), "state", "kept", "code", code)
+}
+
+// clearKept forgets what logKept logged for ref at step.
+func (s *Store) clearKept(ref, step string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.clearKeptLocked(ref, step)
+}
+
+// clearKeptLocked forgets what logKept logged for ref at step, at every
+// step when step is "" (s.mu held).
+func (s *Store) clearKeptLocked(ref, step string) {
+	if step != "" {
+		delete(s.keptLogged, ref+"\x00"+step)
+		return
+	}
+	for key := range s.keptLogged {
+		if strings.HasPrefix(key, ref+"\x00") {
+			delete(s.keptLogged, key)
+		}
+	}
 }
 
 // update changes ref's entry and persists the index.

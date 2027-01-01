@@ -184,3 +184,54 @@ func TestNewSetsAnUnusableIndexAside(t *testing.T) {
 		t.Error("New without Dir must fail")
 	}
 }
+
+// TestVMPreparedAndJobs: VMPrepared answers for an entry whose image the VM
+// prepared (Docker's state does not matter to a VM), never for one without
+// the VM or an unknown reference; Jobs lists the jobs whose records the
+// entries hold.
+func TestVMPreparedAndJobs(t *testing.T) {
+	c := &calls{}
+	d := newFakeDocker(c, false)
+	ts := newTestStore(t, d, &fakeVM{calls: c}, c)
+	r := ts.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-2", "agent-codex", "1.2.0", "linux/amd64")
+	if ts.VMPrepared(refOf(r)) {
+		t.Fatal("VMPrepared before the import")
+	}
+	ts.mustImport(t, r)
+	r.JobID = "job-1"
+	ts.mustImport(t, r)
+	if !ts.VMPrepared(refOf(r)) {
+		t.Fatal("VMPrepared false for a prepared image")
+	}
+	d.with(func() { d.prune(r.Image.ConfigDigest) })
+	ts.Reverify(t.Context())
+	if !ts.VMPrepared(refOf(r)) {
+		t.Error("a Docker prune made the VM image undelivered")
+	}
+	if ts.VMPrepared(ociimage.ImageRef("zz-other", "sha256:"+strings.Repeat("0", 64))) {
+		t.Error("VMPrepared for an unknown reference")
+	}
+	if got := ts.Jobs(); !slices.Equal(got, []string{"job-1", "job-2"}) {
+		t.Errorf("Jobs = %v", got)
+	}
+
+	dockerOnly := newTestStore(t, newFakeDocker(c, false), nil, c)
+	r2 := dockerOnly.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-3", "agent-codex", "1.2.0", "linux/amd64")
+	dockerOnly.mustImport(t, r2)
+	if dockerOnly.VMPrepared(refOf(r2)) {
+		t.Error("VMPrepared without a VM backend")
+	}
+}
+
+// TestReverifyRecordsDockerRootDir: the daemon's data root is what the
+// last Info reported, "" without Docker.
+func TestReverifyRecordsDockerRootDir(t *testing.T) {
+	c := &calls{}
+	ts := newTestStore(t, newFakeDocker(c, false), nil, c)
+	if got := ts.DockerRootDir(); got != "/var/lib/docker" {
+		t.Errorf("DockerRootDir = %q", got)
+	}
+	if got := newTestStore(t, nil, &fakeVM{calls: c}, c).DockerRootDir(); got != "" {
+		t.Errorf("DockerRootDir without Docker = %q", got)
+	}
+}

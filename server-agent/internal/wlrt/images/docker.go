@@ -78,7 +78,7 @@ func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Re
 	if info.ContainerdStore {
 		out.entry.Store = storeContainerd
 	}
-	s.setKind(out.entry.Store)
+	s.setInfo(out.entry.Store, info.DockerRootDir)
 
 	tag := out.entry.Tag
 	lctx, cancel := context.WithTimeout(ctx, s.opts.LoadTimeout)

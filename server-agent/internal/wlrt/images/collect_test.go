@@ -3,8 +3,10 @@ package images
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"op-ai-server-agent/internal/ociimage/ocitest"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -245,4 +247,111 @@ func TestCollectSkipsImportsInFlight(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+// levelRecorder is a slog handler that records the level and the "code"
+// attribute of every "kept" state line.
+type levelRecorder struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (h *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *levelRecorder) Handle(_ context.Context, r slog.Record) error {
+	var state, code string
+	r.Attrs(func(a slog.Attr) bool {
+		switch a.Key {
+		case "state":
+			state = a.Value.String()
+		case "code":
+			code = a.Value.String()
+		}
+		return true
+	})
+	if state == "kept" {
+		h.mu.Lock()
+		h.lines = append(h.lines, r.Level.String()+" "+code)
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *levelRecorder) WithGroup(string) slog.Handler      { return h }
+
+func (h *levelRecorder) take() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := h.lines
+	h.lines = nil
+	return out
+}
+
+// TestCollectLogsAStuckEntryOnce: an entry a collection keeps is logged at
+// Warn once per reason, and at Debug while every later collection (after
+// each apply, stop and forget) keeps it for the same reason; a new reason
+// warns again, and so does a new import of the reference, once collected,
+// that gets stuck.
+func TestCollectLogsAStuckEntryOnce(t *testing.T) {
+	rec := &levelRecorder{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	c := &calls{}
+	d := newFakeDocker(c, false)
+	vm := &fakeVM{calls: c}
+	ts := newTestStore(t, d, vm, c)
+	r := ts.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-1", "agent-codex", "1.2.0", "linux/amd64")
+	ts.mustImport(t, r)
+	rec.take()
+
+	d.with(func() { d.used[r.Image.ConfigDigest] = true })
+	for range 3 {
+		ts.Collect(t.Context(), nil)
+	}
+	want := []string{"WARN docker:docker_error", "DEBUG docker:docker_error", "DEBUG docker:docker_error"}
+	if got := rec.take(); !slices.Equal(got, want) {
+		t.Fatalf("stuck on Docker: lines %v, want %v", got, want)
+	}
+
+	// The Docker part goes; the VM refuses: a new reason warns again.
+	d.with(func() { delete(d.used, r.Image.ConfigDigest) })
+	vm.removeErr = errors.New("vm: image_in_use")
+	ts.Collect(t.Context(), nil)
+	ts.Collect(t.Context(), nil)
+	if got, want := rec.take(), []string{"WARN vm", "DEBUG vm"}; !slices.Equal(got, want) {
+		t.Fatalf("stuck on the VM: lines %v, want %v", got, want)
+	}
+
+	// The VM part goes; the record's removal fails, per job.
+	vm.removeErr = nil
+	fail := true
+	ts.Store.opts.Remove = func(job string) error {
+		if fail {
+			return &Error{Code: "install.package_in_use"}
+		}
+		c.add("remove " + job)
+		return nil
+	}
+	ts.Collect(t.Context(), nil)
+	ts.Collect(t.Context(), nil)
+	if got, want := rec.take(), []string{"WARN install.package_in_use", "DEBUG install.package_in_use"}; !slices.Equal(got, want) {
+		t.Fatalf("stuck on the record: lines %v, want %v", got, want)
+	}
+
+	// Collected: a new import of the reference that gets stuck warns again.
+	fail = false
+	ts.Collect(t.Context(), nil)
+	if ts.entry(refOf(r)) != nil {
+		t.Fatal("the entry was not collected")
+	}
+	ts.mustImport(t, r)
+	d.with(func() { d.used[r.Image.ConfigDigest] = true })
+	rec.take()
+	ts.Collect(t.Context(), nil)
+	if got, want := rec.take(), []string{"WARN docker:docker_error"}; !slices.Equal(got, want) {
+		t.Fatalf("stuck again after a new import: lines %v, want %v", got, want)
+	}
 }

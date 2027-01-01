@@ -20,6 +20,31 @@ func (s *Store) DockerImage(ref string) (imageID string, ok bool) {
 	return e.Docker.ImageID, true
 }
 
+// VMPrepared reports whether the VM backend prepared ref's image: an entry
+// the store imported with the VM, whatever Docker's state of it.
+func (s *Store) VMPrepared(ref string) bool {
+	if s.opts.VM == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[ref]
+	return e != nil && e.VMPrepared
+}
+
+// Jobs lists, sorted, the copy jobs whose records the store's entries
+// hold (Entry.JobIDs): the records the store removes when it collects.
+func (s *Store) Jobs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, e := range s.entries {
+		out = append(out, e.JobIDs...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // Reverify reads the daemon's image store and inspects the image of every
 // Docker entry: one whose image ID is gone (a prune), or that lives in
 // another image store than the daemon's, reads missing; one found again
@@ -34,7 +59,7 @@ func (s *Store) Reverify(ctx context.Context) {
 		if info.ContainerdStore {
 			kind = storeContainerd
 		}
-		s.setKind(kind)
+		s.setInfo(kind, info.DockerRootDir)
 	}
 	kind := s.StoreKind()
 	type check struct{ ref, id, store string }
@@ -96,6 +121,18 @@ func (s *Store) Status(refs []string) []sample.WorkloadImageEntry {
 		out = append(out, st)
 	}
 	return out
+}
+
+// DockerRootDir is the daemon's data root (DockerRootDir) the last Info
+// reported, as the daemon names it; "" without Docker or before a
+// successful Info.
+func (s *Store) DockerRootDir() string {
+	if s.opts.Docker == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dockerRoot
 }
 
 // StoreKind is the Docker image store the last Info reported ("classic" or

@@ -196,6 +196,15 @@ func (s *GatewaySource) Held() bool {
 	return s.held
 }
 
+// Current returns the held document without contacting the gateway (the
+// disk cache right after NewGatewaySource); false while none is held
+// (Held).
+func (s *GatewaySource) Current() (Document, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cached, s.held
+}
+
 // persist adopts doc in memory and best-effort writes the disk cache.
 func (s *GatewaySource) persist(doc Document) {
 	s.mu.Lock()

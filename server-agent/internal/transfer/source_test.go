@@ -304,3 +304,23 @@ func TestTransferCachePlaintextWithoutKey(t *testing.T) {
 		t.Fatalf("mode = %v, %v", st, err)
 	}
 }
+
+// TestTransferSourceCurrent: Current is the held document without a
+// gateway contact -- the disk cache right after construction, a push once
+// adopted -- and false while none is held.
+func TestTransferSourceCurrent(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	s := newTestSource(t, "http://127.0.0.1:1", cache)
+	if _, ok := s.Current(); ok {
+		t.Fatal("Current holds a document before any")
+	}
+	if _, _, err := s.ApplyPushed([]byte(docV1)); err != nil {
+		t.Fatal(err)
+	}
+	if doc, ok := s.Current(); !ok || doc.ETag != "v1" {
+		t.Fatalf("Current after a push = %+v, %v", doc, ok)
+	}
+	if doc, ok := newTestSource(t, "http://127.0.0.1:1", cache).Current(); !ok || doc.ETag != "v1" || len(doc.Storage.Uploads) != 1 {
+		t.Fatalf("Current from the cache = %+v, %v", doc, ok)
+	}
+}

@@ -161,8 +161,13 @@ type Store struct {
 	// busy marks the references an Import or a Collect works on; the
 	// channel closes when it is done.
 	busy map[string]chan struct{}
-	// kind is the image store the last Info reported.
-	kind string
+	// kind is the image store and dockerRoot the data root the last Info
+	// reported.
+	kind, dockerRoot string
+	// keptLogged is the code each collection step last kept an entry with
+	// (key: reference and step), so a stuck entry is logged at Warn once
+	// and at Debug while it stays stuck (logKept).
+	keptLogged map[string]string
 }
 
 // New opens the store: it reads the index (an unreadable one is moved
@@ -184,6 +189,7 @@ func New(ctx context.Context, o Options) (*Store, error) {
 	s := &Store{
 		opts: o, entries: loadIndex(o.IndexPath, o.Now),
 		inflight: map[string]*Entry{}, failed: map[string]string{}, busy: map[string]chan struct{}{},
+		keptLogged: map[string]string{},
 	}
 	s.Reverify(ctx)
 	return s, nil
@@ -224,6 +230,7 @@ func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error
 	s.mu.Lock()
 	delete(s.failed, ref)
 	prev := cloneEntry(s.entries[ref])
+	s.clearKeptLocked(ref, "")
 	s.mu.Unlock()
 	same := prev != nil && prev.ManifestDigest == r.Image.ManifestDigest
 	needDocker := s.opts.Docker != nil && !(same && s.dockerHolds(ctx, prev))
@@ -549,10 +556,10 @@ func (s *Store) fail(ctx context.Context, e *Entry, loaded *DockerEntry, err err
 	return &Error{Code: code}
 }
 
-func (s *Store) setKind(kind string) {
+func (s *Store) setInfo(kind, dockerRoot string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.kind = kind
+	s.kind, s.dockerRoot = kind, dockerRoot
 }
 
 // setInflight records a copy of e as in flight in state (Import goes on

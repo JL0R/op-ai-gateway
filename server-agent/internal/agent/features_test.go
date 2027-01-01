@@ -1136,6 +1136,23 @@ func TestStorageImagesFeature(t *testing.T) {
 	}
 }
 
+// TestWorkloadImagesFeature pins workload_images: its wire literal, its
+// Since (0.43.0, the branch's one bump, Version unchanged) and that it is
+// declared unconditionally (whether the host takes image copies travels in
+// Sample.Install and Sample.Workload).
+func TestWorkloadImagesFeature(t *testing.T) {
+	if FeatureWorkloadImages != "workload_images" {
+		t.Fatalf("FeatureWorkloadImages = %q", FeatureWorkloadImages)
+	}
+	i := slices.IndexFunc(Features, func(f Feature) bool { return f.Name == FeatureWorkloadImages })
+	if i < 0 || Features[i].Since != "0.43.0" || Version != "0.43.0" {
+		t.Fatalf("registry entry = %d, Version %s", i, Version)
+	}
+	if !slices.Contains(declaredFeatureNames(false, false, false, false, false, false), FeatureWorkloadImages) {
+		t.Error("not declared without any role")
+	}
+}
+
 // TestInstalledVerifyFeature pins installed_verify: its wire literal, its
 // Since (0.34.0) and that it is declared unconditionally.
 func TestInstalledVerifyFeature(t *testing.T) {

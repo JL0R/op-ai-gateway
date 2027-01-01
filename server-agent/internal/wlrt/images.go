@@ -19,6 +19,9 @@ type ImageStore interface {
 	// DockerImage returns the Docker image ID of ref when the store holds
 	// it in Docker.
 	DockerImage(ref string) (imageID string, ok bool)
+	// VMPrepared reports whether the store holds ref with its image
+	// prepared for the VM backend.
+	VMPrepared(ref string) bool
 	// Collect removes every image the store imported that keep does not
 	// name. It may take the installer's lock and ask the model runtime for
 	// the binaries in use, so it runs off the owner (collectImages).
@@ -157,14 +160,21 @@ func (r *Runtime) collectImages() {
 	})
 }
 
-// imageDelivered reports whether the image store now holds c's Docker
-// image (a vm entry's image is not asked for here: false).
+// imageDelivered reports whether the image store now holds c's image for
+// c's backend: its Docker image for a container entry, its image prepared
+// for the VM for a vm entry.
 func (r *Runtime) imageDelivered(c *ctr) bool {
-	if r.o.Images == nil || c.spec.isolation() != IsolationContainer || !canonicalDelivered(c.spec.Image) {
+	if r.o.Images == nil || !canonicalDelivered(c.spec.Image) {
 		return false
 	}
-	_, ok := r.o.Images.DockerImage(c.spec.Image)
-	return ok
+	switch c.spec.isolation() {
+	case IsolationContainer:
+		_, ok := r.o.Images.DockerImage(c.spec.Image)
+		return ok
+	case IsolationVM:
+		return r.o.Images.VMPrepared(c.spec.Image)
+	}
+	return false
 }
 
 // createDelivered creates the container of a storage-delivered image by

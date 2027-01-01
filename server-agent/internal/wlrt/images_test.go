@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/wlrt/vm"
 	"slices"
 	"strings"
 	"sync"
@@ -54,10 +55,19 @@ type fakeImageStore struct {
 	maxInFlight int
 	collectGate chan struct{}
 	kind        string
+	// vm are the references whose image the VM prepared.
+	vm map[string]bool
 }
 
 func newFakeImageStore() *fakeImageStore {
-	return &fakeImageStore{ids: map[string]string{}, kind: "classic"}
+	return &fakeImageStore{ids: map[string]string{}, kind: "classic", vm: map[string]bool{}}
+}
+
+func (f *fakeImageStore) VMPrepared(ref string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups = append(f.lookups, ref)
+	return f.vm[ref]
 }
 
 func (f *fakeImageStore) DockerImage(ref string) (string, bool) {
@@ -543,4 +553,44 @@ func TestReservedHostVMStartNeverPulling(t *testing.T) {
 	if got := callsOf(api.fd.allCalls(), "rmi "); len(got) != 0 {
 		t.Fatalf("the runtime removed the delivered image: %v", got)
 	}
+}
+
+// TestImageNotDeliveredFailsVMSessionsFast: a vm entry whose delivered
+// image the store does not hold fails a session start fast during the
+// backoff, like a container entry; once the store holds the image prepared
+// for the VM, the next caller starts it without waiting out the backoff.
+func TestImageNotDeliveredFailsVMSessionsFast(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	st := newFakeImageStore()
+	h, api := vmHarness(t, newFakeDocker(), func(o *Options) { o.Images = st })
+	api.mu.Lock()
+	api.prepareErr = &vm.Error{Reason: vm.ReasonImageNotDelivered}
+	api.mu.Unlock()
+	spec := vmSpec("a", modeOnDemand)
+	spec.Image = ref
+	h.r.Apply(docOf(spec))
+	want := ErrUnavailable{Reason: ReasonImageNotDelivered}
+	if res := recvEnsure(t, h.ensureAsync("a")); !errors.Is(res.err, want) {
+		t.Fatalf("first caller: %v, want %v", res.err, want)
+	}
+	h.waitState("a", StateBackoff)
+	// No clock advance: only a fast answer arrives here.
+	if res := recvEnsure(t, h.ensureAsync("a")); !errors.Is(res.err, want) {
+		t.Fatalf("caller during the backoff: %v, want %v", res.err, want)
+	}
+
+	api.mu.Lock()
+	api.prepareErr = nil
+	api.mu.Unlock()
+	api.fd.mu.Lock()
+	api.fd.images[ref] = true
+	api.fd.mu.Unlock()
+	st.mu.Lock()
+	st.vm[ref] = true
+	st.mu.Unlock()
+	res := recvEnsure(t, h.ensureAsync("a"))
+	if res.err != nil {
+		t.Fatalf("caller after the delivery: %v", res.err)
+	}
+	res.release()
 }

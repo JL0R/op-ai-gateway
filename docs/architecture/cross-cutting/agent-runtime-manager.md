@@ -6551,7 +6551,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Fifty
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Fifty-one
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6565,7 +6565,7 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks`,
 `installed_verify`, `workload_role`, `workload_docker`, `workload_mcp`, `workload_agent`,
 `router_boot_id`, `instance_last_stderr`, `instance_mask`, `area_store`, `area_sync`,
-`area_exclusive`, `workload_volumes`, `workload_vm` and `storage_images`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`area_exclusive`, `workload_volumes`, `workload_vm`, `storage_images` and `workload_images`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).
@@ -6635,7 +6635,7 @@ both `Since: "0.29.0"`, and `mirror_serve` and `mirror_client`
 ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), `Since: "0.38.0"`, and `router_boot_id`, `instance_last_stderr` and `instance_mask`
 ([Workload Containers §12](workload-containers.md#12-workload-type-agent)), all three `Since: "0.39.0"`, and
 `workload_vm` ([Workload Containers §14](workload-containers.md#14-vm-isolation)), `Since: "0.42.0"`, and
-`storage_images` ([Workload Images](workload-images.md)), `Since: "0.43.0"`
+`storage_images` and `workload_images` ([Workload Images](workload-images.md)), both `Since: "0.43.0"`
 — and, on the gateway's list alone, `capability_source_sdcpp` and
 `capability_source_audiocpp`
 ([§10](#10-runtime-status-volatile-and-a-full-snapshot-every-time)), `storage_transfers` and
