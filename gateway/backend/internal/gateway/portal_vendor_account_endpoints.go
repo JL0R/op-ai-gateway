@@ -16,6 +16,11 @@ import (
 	"time"
 )
 
+// vendorAccountDeleteWriteMargin is how long past portal.VendorAccountDeleteDeadline
+// a vendor account delete's response stays writable: the authorization before the
+// bounded work, and writing the answer after it.
+const vendorAccountDeleteWriteMargin = time.Minute
+
 const (
 	msgVendorAccountNotFound = "vendor account not found"
 
@@ -207,6 +212,11 @@ func (s *Server) handlePortalVendorAccountItem(w http.ResponseWriter, r *http.Re
 	case http.MethodPatch:
 		s.handlePortalVendorAccountPatch(w, r, token, id)
 	case http.MethodDelete:
+		// The delete first snapshots every usage row of the account (ADR-198),
+		// which can outlast the server's WriteTimeout; keep the answer writable
+		// for as long as the delete may run. An unsupported writer (a test
+		// recorder) returns an error that is ignored on purpose.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(portal.VendorAccountDeleteDeadline + vendorAccountDeleteWriteMargin))
 		if _, err := s.Portal.DeleteVendorAccount(r.Context(), token, id); err != nil {
 			writePortalVendorAccountError(w, err, codeVendorAccountDeleteFailed)
 			return
