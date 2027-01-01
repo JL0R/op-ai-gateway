@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"path/filepath"
@@ -139,6 +140,11 @@ func TestCreateImageUploadRefusals(t *testing.T) {
 		{"two files", nil, func() CreateStorageUploadRequest {
 			r := imageUpload("1")
 			r.Files = append(r.Files, UploadFileRequest{RelPath: "y.tar", Size: 1})
+			return r
+		}, ErrStorageImageInvalid},
+		{"archive over the agent's cap", nil, func() CreateStorageUploadRequest {
+			r := imageUpload("1")
+			r.Files[0].Size = maxStorageImageArchiveBytes + 1
 			return r
 		}, ErrStorageImageInvalid},
 		{"agent without storage_images", func(f uploadFixture) {
@@ -327,6 +333,26 @@ func TestImageIngestMismatchRejected(t *testing.T) {
 		}},
 		{"more blobs than layers", func(r *AgentTransferJobResult) { r.Files = append(r.Files, imageBlob("9", 5)) }},
 		{"a file twice", func(r *AgentTransferJobResult) { r.Files = append(r.Files, r.Files[0]) }},
+		{"an unsupported platform", func(r *AgentTransferJobResult) { r.Image.Platforms[1].Platform = "linux/arm/v7" }},
+		{"an arm64 platform with a variant", func(r *AgentTransferJobResult) { r.Image.Platforms[1].Platform = "linux/arm64/v8" }},
+		{"a label value over its bound", func(r *AgentTransferJobResult) {
+			r.Image.Platforms[0].Labels["org.opencontainers.image.description"] = strings.Repeat("x", maxStorageImageLabelValue+1)
+		}},
+		{"a label key over its bound", func(r *AgentTransferJobResult) {
+			r.Image.Platforms[0].Labels[strings.Repeat("k", maxStorageImageLabelKey+1)] = "v"
+		}},
+		{"too many labels", func(r *AgentTransferJobResult) {
+			r.Image.Platforms[1].Labels = map[string]string{}
+			for i := range maxStorageImageLabels + 1 {
+				r.Image.Platforms[1].Labels[fmt.Sprintf("l%d", i)] = "v"
+			}
+		}},
+		{"a creation time over its bound", func(r *AgentTransferJobResult) {
+			r.Image.Platforms[0].Created = strings.Repeat("2", maxStorageImageCreated+1)
+		}},
+		{"a version label over its bound", func(r *AgentTransferJobResult) {
+			r.Image.Platforms[0].Labels[storageImageVersionLabel] = strings.Repeat("1", maxStorageImageVersionLabel+1)
+		}},
 		{"an invalid file hash", func(r *AgentTransferJobResult) { r.Files[0].SHA256 = "x" }},
 	}
 	for _, c := range cases {

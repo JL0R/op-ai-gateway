@@ -263,6 +263,23 @@ func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUpl
 // OCI archive (the agent's imageArchiveRel).
 const storageImageArchiveRel = "image.tar"
 
+// maxStorageImageArchiveBytes is the largest image archive the storage agent
+// reads (its ociimage.DefaultLimits.MaxTotalBytes).
+const maxStorageImageArchiveBytes = int64(64) << 30
+
+// Bounds of the agent-reported strings an image package's metadata keeps
+// (imageMetaOversize): a result beyond them is a mismatch, never truncated.
+const (
+	maxStorageImageLabels       = 64
+	maxStorageImageLabelKey     = 256
+	maxStorageImageLabelValue   = 4 << 10
+	maxStorageImageCreated      = 64
+	maxStorageImageVersionLabel = 128
+)
+
+// storageImagePlatforms are the platforms an image package may carry.
+var storageImagePlatforms = []string{"linux/amd64", "linux/arm64"}
+
 // normalizeImageUpload validates an image upload and sets out's single file,
 // the OCI archive named image.tar by the server: a valid image name, a
 // version that is a safe segment, no category, variant or platform (an image
@@ -280,6 +297,8 @@ func normalizeImageUpload(req CreateStorageUploadRequest, out *CreateStorageUplo
 		return storageImageInvalid("the archive format of an image must be oci")
 	case len(req.Files) != 1:
 		return storageImageInvalid("an image is exactly one OCI archive file")
+	case req.Files[0].Size > maxStorageImageArchiveBytes:
+		return storageImageInvalid("an image archive is at most 64 GiB")
 	}
 	f := req.Files[0]
 	f.RelPath = storageImageArchiveRel
@@ -1156,7 +1175,9 @@ const (
 )
 
 // imageResultMismatch checks a done image upload's result ("" when it
-// holds): an image with platforms, and its layout files -- oci-layout,
+// holds): an image with platforms (linux/amd64 or linux/arm64, their
+// labels, creation time and version label within the metadata's bounds),
+// and its layout files -- oci-layout,
 // index.json and blobs/sha256/<hex> blobs whose SHA-256 is their hex --
 // with the index blob (of the reported size) and every platform's manifest
 // and config among the blobs. The layers are known only by their count, and
@@ -1181,6 +1202,12 @@ func imageResultMismatch(res *AgentTransferJobResult) string {
 	named := map[string]struct{}{img.IndexDigest: {}}
 	maxLayers, sumLayers := 0, 0
 	for _, p := range img.Platforms {
+		if !slices.Contains(storageImagePlatforms, p.Platform) {
+			return "the agent reported an image platform other than linux/amd64 or linux/arm64"
+		}
+		if msg := imagePlatformOversize(p); msg != "" {
+			return msg
+		}
 		for _, d := range []string{p.ManifestDigest, p.ConfigDigest} {
 			if _, ok := blobs[d]; !ok {
 				return "a manifest or config of the image is not in the reported layout"
@@ -1191,6 +1218,27 @@ func imageResultMismatch(res *AgentTransferJobResult) string {
 	}
 	if layers := len(blobs) - len(named); layers > sumLayers || (maxLayers > 0 && layers == 0) {
 		return "the reported layout's blobs are not the image's layers"
+	}
+	return ""
+}
+
+// imagePlatformOversize checks the strings of a reported platform the
+// metadata keeps against their bounds ("" when they fit): the labels
+// (count, key and value length), the creation time and the version label.
+func imagePlatformOversize(p AgentImagePlatformDTO) string {
+	if len(p.Labels) > maxStorageImageLabels {
+		return "the agent reported more image labels than the gateway keeps"
+	}
+	for k, v := range p.Labels {
+		if len(k) > maxStorageImageLabelKey || len(v) > maxStorageImageLabelValue {
+			return "the agent reported an image label longer than the gateway keeps"
+		}
+	}
+	if len(p.Created) > maxStorageImageCreated {
+		return "the agent reported an image creation time longer than the gateway keeps"
+	}
+	if len(p.Labels[storageImageVersionLabel]) > maxStorageImageVersionLabel {
+		return "the agent reported an image version label longer than the gateway keeps"
 	}
 	return ""
 }
