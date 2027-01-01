@@ -115,6 +115,8 @@ export function SystemSettings({
   const [pendingWorkloadIdleTimeout, setPendingWorkloadIdleTimeout] = useState<string | null>(null);
   // Ready versions kept per workload image (1..100). Null = untouched.
   const [pendingImagesRetention, setPendingImagesRetention] = useState<string | null>(null);
+  // Import the reference images automatically. Null = untouched.
+  const [pendingImagesAutoImport, setPendingImagesAutoImport] = useState<boolean | null>(null);
   const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
   const [pendingVendorRoutingMode, setPendingVendorRoutingMode] =
     useState<VendorAccountRoutingMode | null>(null);
@@ -232,6 +234,7 @@ export function SystemSettings({
   const imagesRetentionNum = Number(imagesRetentionValue);
   const imagesRetentionValid =
     Number.isInteger(imagesRetentionNum) && imagesRetentionNum >= 1 && imagesRetentionNum <= 100;
+  const imagesAutoImport = pendingImagesAutoImport ?? settings?.workload_images_auto_import ?? true;
   const mcpEnabled = pendingMcpEnabled ?? settings?.mcp_enabled ?? false;
   // The RAW stored flag: kept and saved while workload is off, where it has no effect.
   const agentsEnabled = pendingAgentsEnabled ?? settings?.agents_enabled ?? false;
@@ -359,6 +362,9 @@ export function SystemSettings({
         ...(pendingImagesRetention !== null
           ? { workload_images_retention: imagesRetentionNum }
           : {}),
+        ...(pendingImagesAutoImport !== null
+          ? { workload_images_auto_import: imagesAutoImport }
+          : {}),
         vendor_account_routing_mode: vendorRoutingMode,
         // Only when edited: the loaded value is the EFFECTIVE one, so re-sending it
         // on every unrelated save would pin today's built-in default and stop a
@@ -407,6 +413,7 @@ export function SystemSettings({
       setPendingWorkloadEnabled(null);
       setPendingWorkloadIdleTimeout(null);
       setPendingImagesRetention(null);
+      setPendingImagesAutoImport(null);
       setPendingMcpEnabled(null);
       setPendingAgentsEnabled(null);
       setPendingMcpRetention(null);
@@ -727,6 +734,20 @@ export function SystemSettings({
             inputProps={{ min: 1, max: 100, step: 1 }}
             sx={{ mt: 2 }}
           />
+          <Box sx={{ mt: 1 }}>
+            <FormControlLabel
+              control={
+                <Checkbox
+                  checked={imagesAutoImport}
+                  onChange={(event) => setPendingImagesAutoImport(event.target.checked)}
+                />
+              }
+              label={t.systemWorkloadImagesAutoImportLabel}
+            />
+            <FormHelperText sx={{ ml: 4, mt: -0.5 }}>
+              {t.systemWorkloadImagesAutoImportHelp}
+            </FormHelperText>
+          </Box>
         </Panel>
 
         {/* Agents MODULE: the switch; effective only while workloads are on. */}

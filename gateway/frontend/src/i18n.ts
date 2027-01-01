@@ -1113,6 +1113,50 @@ const de = {
   systemWorkloadImagesRetentionLabel: 'Aufbewahrte Image-Versionen',
   systemWorkloadImagesRetentionHelp:
     'Wie viele fertige Versionen jedes Workload-Images der Storage-Server behält; ältere, ungenutzte Versionen werden entfernt. 1 bis 100, Standard 3.',
+  workloadImageStorageTitle: 'Image-Storage-Server',
+  workloadImageStorageIntro:
+    'Auf diese Storage-Server importiert das Gateway die mitgelieferten Referenz-Images. Ohne Markierung nimmt es den einzigen Storage-Server, falls es genau einen gibt.',
+  workloadImageStorageColServer: 'Storage-Server',
+  workloadImageStorageColToggle: 'Workload-Images',
+  workloadImageStorageColDefault: 'Standard',
+  workloadImageStorageToggleLabel: (name: string) => `Workload-Images auf ${name}`,
+  workloadImageStorageDefault: 'Standardmäßig verwendet',
+  workloadImageStorageChoose:
+    'Wähle einen Storage-Server für Workload-Images: Markiere mindestens einen Server, sonst importiert das Gateway die Referenz-Images nirgends hin.',
+  workloadImageImportTitle: 'Referenz-Images',
+  workloadImageImportIntro:
+    'Nach einem Gateway-Update liegen gebaute Referenz-Images bereit. Das Gateway lädt sie auf die Image-Storage-Server hoch.',
+  workloadImageImportNow: 'Jetzt importieren',
+  workloadImageImportStarted: 'Der Import wurde gestartet.',
+  workloadImageImportAutoOff:
+    'Der automatische Import ist aus. Neue Referenz-Images kommen nur über „Jetzt importieren“ auf die Server.',
+  workloadImageImportBuild: (builtAt: string, revision: string) =>
+    revision ? `Build vom ${builtAt}, Git-Revision ${revision}` : `Build vom ${builtAt}`,
+  workloadImageImportNoBuild: 'Das Gateway hat noch keinen Referenz-Build gelesen.',
+  workloadImageImportStale:
+    'Gezeigt wird der letzte gültige Build; er kann vom aktuellen Stand abweichen.',
+  workloadImageImportColVersion: 'Version',
+  workloadImageImportColDigest: 'Digest',
+  workloadImageImportStateImported: 'Bereit',
+  workloadImageImportStateImporting: 'Wird importiert',
+  workloadImageImportStateFailed: 'Fehlgeschlagen',
+  workloadImageImportStatePending: 'Wartet auf Import',
+  workloadImageImportNextAttempt: (when: string) => `Nächster Versuch: ${when}`,
+  workloadImageImportBuildFailed: (reason: string) => `Build fehlgeschlagen: ${reason}`,
+  systemWorkloadImagesAutoImportLabel: 'Referenz-Images automatisch importieren',
+  systemWorkloadImagesAutoImportHelp:
+    'Nach einem Gateway-Update lädt das Gateway die Referenz-Images selbst auf die Image-Storage-Server. Aus: nur per „Jetzt importieren“.',
+  errorWorkloadImageNoReferenceBuild: 'Das Gateway hat noch keinen Referenz-Build gelesen.',
+  errorWorkloadImageReferenceBuildInvalid:
+    'Die Build-Beschreibung der Referenz-Images ist unlesbar oder ungültig.',
+  errorImageNoStorageServer:
+    'Kein Storage-Server nimmt die Referenz-Images: Markiere einen als Image-Storage-Server.',
+  errorImageStorageImagesUnsupported:
+    'Der ServerAgent des Image-Storage-Servers kann keine Images speichern. Aktualisiere ihn.',
+  errorImportStreamFailed: 'Das Image ließ sich nicht an den Storage-Server übertragen.',
+  errorImportEntryInvalid: 'Der Eintrag des Referenz-Builds ist ungültig oder nicht lesbar.',
+  errorImportStartFailed: 'Der Import konnte nicht gestartet werden.',
+  errorImportDigestMismatch: 'Das Image stimmt nicht mit dem Digest des Referenz-Builds überein.',
   errorWorkloadImagesRetentionInvalid:
     'Die Anzahl aufbewahrter Versionen muss zwischen 1 und 100 liegen.',
   storageCatalogImages: 'Images',
@@ -8370,6 +8414,49 @@ const en: PortalMessages = {
   systemWorkloadImagesRetentionLabel: 'Image versions kept',
   systemWorkloadImagesRetentionHelp:
     'How many ready versions of each workload image a storage server keeps; older versions that nothing uses are removed. 1 to 100, default 3.',
+  workloadImageStorageTitle: 'Image storage servers',
+  workloadImageStorageIntro:
+    'The gateway imports the shipped reference images onto these storage servers. With none marked it uses the only storage server, if there is exactly one.',
+  workloadImageStorageColServer: 'Storage server',
+  workloadImageStorageColToggle: 'Workload images',
+  workloadImageStorageColDefault: 'Default',
+  workloadImageStorageToggleLabel: (name: string) => `Workload images on ${name}`,
+  workloadImageStorageDefault: 'Used by default',
+  workloadImageStorageChoose:
+    'Choose a storage server for workload images: mark at least one server, or the gateway imports the reference images nowhere.',
+  workloadImageImportTitle: 'Reference images',
+  workloadImageImportIntro:
+    'After a gateway update, built reference images are ready. The gateway uploads them onto the image storage servers.',
+  workloadImageImportNow: 'Import now',
+  workloadImageImportStarted: 'The import has started.',
+  workloadImageImportAutoOff:
+    'Automatic import is off. New reference images reach the servers only through "Import now".',
+  workloadImageImportBuild: (builtAt: string, revision: string) =>
+    revision ? `Build from ${builtAt}, git revision ${revision}` : `Build from ${builtAt}`,
+  workloadImageImportNoBuild: 'The gateway has not read a reference build yet.',
+  workloadImageImportStale: 'The last valid build is shown; it may differ from the current state.',
+  workloadImageImportColVersion: 'Version',
+  workloadImageImportColDigest: 'Digest',
+  workloadImageImportStateImported: 'Ready',
+  workloadImageImportStateImporting: 'Importing',
+  workloadImageImportStateFailed: 'Failed',
+  workloadImageImportStatePending: 'Waiting for import',
+  workloadImageImportNextAttempt: (when: string) => `Next attempt: ${when}`,
+  workloadImageImportBuildFailed: (reason: string) => `Build failed: ${reason}`,
+  systemWorkloadImagesAutoImportLabel: 'Import reference images automatically',
+  systemWorkloadImagesAutoImportHelp:
+    'After a gateway update the gateway uploads the reference images onto the image storage servers itself. Off: only through "Import now".',
+  errorWorkloadImageNoReferenceBuild: 'The gateway has not read a reference build yet.',
+  errorWorkloadImageReferenceBuildInvalid:
+    'The build description of the reference images is unreadable or invalid.',
+  errorImageNoStorageServer:
+    'No storage server takes the reference images: mark one as the image storage server.',
+  errorImageStorageImagesUnsupported:
+    "The image storage server's ServerAgent cannot store images. Upgrade it.",
+  errorImportStreamFailed: 'The image could not be transferred to the storage server.',
+  errorImportEntryInvalid: 'The reference build entry is invalid or unreadable.',
+  errorImportStartFailed: 'The import could not be started.',
+  errorImportDigestMismatch: 'The image does not match the digest of the reference build.',
   errorWorkloadImagesRetentionInvalid: 'The number of versions to keep must be between 1 and 100.',
   storageCatalogImages: 'Images',
   storageKindImage: 'Image',

@@ -6,7 +6,7 @@
 // go through the storage routes. Mirrors the Go DTOs in
 // portal/service_workload_images.go.
 
-import { type Fetcher, request } from './transport';
+import { type Fetcher, request, requestNoContent } from './transport';
 import type { StorageImage } from './storage';
 
 // The host of a storage-delivered image reference (op-images.invalid/<name>@<digest>).
@@ -204,6 +204,52 @@ export interface WorkloadImageSwitch {
   applied_at: string | null;
 }
 
+// One image storage server of the import state.
+export interface ReferenceImportServer {
+  server_id: string;
+  server_name: string;
+}
+
+// An image's import onto one image storage server. state: imported, importing,
+// backoff or pending (typed wide on purpose); code is the last failure's code
+// and retry_at when the next attempt is due (backoff).
+export interface ReferenceImageServerImport {
+  server_id: string;
+  state: string;
+  job_id?: string;
+  failures: number;
+  code?: string;
+  retry_at?: string;
+}
+
+// One image of the reference build. error is the build's code for an image it
+// could not build (then it has no servers).
+export interface ReferenceImageImport {
+  name: string;
+  version?: string;
+  index_digest?: string;
+  error?: string;
+  servers: ReferenceImageServerImport[];
+}
+
+// GET /api/portal/workload-image-imports (portal.WorkloadImageImportsDTO). A
+// caller who may read no image storage server gets only auto_import. The build
+// fields are empty before the gateway read a build manifest; manifest_error is
+// the code of a build manifest it could not read since (stale then marks the
+// shown build as the last good one); problem stops every import
+// (image.no_storage_server, image.storage_images_unsupported).
+export interface WorkloadImageImports {
+  auto_import: boolean;
+  built_at?: string;
+  git_revision?: string;
+  manifest_error?: string;
+  stale?: boolean;
+  problem?: string;
+  can_import?: boolean;
+  servers?: ReferenceImportServer[];
+  images?: ReferenceImageImport[];
+}
+
 const switchesPath = '/api/portal/workload-images/switches';
 
 export function workloadImagesApi(fetcher: Fetcher) {
@@ -234,6 +280,23 @@ export function workloadImagesApi(fetcher: Fetcher) {
       );
       return res.data;
     },
+    // The state of the reference image import (the build, its images, their
+    // state per image storage server).
+    getWorkloadImageImports: () =>
+      request<WorkloadImageImports>(fetcher, '/api/portal/workload-image-imports'),
+    // "Import now" (202): plans the uploads at once, they stream in the
+    // background. 409 workload_image.no_reference_build, image.no_storage_server,
+    // image.storage_images_unsupported; 403 storage.manage_forbidden.
+    importWorkloadImagesNow: (): Promise<void> =>
+      requestNoContent(fetcher, '/api/portal/workload-image-imports', { method: 'POST' }),
+    // Marks (or unmarks) a storage server as an image storage server (204);
+    // needs the manage right on it.
+    setStorageServerWorkloadImages: (serverId: string, enabled: boolean): Promise<void> =>
+      requestNoContent(
+        fetcher,
+        `/api/portal/storage-servers/${encodeURIComponent(serverId)}/workload-images`,
+        { method: 'PUT', body: { enabled } },
+      ),
     // The images and ready versions the definition editors' picker offers,
     // newest first (the route is beside the catalog, not under it).
     listWorkloadImageChoices: async (): Promise<WorkloadImageChoice[]> => {

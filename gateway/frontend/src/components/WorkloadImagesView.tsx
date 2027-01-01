@@ -35,10 +35,15 @@ import { Panel } from './shared/Panel';
 import { StatusChip } from './shared/StatusChip';
 import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
+import { WorkloadImageImportPanel, type WorkloadImageImportApi } from './WorkloadImageImportPanel';
 import {
   WorkloadImageRolloutDialog,
   type WorkloadImageRolloutApi,
 } from './WorkloadImageRolloutDialog';
+import {
+  WorkloadImageStoragePanel,
+  type WorkloadImageStorageApi,
+} from './WorkloadImageStoragePanel';
 import {
   WorkloadImageSwitchDialog,
   type WorkloadImageSwitchApi,
@@ -51,7 +56,9 @@ import {
 export type WorkloadImagesApi = Pick<PortalApi, 'listWorkloadImages' | 'getWorkloadImage'> &
   WorkloadImageUploadDialogProps['api'] &
   WorkloadImageRolloutApi &
-  WorkloadImageSwitchApi;
+  WorkloadImageSwitchApi &
+  WorkloadImageStorageApi &
+  WorkloadImageImportApi;
 
 // What the switch dialog of the detail panel is open for.
 type SwitchTarget =
@@ -461,6 +468,8 @@ export function WorkloadImagesView({
   }, [error]);
   const [selected, setSelected] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
+  // Bumped when a storage server's mark changes, so the import state is re-read.
+  const [importsKey, setImportsKey] = useState(0);
 
   const columns: ListColumn<WorkloadImage>[] = [
     {
@@ -546,6 +555,12 @@ export function WorkloadImagesView({
           loading={loading && data === null}
         />
       </Panel>
+      <Box sx={{ mt: 3 }}>
+        <WorkloadImageStoragePanel t={t} api={api} onChanged={() => setImportsKey((k) => k + 1)} />
+      </Box>
+      <Box sx={{ mt: 3 }}>
+        <WorkloadImageImportPanel t={t} api={api} reloadKey={importsKey} />
+      </Box>
       {selected && (
         <Box sx={{ mt: 3 }}>
           <ImageDetail

@@ -3,7 +3,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WorkloadImage, WorkloadImageDetail } from '../api';
+import type { WorkloadImage, WorkloadImageDetail, WorkloadImageImports } from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
 import { viewRegistry, type ViewGateCtx } from './views';
@@ -151,11 +151,53 @@ const DETAIL: WorkloadImageDetail = {
   ],
 };
 
+const DIGEST_B = `sha256:${'99aa88bb77cc'}${'0'.repeat(52)}`;
+
+const IMPORTS: WorkloadImageImports = {
+  auto_import: true,
+  built_at: '2026-12-31T08:00:00Z',
+  git_revision: 'abc1234',
+  can_import: true,
+  servers: [
+    { server_id: 's1', server_name: 'Store One' },
+    { server_id: 's2', server_name: 'Store Two' },
+  ],
+  images: [
+    {
+      name: 'web-app',
+      version: '1.4-ab12cd34ef56',
+      index_digest: DIGEST,
+      servers: [
+        { server_id: 's1', state: 'imported', failures: 0 },
+        {
+          server_id: 's2',
+          state: 'backoff',
+          failures: 2,
+          code: 'import.stream_failed',
+          retry_at: '2026-12-31T09:00:00Z',
+        },
+      ],
+    },
+    {
+      name: 'worker',
+      version: 'ref-99aa88bb77cc',
+      index_digest: DIGEST_B,
+      servers: [
+        { server_id: 's1', state: 'importing', failures: 0, job_id: 'j1' },
+        { server_id: 's2', state: 'pending', failures: 0 },
+      ],
+    },
+  ],
+};
+
 describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
   const t = messages[locale];
 
-  function renderView(list: WorkloadImage[] = LIST) {
+  function renderView(list: WorkloadImage[] = LIST, imports: WorkloadImageImports = IMPORTS) {
     const api = {
+      getWorkloadImageImports: vi.fn(async () => imports),
+      importWorkloadImagesNow: vi.fn(async () => undefined),
+      setStorageServerWorkloadImages: vi.fn(async () => undefined),
       listWorkloadImages: vi.fn(async () => list),
       getWorkloadImage: vi.fn(async () => DETAIL),
       listStorageServers: vi.fn(async () => ({ data: [] })),
@@ -208,6 +250,63 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     );
     return api;
   }
+
+  it('lists reference builds with their state and next attempt', async () => {
+    renderView();
+    expect(
+      await screen.findByText(
+        t.workloadImageImportBuild(new Date(IMPORTS.built_at ?? '').toLocaleString(), 'abc1234'),
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText('1.4-ab12cd34ef56')).toBeInTheDocument();
+    expect(screen.getAllByText('ab12cd34ef56').length).toBeGreaterThan(0);
+    expect(screen.getByText(t.workloadImageImportStateImported)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageImportStateImporting)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageImportStatePending)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageImportStateFailed)).toBeInTheDocument();
+    expect(screen.getByText(t.errorImportStreamFailed)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        t.workloadImageImportNextAttempt(new Date('2026-12-31T09:00:00Z').toLocaleString()),
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('shows a stale build with its manifest error', async () => {
+    renderView(LIST, {
+      ...IMPORTS,
+      manifest_error: 'workload_image.reference_build_invalid',
+      stale: true,
+    });
+    expect(
+      await screen.findByText(
+        `${t.errorWorkloadImageReferenceBuildInvalid} ${t.workloadImageImportStale}`,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText('1.4-ab12cd34ef56')).toBeInTheDocument();
+  });
+
+  it('shows no build section without the right to read an image storage server', async () => {
+    const api = renderView(LIST, { auto_import: true });
+    await screen.findByText('web-app');
+    await waitFor(() => expect(api.getWorkloadImageImports).toHaveBeenCalled());
+    expect(screen.queryByText(t.workloadImageImportTitle)).not.toBeInTheDocument();
+  });
+
+  it('import now calls the endpoint', async () => {
+    const api = renderView();
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageImportNow }));
+    await waitFor(() => expect(api.importWorkloadImagesNow).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(t.workloadImageImportStarted)).toBeInTheDocument();
+  });
+
+  it('hides import now from a caller who manages no image storage server', async () => {
+    renderView(LIST, { ...IMPORTS, can_import: false });
+    await screen.findByText(t.workloadImageImportTitle);
+    expect(
+      screen.queryByRole('button', { name: t.workloadImageImportNow }),
+    ).not.toBeInTheDocument();
+  });
 
   it('lists images with latest version and in-use count', async () => {
     renderView();

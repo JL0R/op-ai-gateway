@@ -148,6 +148,9 @@ export type SystemSettings = {
   // Ready versions kept per workload image, 1..100, default 3. Optional so
   // older fixtures compile.
   workload_images_retention?: number;
+  // Import the reference images onto the image storage servers automatically
+  // (default on). Optional so older fixtures compile.
+  workload_images_auto_import?: boolean;
   // The package-mirror sub-switch, the RAW stored value (it only takes effect while
   // storage_enabled is on; the portal probe reports the effective one).
   mirror_enabled: boolean;
@@ -624,6 +627,7 @@ export function systemApi(fetcher: Fetcher) {
       workload_container_idle_timeout_seconds?: number;
       // 400 system.workload_images_retention_invalid outside 1..100.
       workload_images_retention?: number;
+      workload_images_auto_import?: boolean;
       mirror_enabled?: boolean;
       // 400 files.default_server_not_allowed (the server is not storage-role or not
       // files_allowed) and files.quota_invalid (negative quota).

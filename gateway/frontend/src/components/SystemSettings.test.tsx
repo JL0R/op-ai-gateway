@@ -671,6 +671,37 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`SystemSettings workload images auto import [${locale}]`, () => {
+    it('saves auto import', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_images_auto_import: true }),
+      );
+      const box = await screen.findByLabelText(t.systemWorkloadImagesAutoImportLabel);
+      expect(box).toBeChecked();
+      fireEvent.click(box);
+      const save = screen.getByRole('button', { name: t.save });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        workload_images_auto_import: false,
+      });
+    });
+
+    it('defaults auto import on and does not send it untouched', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+      expect(await screen.findByLabelText(t.systemWorkloadImagesAutoImportLabel)).toBeChecked();
+      fireEvent.change(screen.getByLabelText(t.systemWorkloadContainerIdleTimeoutLabel), {
+        target: { value: '120' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).not.toHaveProperty(
+        'workload_images_auto_import',
+      );
+    });
+  });
+
   describe(`SystemSettings workload images retention [${locale}]`, () => {
     it('saves workload images retention', async () => {
       const { updateSystemSettings } = renderSystemSettings(
