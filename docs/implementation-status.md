@@ -16,7 +16,7 @@ ADR-198.
 
 ## Next
 
-- **Task 9: the Phase 1 checkpoint** (full verification and review of Phases 1 to 8 tasks).
+- **Task 9: the Phase 1 checkpoint** (full verification and review of Tasks 1 to 8).
 - Then Phases 2 to 5 (copies and local import, switching, the reference build and automatic
   import, monitoring and self-heal), ADR-199 to ADR-202.
 

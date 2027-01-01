@@ -6551,7 +6551,7 @@ and backports. A flag both sides declare is active if and only if a string-equal
 name appears on both sides' lists. Not every flag is on both lists: a flag that
 states a fact about one side alone need only be declared by that side, and the
 other side reads it off that side's list without declaring it back (the gateway
-declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Thirty-nine
+declares `runtime_logs` and `runtime_config_ack` anyway, for completeness). Fifty
 are on the agent's list only, for the gateway or the portal to read off the
 agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_upstream_props`, `runtime_ensure`, `multipart_proxy`,
@@ -6563,7 +6563,9 @@ agent's sample (`gpu_selection`, `runtime_api_token`, `runtime_model_probe`,
 `runtime_installed_binaries`, `install_scripts`, `install_wsl_targets`, `mirror_serve`,
 `mirror_client`, `mirror_cache_list`, `mirror_oci_ports`, `mirror_sync`, `storage_versions`,
 `storage_content_store`, `storage_shared_packages`, `storage_github`, `install_dedup_hardlinks`,
-`installed_verify`, `workload_role` and `workload_docker`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
+`installed_verify`, `workload_role`, `workload_docker`, `workload_mcp`, `workload_agent`,
+`router_boot_id`, `instance_last_stderr`, `instance_mask`, `area_store`, `area_sync`,
+`area_exclusive`, `workload_volumes`, `workload_vm` and `storage_images`); four, `capability_source_sdcpp`, `capability_source_audiocpp`,
 `storage_transfers` and `storage_mirror`, are on the gateway's list only and read by the agent (below); and three, `runtime_instances`,
 `rpc_cluster` and `runtime_log_files`, are on **both** lists with a different fact
 behind each declaration, each side reading the other's (below).

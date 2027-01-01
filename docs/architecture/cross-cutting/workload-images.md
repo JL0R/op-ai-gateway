@@ -79,8 +79,8 @@ op-images.invalid/<name>@sha256:<index digest>
 **Definition validation.** A container definition whose image is on the reserved host must be
 exactly the canonical form `op-images.invalid/<name>@sha256:<64 lowercase hex>`; a tag, a
 missing or malformed digest or an invalid name fails with `400 container.image_reference_invalid`.
-Every other image keeps the existing rule (`container.image_digest_required`). The catalog and
-the retention read only this canonical form when a definition is saved, but they read stored
+Every other image keeps the existing rule (`container.image_digest_required`). Only saving a
+definition requires the canonical form. The catalog's used-by list and the retention read stored
 definitions leniently: any reference on the reserved host that ends in `@sha256:<digest>`, with
 or without a tag, pins that digest.
 
