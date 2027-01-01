@@ -11,7 +11,9 @@
 # this when you want a newer Go, but never below 1.26. Not to 1.26.11+ or 1.27 yet: their
 # net/http regression deadlocks the gateway's live-transcription relay (#387; docs/architecture/
 # cross-cutting/development-and-quality.md, section 1). The agent itself does not hit it
-# (the gateway never sends it Expect: 100-continue); the pin keeps both Go builds in step.
+# (the gateway never sends it Expect: 100-continue); the pin keeps both Go builds in step,
+# and it is the Go release CI uses (setup-go in .github/workflows/ci.yml, including the image
+# packer whose layer bytes depend on compress/flate): change them together.
 #
 # The OP AI Gateway VS Code extension (vscode-extension/) is packaged to a VSIX in a
 # node stage at IMAGE build time (npm dependencies and vsce baked in, so the container
@@ -169,17 +171,26 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 FROM agent-codex-other-${AGENT_IMAGE_OTHER_ARCH} AS agent-codex-other
 
 # The git revision of the build, for the images manifest. Empty when it cannot be
-# determined (for example a worktree, whose .git is a file). It is read from the build
-# context and never enters an image.
-FROM golang:1.26.5 AS gitrev
-RUN mkdir /image-meta
+# determined (no .git in the context, as in a tarball or an export deploy; a worktree,
+# whose .git is a file). Only HEAD, packed-refs and refs/ are read from the context, through
+# globs that match nothing when there is no .git (a bind mount of a missing source would fail
+# the whole build). Nothing of it enters an image.
+FROM golang:1.26.10 AS gitrev
+RUN mkdir -p /image-meta /git/objects
+COPY .gi[t]/HEAD .gi[t]/packed-refs /git/
+COPY .gi[t]/refs/ /git/refs/
 # --git-dir names the repository explicitly: git trusts it, while discovery would refuse a
-# foreign-owned .git as "dubious ownership".
-RUN --mount=type=bind,source=.git,target=/git git --git-dir=/git rev-parse HEAD > /image-meta/git_revision || true
+# foreign-owned directory as "dubious ownership".
+RUN git --git-dir=/git rev-parse HEAD > /image-meta/git_revision || true
 
-FROM golang:1.26.5
+FROM golang:1.26.10
 ARG TARGETARCH
 ARG AGENT_IMAGE_OTHER_ARCH
+# The other architecture must differ from the builder's own: both root filesystems are copied
+# to /image-rootfs/<image>/<arch>/, and the same arch twice would merge them into one tree.
+RUN if [ "${AGENT_IMAGE_OTHER_ARCH}" = "${TARGETARCH}" ]; then \
+      echo "AGENT_IMAGE_OTHER_ARCH must name the other architecture than the builder's own (${TARGETARCH}); use none for a single-architecture build" >&2; exit 1; \
+    fi
 WORKDIR /src
 # Dependency layer cached separately from the source. NOTE: no BuildKit cache
 # mount here — a cache mount is ephemeral and NOT baked into the image, which would

@@ -161,7 +161,7 @@ jobs:
                 if git cat-file -e "$base^{commit}" 2>/dev/null; then
                   # A failing diff must not read as "nothing changed": capture it first.
                   if files=$(git diff --name-only "$base" HEAD); then
-                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|gateway/deploy/Dockerfile\.agent-builder(\.dockerignore)?$|server-agent/cmd/op-image-pack/|server-agent/internal/imagepack/|server-agent/internal/ociimage/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|gateway/deploy/Dockerfile\.agent-builder(\.dockerignore)?$|gateway/deploy/build-agents(\.test)?\.sh$|server-agent/cmd/op-image-pack/|server-agent/internal/imagepack/|server-agent/internal/ociimage/|server-agent/internal/ocipull/|\.github/workflows/ci\.yml$)' >/dev/null; then
                       run=false
                     fi
                   fi
@@ -197,6 +197,11 @@ jobs:
       - name: The agent-codex stages are the same in both Dockerfiles
         if: env.IMAGE_CHECKS == 'true'
         run: sh images/agent-codex/dockerfile_sync_test.sh
+      # build-agents.sh packs the images the operator's builder ships (build_images); its cases
+      # cover the layout swap and the world-readable files the nonroot gateway needs.
+      - name: build-agents.sh cases
+        if: env.IMAGE_CHECKS == 'true'
+        run: bash gateway/deploy/build-agents.test.sh
       - name: Build op-image-pack
         if: env.IMAGE_CHECKS == 'true'
         run: |

@@ -160,8 +160,9 @@ Its root filesystem is built when the builder image is built; at container start
 `images/manifest.json`. The gateway reads the manifest, uploads the image onto the image storage
 servers (mark a storage server in the portal's Workload images view, or have exactly one) and
 pre-copies it to the workload servers that use an older version; no registry and no manual upload
-are involved. To also build the other architecture, set `AGENT_IMAGE_OTHER_ARCH=arm64` (or
-`amd64`) when building the image; it needs QEMU binfmt on the build host, for example
+are involved. To also build the other architecture, set `AGENT_IMAGE_OTHER_ARCH` to the
+architecture other than the build host's (`arm64` on an amd64 host, `amd64` on an arm64 host; the
+same architecture as the host fails the build) when building the image; it needs QEMU binfmt on the build host, for example
 `docker run --privileged --rm tonistiigi/binfmt --install all`:
 
 ```bash
