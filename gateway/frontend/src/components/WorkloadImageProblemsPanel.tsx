@@ -294,6 +294,7 @@ export function WorkloadImageProblemsPanel({
           definitionIds={[switching.definition_id]}
           definitionName={switching.definition_name}
           offerAutoUpdate
+          autoUpdateDefault={false}
         />
       )}
     </Panel>

@@ -530,7 +530,17 @@ function ImageDetail({
         to_version: version,
         image_auto_update: on,
       });
-      showSuccess(on ? t.workloadImageAutoUpdateOn : t.workloadImageAutoUpdateOff);
+      // A row the request skipped or refused keeps its flag: read it back
+      // and say so instead of toasting success.
+      const fresh = await api.getWorkloadImage(name);
+      const row = fresh.versions
+        .flatMap((v) => v.used_by)
+        .find((u) => u.container_id === definitionId);
+      if (row && row.image_auto_update !== on) {
+        showError(t.workloadImageAutoUpdateNotChanged);
+      } else {
+        showSuccess(on ? t.workloadImageAutoUpdateOn : t.workloadImageAutoUpdateOff);
+      }
       await reload();
       onChanged();
     } catch (err) {

@@ -63,6 +63,10 @@ export type WorkloadImageSwitchDialogProps = Readonly<{
   // default) and sends image_auto_update true when it stays ticked. A move
   // to the catalog image sets it: the definition then follows new versions.
   offerAutoUpdate?: boolean;
+  // With offerAutoUpdate: whether the box starts ticked (default true). The
+  // old-version row of the problems panel starts it unticked: it must not
+  // turn the chain on for a definition the operator kept off.
+  autoUpdateDefault?: boolean;
 }>;
 
 const STATE_LABEL: Record<string, MessageKey> = {
@@ -114,6 +118,7 @@ export function WorkloadImageSwitchDialog({
   rollback,
   definitionName: givenName = '',
   offerAutoUpdate = false,
+  autoUpdateDefault = true,
 }: WorkloadImageSwitchDialogProps) {
   const { showSuccess, showError } = useToast();
   const [rows, setRows] = useState<ImageSwitchPreview[] | null>(null);
@@ -122,7 +127,7 @@ export function WorkloadImageSwitchDialog({
   // The switch whose "switch now" awaits its confirmation.
   const [forcing, setForcing] = useState('');
   const [error, setError] = useState('');
-  const [autoUpdate, setAutoUpdate] = useState(true);
+  const [autoUpdate, setAutoUpdate] = useState(autoUpdateDefault);
   const idsKey = definitionIds.join('\n');
 
   useEffect(() => {
@@ -130,7 +135,7 @@ export function WorkloadImageSwitchDialog({
     setRows(null);
     setResults(null);
     setError('');
-    setAutoUpdate(true);
+    setAutoUpdate(autoUpdateDefault);
     if (rollback) return;
     let live = true;
     api
@@ -148,7 +153,7 @@ export function WorkloadImageSwitchDialog({
     };
     // The language changes the error text only; it must not reset the dialog.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, api, name, toVersion, idsKey, rollback]);
+  }, [open, api, name, toVersion, idsKey, rollback, autoUpdateDefault]);
 
   const allowEntry = `${IMAGE_REGISTRY_HOST}/${name}`;
   const switchable = (rows ?? []).filter((r) => !r.refusal && r.from_image !== r.to_image);

@@ -487,6 +487,8 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
         image_auto_update: true,
       }),
     );
+    // The read-back still shows the flag off: the portal says so.
+    expect(await screen.findByText(t.workloadImageAutoUpdateNotChanged)).toBeInTheDocument();
   });
 
   it('shows the build data and the platform digests of a version', async () => {

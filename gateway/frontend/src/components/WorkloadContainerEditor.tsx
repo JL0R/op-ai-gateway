@@ -332,7 +332,12 @@ export function WorkloadContainerEditor({
         dirty={
           edited ||
           image !== (container?.image ?? '') ||
-          autoUpdate !== (container?.image_auto_update ?? false)
+          autoUpdate !== (container?.image_auto_update ?? false) ||
+          // The Selects raise no bubbled change event: compare their values.
+          serverId !== (container?.server_id ?? '') ||
+          workloadType !== (container?.workload_type ?? 'generic') ||
+          isolation !== (container?.isolation ?? 'container') ||
+          mode !== (container?.mode ?? 'on_demand')
         }
         onSwitched={() => onSwitched?.()}
       />

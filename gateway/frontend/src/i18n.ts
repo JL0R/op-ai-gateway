@@ -1117,6 +1117,8 @@ const de = {
   workloadImageSaveFirst:
     'Speichere zuerst die Änderungen am Formular, bevor du das Image wechselst.',
   workloadImageAutoUpdateToggle: (name: string) => `Auto-Update für ${name}`,
+  workloadImageAutoUpdateNotChanged:
+    'Das Auto-Update wurde nicht geändert: der Server hat die Definition übersprungen.',
   workloadImageBuiltAt: 'Gebaut',
   workloadImageGitRevision: 'Git-Revision',
   workloadImageManifestDigest: 'Manifest',
@@ -8499,6 +8501,8 @@ const en: PortalMessages = {
     `${name}: switch every definition on ${version} to the latest version`,
   workloadImageSaveFirst: 'Save the form changes first, then switch the image.',
   workloadImageAutoUpdateToggle: (name: string) => `Auto-update for ${name}`,
+  workloadImageAutoUpdateNotChanged:
+    'Auto-update was not changed: the server skipped the definition.',
   workloadImageBuiltAt: 'Built',
   workloadImageGitRevision: 'Git revision',
   workloadImageManifestDigest: 'Manifest',

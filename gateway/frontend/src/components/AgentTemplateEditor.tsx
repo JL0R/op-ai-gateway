@@ -506,7 +506,16 @@ export function AgentTemplateEditor({
         savedImage={c?.image ?? ''}
         definitionName={template?.name ?? name}
         dirty={
-          edited || image !== (c?.image ?? '') || autoUpdate !== (c?.image_auto_update ?? false)
+          edited ||
+          image !== (c?.image ?? '') ||
+          autoUpdate !== (c?.image_auto_update ?? false) ||
+          // The Selects raise no bubbled change event: compare their values.
+          serverId !== (c?.server_id ?? '') ||
+          isolation !== (c?.isolation ?? 'container') ||
+          approval !== (template?.approval ?? 'agent') ||
+          initialMode !== (template?.initial_mode ?? 'agent') ||
+          defaultModel !== (template?.default_model ?? '') ||
+          syncMode !== (template?.sync_mode ?? 'auto')
         }
         onSwitched={() => onSwitched?.()}
       />

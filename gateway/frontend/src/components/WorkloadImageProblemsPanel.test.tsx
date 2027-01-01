@@ -77,7 +77,22 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
         current = current.filter((p) => p.key !== key);
       }),
       forceWorkloadImageSwitch: vi.fn(async () => ({})),
-      previewWorkloadImageSwitch: vi.fn(async () => []),
+      previewWorkloadImageSwitch: vi.fn(async () => [
+        {
+          definition_id: 'c1',
+          definition_name: 'Web',
+          workload_type: 'generic',
+          server_id: 'w1',
+          server_name: 'Docker host',
+          from_image: 'a',
+          from_version: '1.0',
+          to_image: 'b',
+          to_version: '2.0',
+          ready_on_server: true,
+          live_sessions: 0,
+          live_instances: 0,
+        },
+      ]),
       applyWorkloadImageSwitch: vi.fn(async () => []),
       rollbackWorkloadImageSwitch: vi.fn(async () => ({})),
     } as unknown as WorkloadImageProblemsApi;
@@ -183,6 +198,8 @@ describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale)
         to_version: '2.0',
       }),
     );
+    const box = await screen.findByRole('checkbox', { name: t.workloadImageSwitchAutoUpdate });
+    expect(box).not.toBeChecked();
   });
 
   it('translates the remedy of the no-image-storage and blocked-switch kinds', async () => {
