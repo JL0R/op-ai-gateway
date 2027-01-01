@@ -228,7 +228,7 @@ func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 		},
 		"workload_image_switches": {
 			seeded: []string{
-				"applied_at", "container_id", "created_at", "error_code", "from_image", "id", "image_name",
+				"applied_at", "container_id", "created_at", "error_code", "first_started_at", "from_image", "id", "image_name",
 				"initiated_by", "mode", "server_id", "state", "to_image", "updated_at",
 			},
 		},

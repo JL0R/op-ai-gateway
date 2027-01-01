@@ -38,6 +38,8 @@ func TestConformanceWorkloadImageSwitches(t *testing.T) {
 		d.State = routing.WorkloadImageSwitchApplied
 		applied := t0.Add(4 * time.Minute)
 		d.AppliedAt = &applied
+		started := t0.Add(4*time.Minute + 30*time.Second)
+		d.FirstStartedAt = &started
 		for _, sw := range []routing.WorkloadImageSwitch{c, a, d, b} {
 			if err := s.CreateWorkloadImageSwitch(ctx, sw); err != nil {
 				t.Fatalf("create %s: %v", sw.ID, err)
@@ -89,22 +91,27 @@ func TestConformanceWorkloadImageSwitches(t *testing.T) {
 			t.Fatalf("open after update = %+v, %v; want b, c", open, err)
 		}
 
-		// The first start is set once: a later note keeps the first, an
-		// update does not touch it, and an unknown id is not found.
+		// The first start is set once: a note on a switch that has one (d,
+		// created with it) keeps it, the first note on one without (b) sets
+		// it, a later note keeps the first, an update does not touch it, and
+		// an unknown id is not found.
+		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_d", t0.Add(time.Hour)); err != nil || !got.Equal(started) {
+			t.Fatalf("note on d = %v, %v; want the created %v", got, err, started)
+		}
 		first := t0.Add(6 * time.Minute)
-		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_d", first); err != nil || !got.Equal(first) {
+		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_b", first); err != nil || !got.Equal(first) {
 			t.Fatalf("note first start = %v, %v; want %v", got, err, first)
 		}
-		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_d", first.Add(time.Hour)); err != nil || !got.Equal(first) {
+		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_b", first.Add(time.Hour)); err != nil || !got.Equal(first) {
 			t.Fatalf("second note = %v, %v; want the first %v", got, err, first)
 		}
-		updD := d
-		updD.UpdatedAt = t0.Add(7 * time.Minute)
-		if err := s.UpdateWorkloadImageSwitch(ctx, updD); err != nil {
-			t.Fatalf("update d: %v", err)
+		updB := b
+		updB.UpdatedAt = t0.Add(7 * time.Minute)
+		if err := s.UpdateWorkloadImageSwitch(ctx, updB); err != nil {
+			t.Fatalf("update b: %v", err)
 		}
-		if got, err := s.WorkloadImageSwitch(ctx, "wis_d"); err != nil || got.FirstStartedAt == nil || !got.FirstStartedAt.Equal(first) {
-			t.Fatalf("d after update = %+v, %v; want first start %v", got, err, first)
+		if got, err := s.WorkloadImageSwitch(ctx, "wis_b"); err != nil || got.FirstStartedAt == nil || !got.FirstStartedAt.Equal(first) {
+			t.Fatalf("b after update = %+v, %v; want first start %v", got, err, first)
 		}
 		if _, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_missing", first); !errors.Is(err, routing.ErrWorkloadImageSwitchNotFound) {
 			t.Fatalf("note unknown = %v, want ErrWorkloadImageSwitchNotFound", err)
