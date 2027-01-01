@@ -19405,12 +19405,16 @@ and a deleted provider should stay named, visibly but quietly marked as gone.
 **Decision:**
 
 - **Snapshot on delete.** `DeleteVendorAccount` prices every spend row of the account with the live
-  read-time pricer (the same code as `priceRow`, system viewer, no evidence) and writes the result
-  onto the rows before it deletes the account: `account_name`, `account_owner_user_id`,
+  read-time pricer (the same code as `priceRow`, with no viewer: the viewer only decides whether a
+  factor's evidence is shown, and evidence is not stored) and writes the result onto the rows before
+  it deletes the account: `account_name`, `account_owner_user_id`,
   `account_deleted_at`, and the frozen `snap_api_equiv_usd`, `snap_vendor_cost` (before EUR
   conversion, in `snap_vendor_cost_unit`, `''` when there is no cost), `snap_vendor_cost_method` and
-  `snap_vendor_cost_factor` (migration 172, no backfill). Rows are read and written in batches by
-  `created_at`. A failed read of a pricing input (price history, usage snapshot, credit readings,
+  `snap_vendor_cost_factor` (migration 172, no backfill). Rows are read and written in batches of
+  500 by `created_at`, each batch written as one `UPDATE … FROM (VALUES …)` statement. Once the caller
+  is authorized, the pass, the account delete and the sweep right after it run detached from the
+  request on one deadline of 10 minutes (`vendorSnapshotDeadline`), and the `DELETE` handler keeps its
+  response writable that long plus a minute, past the server's 30 s write timeout. A failed read of a pricing input (price history, usage snapshot, credit readings,
   windows, calibration rows, price table or settings) or a failed write fails the delete with a
   `500` and deletes nothing. A delete retried after a failed route delete overwrites the earlier
   snapshots.
@@ -19425,11 +19429,14 @@ and a deleted provider should stay named, visibly but quietly marked as gone.
   stated-cost snapshotted bucket never counts as unpriced. Only the factor is kept of a share's
   evidence; the evidence dies with the account.
 - **Sweeps for rows that arrive late.** Routing is not stopped before the delete, so requests still in
-  flight are recorded after the snapshot. After a successful delete one synchronous sweep and one
-  late sweep after `vendorDeleteLateSweepDelay` (10 minutes, several times the 120 s vendor request
-  timeout) snapshot the still unsnapshotted rows, reusing the pricer built before the delete (its
-  memoized plan and shares, because the account's price history and readings cascade away with it).
-  Both are best effort and logged.
+  flight are recorded after the snapshot. The 120 s vendor request timeout bounds only non-streaming
+  calls; a stream has a first-byte budget and an idle watchdog but no total bound, so no single delay
+  covers every request. After a successful delete one synchronous sweep runs, then late sweeps back off
+  at 10 minutes, 1 hour, 6 hours and 24 hours (`vendorDeleteLateSweepDelays`). Each snapshots only the
+  still unsnapshotted rows, reusing the pricer built before the delete (its memoized plan and shares,
+  because the account's price history and readings cascade away with it); they run one at a time, each
+  on its own 10 minute deadline, and all four always fire (one that finds nothing costs one empty
+  listing). All are best effort and logged.
 - **Budget.** The snapshot sums live in the shared bucket pricer, so the admin vendor budget (ADR-127
   kind 2) keeps counting a deleted account's snapshotted spend and deleting an account no longer frees
   budget (it did before, a loophole). No spend-cache invalidation is needed. Per-account limits (`per_user`,
@@ -19456,9 +19463,14 @@ and a deleted provider should stay named, visibly but quietly marked as gone.
 **Consequence:**
 
 - A past report of a deleted account no longer changes, apart from the EUR conversion rate.
-- The sweeps leave gaps: a gateway restart inside the 10 minute window, a late row in a subscription
-  slot the pricer had not memoized before the delete (it may get method `none`), or a sweep after a
-  failed pricing read leave those rows on the old fallback.
+- The sweeps leave gaps, whose rows stay on the old fallback: a gateway restart before the last late
+  sweep (the timers live in memory), a stream still running 24 hours after the delete, a late row in a
+  subscription slot the pricer had not memoized before the delete (it may get method `none`), and a
+  sweep after a failed pricing read (the read error is sticky for the shared pricer, so the later
+  sweeps fail too).
+- A delete's duration scales with the account's row count. A client or proxy that gives up earlier
+  sees an error while the delete still completes server-side; an account whose snapshot takes longer
+  than the 10 minute deadline cannot be deleted in one go (each retry rewrites every row).
 - Accounts deleted before this change stay unrecoverable: nothing is left to recompute from.
 - A delete can now fail (`500`) where it could not before, if the database cannot be read or written.
 

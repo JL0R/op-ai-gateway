@@ -2849,12 +2849,21 @@ snapshotted row), then deletes the account
 - A failed read of a pricing input (price history, usage snapshot, credit readings, windows,
   calibration rows, price table or settings) or a failed write fails the delete (`500`) and
   deletes nothing. A delete retried after a failed route delete overwrites the earlier snapshots.
-- After a successful delete one synchronous sweep and one late sweep after 10 minutes
-  (`vendorDeleteLateSweepDelay`) snapshot the rows recorded since (requests in flight at the
-  delete), over unsnapshotted rows only, with the pricer built before the delete. The gaps: a
-  gateway restart inside that window, a late row in a subscription slot not memoized before the
-  delete (it may get method `none`) and a sweep after a failed read leave those rows on the
-  old fallback.
+- Rows are written in batches of 500, one `UPDATE … FROM (VALUES …)` statement per batch. Once
+  the caller is authorized, the snapshot pass, the account delete and the sweep right after it
+  run detached from the request on one 10 minute deadline (`vendorSnapshotDeadline`), and the
+  `DELETE` handler keeps its response writable that long plus a minute. The delete's duration
+  scales with the account's row count: a client or proxy that gives up earlier sees an error
+  while the delete still completes server-side.
+- After a successful delete one synchronous sweep runs, then late sweeps at 10 minutes, 1 hour,
+  6 hours and 24 hours (`vendorDeleteLateSweepDelays`) snapshot the rows recorded since (requests
+  in flight at the delete), over unsnapshotted rows only, with the pricer built before the
+  delete, one at a time and each on its own 10 minute deadline. The backoff exists because the
+  120 s vendor request timeout bounds only non-streaming calls; a stream has no total bound. The
+  gaps, whose rows stay on the old fallback: a gateway restart before the last late sweep, a
+  stream still running 24 hours after the delete, a late row in a subscription slot not memoized
+  before the delete (it may get method `none`) and a sweep after a failed read (the error is
+  sticky for the shared pricer).
 - Once the account is gone, rows and the `usage/stats`, `usage/groups` and `usage/timeseries`
   buckets of snapshotted rows show the frozen API-equivalent and cost (converted with the
   current `currency_usd_per_eur`); `estimated` follows the frozen method, and a stated-cost
