@@ -1896,6 +1896,18 @@ func (_d *APIWithTracing) DetachProjectToken(ctx context.Context, t1 auth.Token,
 	return _d.API.DetachProjectToken(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) DetectWorkloadImageStalls(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DetectWorkloadImageStalls")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DetectWorkloadImageStalls(ctx, t1)
+}
+
 func (_d *APIWithTracing) DismissServerGPUVendorNote(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DismissServerGPUVendorNote")
 	defer span.End()
@@ -2420,6 +2432,18 @@ func (_d *APIWithTracing) HandOverFileProjectsOf(ctx context.Context, s1 string)
 		}
 	}()
 	return _d.API.HandOverFileProjectsOf(ctx, s1)
+}
+
+func (_d *APIWithTracing) HealWorkloadImageDrift(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HealWorkloadImageDrift")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.HealWorkloadImageDrift(ctx, t1)
 }
 
 func (_d *APIWithTracing) HealthCheckIntervalSeconds(ctx context.Context) (i1 int) {

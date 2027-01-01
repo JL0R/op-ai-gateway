@@ -574,6 +574,10 @@ func (rolloutImportPortal) RollBackFailedImageSwitches(context.Context, time.Tim
 
 func (rolloutImportPortal) PreCopyWorkloadImages(context.Context, time.Time) error { return nil }
 
+func (rolloutImportPortal) DetectWorkloadImageStalls(context.Context, time.Time) error { return nil }
+
+func (rolloutImportPortal) HealWorkloadImageDrift(context.Context, time.Time) error { return nil }
+
 // TestRolloutPassStartsReferenceImport: the rollout pass starts the import
 // after the switch passes (a failing pass does not stop it), in the
 // background, one at a time.

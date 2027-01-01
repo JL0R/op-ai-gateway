@@ -50,6 +50,16 @@ func (f *fakeRolloutPortal) PreCopyWorkloadImages(_ context.Context, now time.Ti
 	return nil
 }
 
+func (f *fakeRolloutPortal) DetectWorkloadImageStalls(_ context.Context, now time.Time) error {
+	f.calls <- rolloutPassCall{"detect_stalls", now}
+	return errors.New("store down")
+}
+
+func (f *fakeRolloutPortal) HealWorkloadImageDrift(_ context.Context, now time.Time) error {
+	f.calls <- rolloutPassCall{"heal_drift", now}
+	return nil
+}
+
 func TestRolloutLoopRunsPassesInOrder(t *testing.T) {
 	fp := &fakeRolloutPortal{calls: make(chan rolloutPassCall, 16)}
 	s := &Server{Portal: fp}
@@ -61,7 +71,7 @@ func TestRolloutLoopRunsPassesInOrder(t *testing.T) {
 		close(done)
 	}()
 	// Without an agent binary directory the reference import starts nothing.
-	want := []string{"apply_queued", "auto_switch", "confirm_idle", "rollback_failed", "pre_copy"}
+	want := []string{"apply_queued", "auto_switch", "confirm_idle", "rollback_failed", "pre_copy", "detect_stalls", "heal_drift"}
 	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 	for round := range 2 {
 		at := t0.Add(time.Duration(round) * workloadImageRolloutInterval)

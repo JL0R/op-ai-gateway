@@ -359,6 +359,8 @@ type API interface {
 	ConfirmIdleImageSwitches(context.Context, time.Time) error
 	RollBackFailedImageSwitches(context.Context, time.Time) error
 	PreCopyWorkloadImages(context.Context, time.Time) error
+	DetectWorkloadImageStalls(context.Context, time.Time) error
+	HealWorkloadImageDrift(context.Context, time.Time) error
 	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time) ([]ReferenceImageImport, error)
 	NoteReferenceImageImport(context.Context, string, error, time.Time)
 	NoteReferenceManifestInvalid()

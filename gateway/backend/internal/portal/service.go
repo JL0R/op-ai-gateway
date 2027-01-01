@@ -1251,6 +1251,10 @@ type Service struct {
 	// refImports is the reference image import's backoff, ledger and running
 	// uploads (service_workload_image_import.go).
 	refImports referenceImportRuntime
+	// imageHealth is the stall detection's last progress change per image
+	// copy and the drift retries already reported exhausted
+	// (service_workload_image_health.go).
+	imageHealth imageHealthRuntime
 	// imageSwitchMu serializes every write of a definition's image: switch
 	// apply, rollback, force, supersede and cancel, and the editor saves that
 	// write the whole definition row (service_workload_image_switches.go).
