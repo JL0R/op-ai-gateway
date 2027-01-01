@@ -36,7 +36,7 @@ Wanted: "ready · 3 instances" where that is the truth.
 1. **Instanced** = `workload_type` `agent`, or an `mcp` definition whose MCP server has identity
    `per_user` (`workloadPerUser`). Only the gateway knows this; the report alone cannot tell a
    per-user definition with zero instances from a stopped single container.
-2. **Helper** `workloadInstancesRunning(st *WorkloadContainerStatus) int` counts instances in
+2. **Helper** `WorkloadInstancesRunning(st *WorkloadContainerStatus) int` (exported for reuse) counts instances in
    `pulling`, `starting` or `running` (stopping/stopped/crashed/backoff do not count). Lives in
    `service_workload_servers.go` next to `parseWorkloadInstances`.
 3. **State `ready`** (new gateway-composed state value): instanced, gateway precheck clear, agent

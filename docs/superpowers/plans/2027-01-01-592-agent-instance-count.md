@@ -24,7 +24,7 @@
 
 ## Review Focus
 
-1. A per-user MCP definition whose MCP server settings cannot be read or that has no MCP server yet → treated as not instanced (no count, plain `stopped`), no error from the list. Test in Task 1.
+1. A per-user MCP definition whose MCP server settings cannot be read or that has no MCP server yet → treated as not instanced (no count, plain `stopped`); unparsable settings give no error (a store read error still propagates, as elsewhere in the DTO). Test in Task 1.
 2. An instanced definition under `force_stopped` / `manual` with instances still `stopping` → state stays `stopped`+reason, count 0 (stopping does not count). Test in Task 1.
 3. An instanced definition the agent has not reported yet → `unknown`, `instances_running` = 0 (non-nil). Test in Task 1.
 4. The non-manager template path never leaks a count (`UsableAgentTemplates`, `GetAgentTemplate` for a mere user) — JSON field absent. Test in Task 2.
