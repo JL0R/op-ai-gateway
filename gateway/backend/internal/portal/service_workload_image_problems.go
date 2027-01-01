@@ -435,7 +435,7 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 //     image storage server failed (the persisted job history), or that the
 //     gateway could not start an upload of since (importFailureLocked), with
 //     that code and, while it backs off, the next attempt's time; retry
-//     imports now (RequestReferenceImageImport);
+//     imports now onto that server (requestReferenceImageImport);
 //   - no_image_storage: the problem that stops every import, no action;
 //   - copy_failed, stalled, drift_exhausted: the state of a version on a
 //     workload server (imageServerStatesFor) failed with a copy or import
@@ -1006,8 +1006,8 @@ func (s *Service) DismissWorkloadImageProblem(ctx context.Context, principal aut
 
 // RetryWorkloadImageProblem retries the problem key the caller sees, when
 // it offers retry (workloadImageProblem: the caller may run it):
-//   - import_failed imports the build now onto the image storage servers
-//     the caller manages (RequestReferenceImageImport);
+//   - import_failed imports the build now onto the row's image storage
+//     server, with the manage right on it (requestReferenceImageImport);
 //   - copy_failed and stalled queue a copy of the version onto the server
 //     for the caller (planCallerImageCopy: the workload right on the server
 //     and a readable source). A stalled copy still running is ended, as the
@@ -1027,7 +1027,7 @@ func (s *Service) RetryWorkloadImageProblem(ctx context.Context, principal auth.
 	}
 	switch p.Kind {
 	case ProblemKindImportFailed:
-		return s.RequestReferenceImageImport(ctx, principal)
+		return s.requestReferenceImageImport(ctx, principal, p.ServerID)
 	case ProblemKindDriftExhausted:
 		return s.retryImageDrift(ctx, principal, p)
 	}

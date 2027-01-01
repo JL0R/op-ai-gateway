@@ -860,3 +860,47 @@ func TestProblemsListAMissingVersionWhoseCopyIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestImportRetryImportsOntoTheRowsServer: the retry of one server's
+// import_failed row imports onto that server only, not onto every image
+// storage server the caller manages (final review B-M4).
+func TestImportRetryImportsOntoTheRowsServer(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.failedImport(t)
+	imp := problemOf(t, x.problems(t, x.owner), ProblemKindImportFailed, ReferenceImportStreamFailed)
+	if imp.ServerID != x.st.ID {
+		t.Fatalf("row = %+v", imp)
+	}
+	// A second image storage server the owner manages, marked after the
+	// failed import.
+	x.declare(x.both.ID, AgentFeatureStorageRole, AgentFeatureStorageVersions, AgentFeatureStorageImages)
+	if err := x.e.routes.SetServerStorageWorkloadImages(x.e.ctx, x.both.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.e.svc.authorizeStorageManage(x.e.ctx, x.owner, x.both.ID); err != nil {
+		t.Fatalf("the owner must manage %s: %v", x.both.ID, err)
+	}
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.owner, imp.Key); err != nil {
+		t.Fatal(err)
+	}
+	uploads := func(serverID string) int {
+		jobs, err := x.e.routes.StorageJobsByServer(x.e.ctx, serverID, false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(slices.DeleteFunc(jobs, func(j routing.StorageJob) bool { return j.Kind != routing.StorageJobUpload }))
+	}
+	if n := uploads(x.st.ID); n != 2 {
+		t.Fatalf("uploads onto the row's server = %d, want 2 (the failed one and the retry)", n)
+	}
+	if n := uploads(x.both.ID); n != 0 {
+		t.Fatalf("uploads onto the other image storage server = %d, want 0", n)
+	}
+	x.e.svc.refImports.mu.Lock()
+	defer x.e.svc.refImports.mu.Unlock()
+	for key := range x.e.svc.refImports.states {
+		if key.serverID == x.both.ID {
+			t.Fatalf("the retry planned onto the other image storage server: %+v", key)
+		}
+	}
+}

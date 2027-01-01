@@ -915,6 +915,15 @@ func (s *Service) NoteReferenceImageImport(ctx context.Context, jobID string, er
 // caller streams them. With no image storage server, a caller who manages a
 // storage server learns the problem; anyone else is refused.
 func (s *Service) RequestReferenceImageImport(ctx context.Context, principal auth.Token) error {
+	return s.requestReferenceImageImport(ctx, principal, "")
+}
+
+// requestReferenceImageImport is RequestReferenceImageImport, with only set
+// restricted to that one image storage server (the retry of one server's
+// import_failed row): the manage right is checked on it alike, and it is
+// refused (ErrStorageManageForbidden) when it is no image storage server
+// any more.
+func (s *Service) requestReferenceImageImport(ctx context.Context, principal auth.Token, only string) error {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return err
 	}
@@ -935,6 +944,9 @@ func (s *Service) RequestReferenceImageImport(ctx context.Context, principal aut
 	}
 	onto := map[string]bool{}
 	for _, srv := range servers {
+		if only != "" && srv.ID != only {
+			continue
+		}
 		_, err := s.authorizeStorageManage(ctx, principal, srv.ID)
 		if err == nil {
 			onto[srv.ID] = true
