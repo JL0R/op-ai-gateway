@@ -205,6 +205,8 @@ var migrations = []migration{
 	{version: 169, name: "workload_vm_isolation", up: migration169Up},
 	{version: 171, name: "agent_templates_catalog_allow_http", up: migration171Up},
 	{version: 172, name: "storage_packages_image_json", up: migration172Up},
+	{version: 173, name: "workload_image_switches", up: migration173Up},
+	{version: 174, name: "workload_containers_image_auto_update", up: migration174Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7209,4 +7211,45 @@ func migration171Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // migration re-runnable.
 func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "storage_packages", "image_json text not null default ''")
+}
+
+// migration173Up creates workload_image_switches: one row per change of a
+// container definition from one image version to another. It has no foreign
+// key to workload_containers: a deleted definition keeps its history (the
+// delete cancels its open switches). applied_at is null until the switch took
+// effect. The statements are idempotent.
+func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists workload_image_switches (
+			id text primary key,
+			container_id text not null default '',
+			server_id text not null default '',
+			image_name text not null default '',
+			from_image text not null default '',
+			to_image text not null default '',
+			mode text not null default '',
+			state text not null default '',
+			initiated_by text not null default '',
+			error_code text not null default '',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			applied_at ` + ts + `
+		)`,
+		`create index if not exists idx_workload_image_switches_container on workload_image_switches(container_id, created_at)`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 173: %w", err)
+		}
+	}
+	return nil
+}
+
+// migration174Up gives a workload container definition the image_auto_update
+// flag (0/1, default 0): follow newer image versions automatically. An integer,
+// not boolean: sanitizeArgs binds a Go bool as 0/1 on both drivers, like the
+// other flags (user_agents_allowed, catalog_allow_http). addColumnIfMissing
+// keeps the migration re-runnable.
+func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "image_auto_update integer not null default 0")
 }

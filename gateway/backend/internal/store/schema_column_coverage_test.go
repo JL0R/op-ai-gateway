@@ -208,17 +208,26 @@ func TestMirrorSchemaColumnsAllCovered(t *testing.T) {
 // TestConformanceWorkloadEnergyAddAndUpsert, ...UnpricedAndPrice, ...Daily and
 // ...PerInstance,
 // whose buckets carry distinct non-zero names, seconds and energy.
+// workload_image_switches (migration 173) and workload_containers.image_auto_update
+// (migration 174) round-trip through TestConformanceWorkloadImageSwitches and
+// TestConformanceWorkloadContainerImageAutoUpdate.
 func TestWorkloadDockerSchemaColumnsAllCovered(t *testing.T) {
 	tables := map[string]columnCoverage{
 		"workload_containers": {
 			seeded: []string{
 				"admin_state", "args", "cpu_millis", "created_at", "created_by", "env", "health_path", "id",
-				"idle_timeout_seconds", "image", "isolation", "memory_mb", "mode", "name", "port", "registry_auth",
+				"idle_timeout_seconds", "image", "image_auto_update", "isolation", "memory_mb", "mode", "name", "port", "registry_auth",
 				"server_id", "slug", "startup_timeout_seconds", "updated_at", "volumes", "workload_type",
 			},
 		},
 		"workload_container_secrets": {
 			seeded: []string{"container_id", "name", "value"},
+		},
+		"workload_image_switches": {
+			seeded: []string{
+				"applied_at", "container_id", "created_at", "error_code", "from_image", "id", "image_name",
+				"initiated_by", "mode", "server_id", "state", "to_image", "updated_at",
+			},
 		},
 		"resource_group_containers": {
 			seeded: []string{"container_id", "created_at", "resource_group_id"},

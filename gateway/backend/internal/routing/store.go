@@ -4040,6 +4040,7 @@ type Store interface {
 	ServerRolesStore
 	WorkloadKindsStore
 	WorkloadContainerStore
+	WorkloadImageSwitchStore
 	McpServerStore
 	AgentStore
 	VaultStore

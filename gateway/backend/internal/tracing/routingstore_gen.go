@@ -784,6 +784,18 @@ func (_d *RoutingStoreWithTracing) CreateWorkloadContainer(ctx context.Context, 
 	return _d.Store.CreateWorkloadContainer(ctx, c)
 }
 
+func (_d *RoutingStoreWithTracing) CreateWorkloadImageSwitch(ctx context.Context, sw _sourceRouting.WorkloadImageSwitch) (err error) {
+	ctx, span := Start(ctx, "routing.Store.CreateWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.CreateWorkloadImageSwitch(ctx, sw)
+}
+
 func (_d *RoutingStoreWithTracing) DeleteAIServer(ctx context.Context, id string) (err error) {
 	ctx, span := Start(ctx, "routing.Store.DeleteAIServer")
 	defer span.End()
@@ -1850,6 +1862,18 @@ func (_d *RoutingStoreWithTracing) OpenRPCSessionsByMember(ctx context.Context, 
 		}
 	}()
 	return _d.Store.OpenRPCSessionsByMember(ctx, memberServerID)
+}
+
+func (_d *RoutingStoreWithTracing) OpenWorkloadImageSwitches(ctx context.Context) (wa1 []_sourceRouting.WorkloadImageSwitch, err error) {
+	ctx, span := Start(ctx, "routing.Store.OpenWorkloadImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.OpenWorkloadImageSwitches(ctx)
 }
 
 func (_d *RoutingStoreWithTracing) PriceWorkloadEnergyBucket(ctx context.Context, containerID string, instanceKey string, bucketStart time.Time, wh float64, marginalWh float64, source string) (err error) {
@@ -4180,6 +4204,18 @@ func (_d *RoutingStoreWithTracing) UpdateWorkloadContainer(ctx context.Context, 
 	return _d.Store.UpdateWorkloadContainer(ctx, c)
 }
 
+func (_d *RoutingStoreWithTracing) UpdateWorkloadImageSwitch(ctx context.Context, sw _sourceRouting.WorkloadImageSwitch) (err error) {
+	ctx, span := Start(ctx, "routing.Store.UpdateWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.UpdateWorkloadImageSwitch(ctx, sw)
+}
+
 func (_d *RoutingStoreWithTracing) UpsertAffinity(ctx context.Context, affinity _sourceRouting.RouteAffinity) (err error) {
 	ctx, span := Start(ctx, "routing.Store.UpsertAffinity")
 	defer span.End()
@@ -4706,6 +4742,30 @@ func (_d *RoutingStoreWithTracing) WorkloadEnergyDaily(ctx context.Context, cont
 		}
 	}()
 	return _d.Store.WorkloadEnergyDaily(ctx, containerID, from, to)
+}
+
+func (_d *RoutingStoreWithTracing) WorkloadImageSwitch(ctx context.Context, id string) (w1 _sourceRouting.WorkloadImageSwitch, err error) {
+	ctx, span := Start(ctx, "routing.Store.WorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.WorkloadImageSwitch(ctx, id)
+}
+
+func (_d *RoutingStoreWithTracing) WorkloadImageSwitchesByContainer(ctx context.Context, containerID string) (wa1 []_sourceRouting.WorkloadImageSwitch, err error) {
+	ctx, span := Start(ctx, "routing.Store.WorkloadImageSwitchesByContainer")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.WorkloadImageSwitchesByContainer(ctx, containerID)
 }
 
 func (_d *RoutingStoreWithTracing) WorkloadKinds(ctx context.Context, serverID string) (wa1 []_sourceRouting.WorkloadKind, err error) {

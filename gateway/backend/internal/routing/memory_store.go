@@ -116,7 +116,9 @@ type MemoryStore struct {
 	// containerID -> link time, keyed like resourceGroupVendorAccounts)
 	// mirror workload_containers, workload_container_secrets and
 	// resource_group_containers (migration 146).
-	workloadContainers       map[string]WorkloadContainer
+	workloadContainers map[string]WorkloadContainer
+	// workloadImageSwitches mirrors workload_image_switches (no FK).
+	workloadImageSwitches    map[string]WorkloadImageSwitch
 	workloadContainerSecrets map[string]map[string]string
 	resourceGroupContainers  map[string]map[string]time.Time
 	// mcpServers, resourceGroupMcpServers (resourceGroupID -> serverID -> link
@@ -334,6 +336,7 @@ func NewMemoryStore() *MemoryStore {
 		installedPackages:              map[string]map[string]InstalledPackage{},
 		workloadKinds:                  map[string][]WorkloadKind{},
 		workloadContainers:             map[string]WorkloadContainer{},
+		workloadImageSwitches:          map[string]WorkloadImageSwitch{},
 		workloadContainerSecrets:       map[string]map[string]string{},
 		resourceGroupContainers:        map[string]map[string]time.Time{},
 		mcpServers:                     map[string]McpServer{},
