@@ -235,6 +235,39 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 		noImageLogLeak(t, lines)
 	})
 
+	// A skipped package's line carries a fixed code, never the sentinel
+	// error's sentence (final review B-M2).
+	for _, tc := range []struct{ name, code string }{
+		{"referenced", RetentionCodeReferenced},
+		{"busy", RetentionCodeBusy},
+		{"excluded", RetentionCodeSkipped},
+	} {
+		t.Run("retention skip "+tc.name, func(t *testing.T) {
+			f := newWorkloadImagesFixture(t)
+			for v := 0; v <= 3; v++ {
+				f.ready(t, "spk_v"+string(rune('0'+v)), string(rune('0'+v)), string(rune('0'+v)), f.hours(v-10))
+			}
+			switch tc.name {
+			case "referenced":
+				f.definition(t, "wlc_pin", f.wl2.ID, testImageRef("0"))
+			case "busy":
+				f.runningCopy(t, "sjb_busy", "spk_v0")
+			case "excluded":
+				if err := f.e.routes.SetStoragePackageExcluded(f.e.ctx, "spk_v0", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logs.take(t)
+			f.e.svc.retainWorkloadImages(f.e.ctx, f.st.ID, testImageName)
+			lines := logs.take(t)
+			got := lines["workload image: retention: package skipped"]
+			if got["package"] != "spk_v0" || got["outcome"] != "skipped" || got["code"] != tc.code {
+				t.Fatalf("skipped line = %v, want code %q", got, tc.code)
+			}
+			noImageLogLeak(t, lines)
+		})
+	}
+
 	t.Run("import failure keeps the error out", func(t *testing.T) {
 		f := newRefImportFixture(t)
 		imports := f.plan(t, refManifest(refBuiltAt, "1"), f.e.now, false)

@@ -477,6 +477,36 @@ var errWorkloadImageReferenced = errors.New("retention: a definition runs the im
 // target).
 var errWorkloadImageHeld = errors.New("retention: a workload server holds the image")
 
+// The fixed codes of a package retention skips (the code of a
+// "retention: package skipped" line).
+const (
+	RetentionCodeReferenced    = "retention.referenced"
+	RetentionCodeHeld          = "retention.held"
+	RetentionCodeBusy          = "retention.busy"
+	RetentionCodeHasDependants = "retention.has_dependants"
+	RetentionCodeNotFound      = "retention.not_found"
+	RetentionCodeSkipped       = "retention.skipped"
+)
+
+// retentionSkipCode is the fixed code of a retention refusal: log filters
+// match on it, never on the sentinel error's text.
+func retentionSkipCode(err error) string {
+	switch {
+	case errors.Is(err, errWorkloadImageReferenced):
+		return RetentionCodeReferenced
+	case errors.Is(err, errWorkloadImageHeld):
+		return RetentionCodeHeld
+	case errors.Is(err, ErrStoragePackageBusy):
+		return RetentionCodeBusy
+	case errors.Is(err, routing.ErrStoragePackageHasDependants):
+		return RetentionCodeHasDependants
+	case errors.Is(err, routing.ErrStoragePackageNotFound):
+		return RetentionCodeNotFound
+	default:
+		return RetentionCodeSkipped
+	}
+}
+
 // retainWorkloadImages applies the image retention of name on the storage
 // server serverID after an ingest of it settled (spec §5.4): the newest
 // WorkloadImagesRetention ready versions stay (ranked like the catalog,
@@ -521,7 +551,7 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 		case err == nil:
 			logImageStep(ctx, slog.LevelInfo, "retention: package deleted", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "deleted"})
 		case retentionRefusal(err) || errors.Is(err, errWorkloadImageReferenced) || errors.Is(err, errWorkloadImageHeld):
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "skipped", Code: err.Error()})
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(err)})
 		default:
 			logImageStep(ctx, slog.LevelWarn, "retention: delete failed", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "failed", Code: imageErrCode(err)})
 		}
@@ -607,11 +637,11 @@ func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name
 	for i := len(ranked) - 1; i >= keep; i-- {
 		e := ranked[i]
 		if pinned[e.digest] {
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: errWorkloadImageReferenced.Error()})
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageReferenced)})
 			continue
 		}
 		if held[e.digest] {
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: errWorkloadImageHeld.Error()})
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageHeld)})
 			continue
 		}
 		ids = append(ids, e.pkg.ID)
