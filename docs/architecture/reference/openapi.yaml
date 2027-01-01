@@ -4535,6 +4535,28 @@ paths:
         '202': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/workload-images:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Mark or unmark a storage server as an image storage server
+      description: >
+        Body {enabled: boolean}, required (a body without it is a 400
+        request.invalid_json). An image storage server is one the reference
+        workload images are imported onto automatically; the mark takes effect
+        only while the server's agent declares storage_images. Needs the manage
+        right on the server (403 storage.manage_forbidden for a caller who may
+        read but not manage it, 404 for an unknown server or one the caller may
+        not read). Answers 204 without a body.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '204': { description: Marked or unmarked (empty body) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/uploads:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -8224,6 +8246,54 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-image-imports:
+    get:
+      tags: [portal]
+      summary: The state of the reference image import
+      description: >
+        200 {auto_import, built_at, git_revision, manifest_error?, stale?,
+        problem?, can_import, servers: [{server_id, server_name}], images:
+        [{name, version?, index_digest?, error?, servers: [{server_id, state,
+        job_id?, failures, code?, retry_at?}]}]}. auto_import is the system
+        setting workload_images_auto_import. built_at and git_revision name the
+        build manifest the gateway last read (empty before any);
+        manifest_error is workload_image.reference_build_invalid when the
+        manifest on disk cannot be read, has another schema or no valid build
+        time, and stale then marks the build and its images as the last good
+        read. problem (image.no_storage_server or
+        image.storage_images_unsupported) stops every import and is shown only
+        to a caller who may read a storage server. can_import says the caller
+        manages an image storage server. servers are the image storage servers
+        the caller may read; an image row carries its catalog version and index
+        digest, or the error of the build (pack.failed, pack.rootfs_missing) or
+        of the gateway (import.entry_invalid) and no servers; a server row's
+        state is imported, importing, backoff (until retry_at, after failures
+        in a row, the last with code) or pending. A caller who may read no image
+        storage server gets only auto_import. 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+    post:
+      tags: [portal]
+      summary: Import the reference images now
+      description: >
+        Plans the uploads of the build the gateway last read at once onto the
+        image storage servers the caller manages (the import backoff, the
+        ledger of earlier imports and workload_images_auto_import being off do
+        not hold it back) and streams them in the background. Answers 202
+        without a body. 409 workload_image.no_reference_build while the gateway
+        has read no build manifest; for a caller who manages a storage server,
+        409 image.no_storage_server or image.storage_images_unsupported when
+        there is no usable image storage server; 403 storage.manage_forbidden
+        for a caller who manages none of the image storage servers; 409
+        workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { description: Accepted (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/workload/enabled:
     get:
       tags: [portal]
@@ -9449,6 +9519,10 @@ paths:
       each workload image stay per storage server; on the PUT an omitted or
       null value keeps the stored one, a value outside 1 to 100 is a 400
       system.workload_images_retention_invalid.
+      They also include the boolean workload_images_auto_import (default true;
+      only an explicit false switches it off): whether the gateway imports the
+      reference workload images onto the image storage servers by itself; on
+      the PUT an omitted or null value keeps the stored one.
       They also include the files module settings, always present in the GET,
       with an omitted or null PUT value keeping the stored one: the boolean
       files_enabled (default false; effective only while storage_enabled is

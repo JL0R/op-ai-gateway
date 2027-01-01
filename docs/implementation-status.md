@@ -2,7 +2,7 @@
 
 Branch `feat/591-workload-image-deploy`. Branch-local handoff state; removed before the pull
 request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md`,
-ADR-198, ADR-199 and ADR-200.
+ADR-198, ADR-199, ADR-200 and ADR-201.
 
 ## Phase 1: the storage kind `image` and upload (Tasks 1 to 8): done
 
@@ -95,8 +95,8 @@ the point out):
 - Docs (Task 26): Workload Images §17 (switching) and the stage-three parts of §1, §4 to §8,
   §12, §14 to §16, ADR-200, Workload Containers §2/§3.4/§3.7, Agent Workloads §3/§4.1, the
   agent feature list (fifty-two agent-only) and the 0.43.0 version entry, the data model
-  (migrations 173 and 174, the count anchor `4-migration-history-173-migrations` in every
-  link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
+  (migrations 173 and 174, the count anchor `4-migration-history-173-migrations`, since moved to 174 with migration 175,
+  in every link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
 
 Open findings from the Task 26 code read (not fixed):
 
@@ -178,9 +178,47 @@ the image. New facts:
   blob, a cut stream failing the request. Whether a container create then fails was not
   checked.
 
+## Phase 4: the reference build, its import and the pre-copy (Tasks 27 to 33): done
+
+- Build (Tasks 27 to 29): `server-agent/internal/imagepack` and `cmd/op-image-pack` (pack, manifest,
+  docker-archive), `images/agent-codex/image.json`, `drift_check.sh` and `repro_diff.sh`, the
+  agent-codex stages of `Dockerfile.agent-builder` (kept equal to `images/agent-codex/Dockerfile`,
+  `dockerfile_sync_test.sh`), `build_images` in `build-agents.sh`, the shared
+  `ociimage.WriteDockerArchive` and `ociimage.WriteOCIArchive`. CI: `agent-image-changes`,
+  `agent-image` (on the packed image too) and `agent-image-repro`; a tolerated repro difference
+  gives a `::warning::` and a step summary, any other fails.
+- Import (Task 30): migration 175 (`ai_servers.storage_workload_images`), the mark route, the
+  manifest reader and the layout streamer (`gateway/workload_image_import.go`), the plan, ledger,
+  backoff and view (`portal/service_workload_image_import.go`), `GET` and `POST`
+  `/api/portal/workload-image-imports`, the system setting `workload_images_auto_import`
+  (default on), restart handling (ledger seeded from the persisted jobs, unfinished reference
+  uploads of an earlier run cancelled by the first plan; assumes one gateway per store), an
+  ingested index digest other than the manifest's refused (`import.digest_mismatch`).
+- Pre-copy (Task 31): after the import pass the latest ready version is copied once to each
+  workload server whose definitions use an older one (`pre_copy`, `system:image-rollout`), batched
+  into one NetBird policy pass; a done copy of the version, a `pre_copy` failure under an hour old
+  or a refusing verdict holds it back.
+- Portal (Task 32): the storage panel, the import panel, the auto-import setting. The switch preview
+  counts running instances with the shared `workloadStateRunning`.
+- Docs (Task 33): Workload Images §19 (and §1, §2, §6, §7, §14 to §16, §18), ADR-201, data model
+  (row 175, the `ai_servers` column, the anchor now `4-migration-history-174-migrations` in every
+  link), config-env, API surface, OpenAPI, development and quality (the three CI jobs), risks,
+  the index, `gateway/deploy/README.md`.
+
+### Phase 4 checks still pending
+
+- **The reproducibility job's first CI result.** The branch is not pushed yet, so
+  `agent-image-repro` has never run: whether two no-cache builds pack to one index digest, or only
+  to one modulo the tolerated `var/lib/dpkg/status` and npm `package.json` differences, is unknown.
+  The same holds for the other two jobs and for the packed-image load on a real Docker.
+- A real update through `docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d`
+  on a deployment with a storage server: the manifest read, the upload and ingest, the pre-copy to
+  a workload server; and the `AGENT_IMAGE_OTHER_ARCH` build with QEMU binfmt.
+
 ## Next
 
-- Phase 4 (Tasks 27 and 28 in progress), then Phase 5; ADRs from ADR-201 on.
+- Phase 5 (monitoring: drift detection with self-heal, stall detection, the idle-wait warning, the
+  problems overview); ADRs from ADR-202 on.
 
 ## Phase 1 checks still pending (live or hardware)
 

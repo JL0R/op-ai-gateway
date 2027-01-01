@@ -488,7 +488,7 @@ own time like any record.
 
 **Per-area retention.** The three bands (24 hours of every state, hourly to 7 days, daily to 30 days) are the
 defaults. An admin can set each band per area (`retention_all_seconds`, `retention_hourly_seconds`,
-`retention_daily_seconds` on `file_areas`, [migration 167](../reference/data-model.md#4-migration-history-173-migrations);
+`retention_daily_seconds` on `file_areas`, [migration 167](../reference/data-model.md#4-migration-history-174-migrations);
 NULL is the default); the bands are whole seconds from 0 to 100 years, hourly at least all and daily at least
 hourly, checked on the merged triple (`400 files.retention_invalid`). A `PATCH` merges its fields into the stored
 settings and stores them conditionally on what it read; one that loses twice to a concurrent patch is
@@ -873,7 +873,7 @@ or a project without a writer is soft-deleted; enabling the user again restores 
 is hard-deleted after the 7-day window ([§10](#10-deletion-and-purge)).
 
 **Project chats.** A chat belongs to a project through `chats.project_id`, with `shared` and `creator_user_id`
-([migration 165](../reference/data-model.md#4-migration-history-173-migrations)); `user_id` stays the creator. A
+([migration 165](../reference/data-model.md#4-migration-history-174-migrations)); `user_id` stays the creator. A
 writer or the owner starts one, private or shared (a reader is `403 portal.principal_forbidden`).
 
 - **One access check.** `Service.ChatAccess` is the one check every chat operation goes through, and it needs a

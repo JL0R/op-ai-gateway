@@ -11,7 +11,7 @@ the server, and the server's agent imports it into its local Docker daemon or pr
 its VM backend. A definition that names the image then starts from that local copy; the
 reserved host is never pulled.
 
-This chapter describes what the first three stages of that feature do. The first: the reference
+This chapter describes what the first four stages of that feature do. The first: the reference
 form, the storage kind and its on-disk layout, the upload and its verification, the catalog and
 its "latest", retention ([§1](#1-the-reference-form) to [§5](#5-retention)). The second: the
 rollout and its predicted refusals ([§8](#8-rollout-to-workload-servers)), the copy onto the
@@ -21,16 +21,21 @@ workload server ([§9](#9-the-copy-on-the-workload-server)), the image store and
 ([§12](#12-held-images-and-collection)) and the states and the matrix
 ([§13](#13-states-and-the-matrix)). The third: **switching** a definition from one version to
 another, manually with a preview and a rollback, or automatically with an idle gate and an
-auto-rollback ([§17](#17-switching-image-versions)). The API, the portal view, the failure table,
-the operator notes and the codes cover all three. The later stages (the reference build and the
-monitoring) are listed in [§18](#18-later-phases); nothing in them is described as behaviour here.
+auto-rollback ([§17](#17-switching-image-versions)). The fourth: the **reference build** (the
+agent-builder packs the reference image deterministically), its **automatic import** onto the
+image storage servers and the **pre-copy** of a new version to the servers that run an older one
+([§19](#19-the-reference-build-and-the-automatic-import)). The API, the portal view, the failure
+table, the operator notes and the codes cover all four. The last stage (the monitoring) is listed
+in [§18](#18-later-phases); nothing in it is described as behaviour here.
 
 Decision records: [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
 (the storage kind and the reference form),
 [ADR-199](../09-architecture-decisions.md#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
 (the copy and the local import) and
 [ADR-200](../09-architecture-decisions.md#adr-200--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)
-(switching).
+(switching) and
+[ADR-201](../09-architecture-decisions.md#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
+(the reference build).
 Related chapters: [Storage Servers](storage-servers.md) (the catalog, uploads, ledger and
 copy jobs this builds on) and [Workload Containers](workload-containers.md) (the definitions
 that pin an image, the agent's local image policy and the VM backend).
@@ -95,8 +100,26 @@ move onto the storage servers, which the deployment already has.
 - The previous catalog version of a switch stays on the server (held `rollback`) and on storage
   (retention skips it) while a rollback can go back to it.
 
+**Guarantees** (the fourth stage, the reference build and its import):
+
+- The reference image packs to the **same index digest** whenever its content is the same: the
+  packer sorts every entry, sets every mtime to the epoch, strips volatile paths and lets neither
+  a build time nor a git revision into the image; those two live in the build manifest only. An
+  image that cannot be packed is an `error` entry in the manifest and never stops the agent
+  binaries from being built.
+- The gateway uploads only what the build manifest names, through the normal upload path, and a
+  package whose index digest is not the manifest's is refused (`import.digest_mismatch`) and not
+  catalogued.
+- An import never repeats what was done: an image already ready on a server is not uploaded
+  again, a version the gateway imported before is not brought back after retention removed it
+  (not even after a restart), and a failing import backs off from one minute to one hour.
+- The import and the pre-copy run as the system principal `system:image-rollout`; no request can
+  name it. A person's "import now" needs the manage right on an image storage server.
+- The pre-copy delivers a version to a server **once**: it never retries a copy that finished,
+  and never starts a copy a predicted refusal stops.
+
 **Not in scope of these stages:** changing any agent-local image policy (the allowlist `workload_docker_allowed_images` stays the
-only gate, [Workload Containers](workload-containers.md)), building images inside the gateway,
+only gate, [Workload Containers](workload-containers.md)), building images inside the gateway (the agent-builder builds them),
 pulling images from a registry into storage, re-copying an image a server lost (drift and
 self-heal), and signatures or attestations (the trust root is the operator's own build plus the
 authenticated upload; digests bind every step after that).
@@ -118,6 +141,10 @@ authenticated upload; digests bind every step after that).
 | Who waits for idle, agent definitions | **The gateway**: the agent hub applies the switch only while no session is live and holds session starts meanwhile ([§17.3](#173-who-waits-the-idle-rules-per-kind)) | The ServerAgent: the sessions live in the gateway's agent hub, which also starts them, so only the gateway can hold a session start back while the switch applies |
 | Who waits for idle, generic and MCP definitions | **The ServerAgent**, told by `apply: "when_idle"` on the entry: it keeps the old spec until the container has no request in flight, open stream or waiter ([Workload Containers §3.4](workload-containers.md#34-lifecycle)) | The gateway: it does not see the calls in flight on a container, only the agent does |
 | When an auto switch is undone | **When its new image fails to start** within the startup timeout plus 5 minutes, judged from the agent's report ([§17.6](#176-auto-rollback)) | A health check of the gateway's own: a second prober beside the agent's readiness check |
+| Where the reference image is built | **As stages of the agent-builder** (`Dockerfile.agent-builder`), whose result is packed at container start by `op-image-pack` into the agents volume ([§19.1](#191-the-reference-image-and-the-agent-builder)) | A service with the Docker socket that builds and pushes: root-equivalent access to the host's Docker in a deployment that has none today. A separate `make` target: a step nobody runs on an update |
+| What makes the digest reproducible | **A packer** that writes one canonical layer per platform with sorted entries, epoch mtimes and volatile paths stripped ([§19.2](#192-the-packer-and-the-build-manifest)) | The layers `docker build` exports: they carry build-time metadata, so every build would be a new version |
+| How the reference image gets into storage | **The gateway uploads it itself** from the agents volume after an update, through the normal upload, onto the image storage servers ([§19.4](#194-the-automatic-import-and-its-backoff)) | A manual upload of the build: the step that was forgotten for the registry |
+| How a new version reaches the servers that use an older one | **A pre-copy** queued by the system once per server, so a later switch finds the image ready ([§19.6](#196-the-pre-copy)) | Copying on switch only: every switch would wait for a copy |
 
 ## 1. The reference form
 
@@ -162,7 +189,7 @@ variant or platform; the platform set is metadata.
 | `version` | required, a safe segment; an operator's own label (the portal defaults it to the upload time, `YYYYMMDD-HHMM`) |
 | Files | the canonical OCI layout: `oci-layout`, `index.json` and `blobs/sha256/<64 hex>`, one file per distinct blob |
 | On disk (agent) | `<binaries root>/.images/<name>/<version>/` (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) |
-| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 172](../reference/data-model.md#4-migration-history-173-migrations)) |
+| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 172](../reference/data-model.md#4-migration-history-174-migrations)) |
 | Agent feature | `storage_images`, since agent 0.43.0 ([Agent Runtime §7](agent-runtime-manager.md#7-feature-negotiation)) |
 
 The layout lives below the **binaries directory** (`storage_binaries_dir`); a storage server
@@ -179,9 +206,9 @@ layout and, once empty, the `.images/<name>` and `.images` directories.
   `config_digest`, `bytes` (manifest, config and layers), `layers`, the config's `labels` and
   `created`;
 - `version_label`: the `org.opencontainers.image.version` label of the first platform;
-- `origin`: `upload` (the only origin this stage writes; `reference_build` is reserved for the
-  automatic import of a later stage);
-- `built_at` and `git_revision`: set by a reference build only, so never for an upload.
+- `origin`: `upload`, or `reference_build` for a package the automatic import ingested
+  ([§19.4](#194-the-automatic-import-and-its-backoff));
+- `built_at` and `git_revision`: set by a reference build only (from its build manifest), so never for an upload.
 
 The catalog DTO of a package carries this as `image` (`index_digest`, the pinned `reference`,
 `platforms`, `version_label`, `origin`, `built_at`, `git_revision`); the storage server's
@@ -305,7 +332,7 @@ protected on those servers by the held images, not by storage retention.
 
 ## 6. API
 
-The catalog routes answer `GET` only, the rollout and switch routes `POST` only. All need
+The catalog routes answer `GET` only, the rollout and switch routes `POST` only, the import route `GET` and `POST` and the mark route `PUT`. All need
 `gateway:use`, the workload module **and** the storage module on (`409 workload.module_disabled`,
 `409 storage.module_disabled`), except the picker's choices, which need only the workload module.
 
@@ -318,6 +345,9 @@ The catalog routes answer `GET` only, the rollout and switch routes `POST` only.
 | `POST /api/portal/workload-images/switches/{id}/rollback` | Rolls the switch back ([§17.7](#177-rollback)); answers the recorded rollback switch |
 | `POST /api/portal/workload-images/switches/{id}/force` | "Switch now": applies a `waiting_idle` switch at once ([§17.3](#173-who-waits-the-idle-rules-per-kind)); answers the switch |
 | `GET /api/portal/workload-image-choices` | The editors' picker: `{"data":[{name, versions:[{version, reference, built_at, latest}]}]}`, every image with a ready version with metadata, by name, versions newest first (`built_at` is what "newest" compares: the build time, else when the version was first catalogued). It shows names, versions and references only, so it needs no storage right; with the storage module off the list is empty ([§17.8](#178-moving-onto-the-catalog-hints-and-the-picker)) |
+| `GET /api/portal/workload-image-imports` | The state of the reference image import ([§19.5](#195-the-import-view-and-import-now)) |
+| `POST /api/portal/workload-image-imports` | "Import now" ([§19.5](#195-the-import-view-and-import-now)); `202` without a body |
+| `PUT /api/portal/storage-servers/{id}/workload-images` | Body `{"enabled":true|false}`: marks or unmarks the storage server as an image storage server ([§19.3](#193-the-image-storage-servers)); `204` |
 
 **A matrix cell** (`servers[]`) is `{server_id, server_name, source_server_id?, state, code,
 job_id, bytes_done, bytes_total, since}`: the version's state on one workload server the caller
@@ -418,6 +448,24 @@ storage module are on) has:
   aborts the upload and cancels the job; once all bytes are sent the verification is not
   cancelled.
 
+**The reference image import** ([§19](#19-the-reference-build-and-the-automatic-import)), two panels
+above the list:
+
+- **The image storage servers** (shown when the caller sees a storage server): every storage
+  server with a checkbox "workload images" (the manage right writes the mark,
+  `PUT .../workload-images`) and a chip on each server the gateway imports onto by default, as
+  the import state lists them. Without a default, a notice asks to mark a server.
+- **The reference images** (shown to a caller who may read an image storage server, or when the
+  import state has a problem): the build the gateway last read (time and git revision, and a
+  note that it is the last good read while the manifest on disk is unreadable), a notice while
+  the automatic import is off, the problem's text, and one row per image of the build with its
+  catalog version, the first 12 hex digits of its index digest and its state on each image
+  storage server (imported, importing, failed with the code and the next attempt's time, or
+  pending), or the build's error for an image that could not be built. **Import now** is shown to
+  a caller who manages an image storage server and is disabled until a build was read. The panel
+  re-reads the state every 5 seconds while an upload runs and every 30 seconds while an image
+  waits (failed and backing off, or pending with the automatic import on).
+
 **Switching** ([§17](#17-switching-image-versions)):
 
 - **The image picker** in the container and agent template editors: a catalog image, then one of
@@ -445,7 +493,8 @@ storage module are on) has:
 
 The storage catalog offers no **Copy** action for an image package, and the storage job list
 names the phases `importing` and `preparing`. The performance view labels the disk kinds
-`workload_images` and `docker_root` ([§9](#9-the-copy-on-the-workload-server)). Every string
+`workload_images` and `docker_root` ([§9](#9-the-copy-on-the-workload-server)). The automatic import has its own switch in the system settings
+(`workload_images_auto_import`, beside the retention). Every string
 exists in German and English ([Theming & i18n](theming-and-i18n.md)).
 
 ## 8. Rollout to workload servers
@@ -482,8 +531,8 @@ chosen source, natively (no WSL target), through the same insert as a storage ca
   (`index_digest`, `platform`, `manifest_digest`, `config_digest`, `bytes` of that platform),
   `image_layers` (the platform's layer count), `image_other_blobs` (the manifest and config
   digests of the image's other platforms) and `reason` (`rollout`, or `switch` for the copy a
-  switch or an editor save needs, [§17.2](#172-preview-apply-and-the-editors); `pre_copy` and
-  `self_heal` are reserved for the later stages). The package platform of the snapshot is the
+  switch or an editor save needs, [§17.2](#172-preview-apply-and-the-editors); `pre_copy` for the
+  pre-copy of a new version, [§19.6](#196-the-pre-copy); `self_heal` is reserved for the monitoring stage). The package platform of the snapshot is the
   image platform;
 - `bytes_total` is the platform's bytes plus `oci-layout`, `index.json` and the index blob;
 - a package that changed or became busy since the verdict is that row's code
@@ -839,6 +888,11 @@ right on ([§6](#6-api)).
 | Generic or MCP container never quiet | The auto switch stays `waiting_idle` with `switch_pending` reported; "switch now" applies it |
 | Auto-switched image fails to start | Rolled back within the startup timeout plus 5 minutes; the version counts as failed on that server ([§17.6](#176-auto-rollback)) |
 | Agent offline, or Docker or the VM kind not usable, after an auto switch | Not a failure of the image: no rollback |
+| Gateway restart during an automatic import | The uploads of the earlier run that no plan of this process started are cancelled by the first plan (an earlier run left them streaming into nothing), which fails their packages so they are replaced at once; the ledger is seeded from the persisted upload jobs, so a version retention removed is not imported again ([§19.4](#194-the-automatic-import-and-its-backoff)) |
+| The build manifest is unreadable, of another schema or without a valid build time | Nothing is imported from it; the import view shows `workload_image.reference_build_invalid` with the last good build marked stale; an unreadable file is not read again until its mtime changes |
+| A layout changed while it streams | The stream fails (`import.stream_failed`), the upload is cancelled, the image backs off and the manifest is read again |
+| An import the storage server or its agent fails | The image backs off on that server (one minute, doubling, at most one hour) with the job's code; a manual "import now" ignores the backoff |
+| The pre-copy's copy finished, but the image later goes missing on the server | Not delivered again by the pre-copy, which delivers once; re-delivery belongs to the monitoring stage ([§19.6](#196-the-pre-copy)) |
 
 ## 15. Operator notes
 
@@ -884,6 +938,28 @@ definition and through the idle gate for an agent definition.
 A rolled-back version is not auto-switched to again on that server; switch to it by hand once it
 is fixed, or upload a newer version. To see why a switch waits, read its `error_code` (a copy
 refusal) and the matrix cell of its target on the server.
+
+**The reference image.** The `agent-builder` packs the reference image `agent-codex` with every
+update; nothing is built or pushed by hand:
+
+```sh
+docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d
+```
+
+The gateway then reads `images/manifest.json` on the agents volume, uploads the image onto the image
+storage servers and pre-copies it to the servers whose definitions use an older version
+([§19](#19-the-reference-build-and-the-automatic-import)). Before that, mark the storage server
+that holds images in the portal (Workload images, "workload images"), unless the deployment has
+exactly one storage server. The build covers the builder's own architecture; to add the other
+one, build the image with `AGENT_IMAGE_OTHER_ARCH=arm64` (or `amd64`), which needs QEMU binfmt on
+the build host (for example `docker run --privileged --rm tonistiigi/binfmt --install all`). The
+catalog version of the image is its version label and the first 12 hex digits of its index
+digest (`2.16.1-3fa9c2d41b07`). A bump of the pinned Go image of the image's setup stage, of
+`gateway-connect` or of the base image changes the bytes and therefore the digest, and the
+update imports a new version; the older one stays until retention removes it ([§5](#5-retention)).
+A definition that pins an older version keeps it until it is switched
+([§17](#17-switching-image-versions)). The import can be switched off
+(`workload_images_auto_import`); "import now" then still works.
 
 **Known limitation: `docker_root` on Docker Desktop for Linux.** The agent reports Docker's data
 root as the daemon names it (`DockerRootDir`) when a directory of that path exists on the host.
@@ -966,6 +1042,24 @@ verdict codes; the same codes, and the agent's own, are a copy job's error code:
 | switch `error_code` | a copy refusal code ([§8](#8-rollout-to-workload-servers)) | The switch's copy was refused; the switch stays queued and the copy is queued again |
 | switch `error_code` | `start_failed`, `crashed`, `backoff` | The state that rolled an auto switch back |
 
+**The reference import** (stage four):
+
+| Where | Code | Meaning and remedy |
+|---|---|---|
+| 409 | `workload_image.no_reference_build` | "Import now" while the gateway has read no build manifest; build the agent-builder image and start it with `BUILD_AGENTS=true` |
+| 409, import `problem` | `image.no_storage_server` | No storage server is marked as an image storage server and there is not exactly one storage server; mark one |
+| 409, import `problem` | `image.storage_images_unsupported` | The marked storage servers (or the only one) run a ServerAgent that does not declare `storage_images`; update it |
+| 403 | `storage.manage_forbidden` | "Import now" or the mark by a caller without the manage right on an (image) storage server |
+| import `manifest_error` | `workload_image.reference_build_invalid` | The build manifest is unreadable, of another schema or without a valid build time; the build is rebuilt or the file repaired |
+| image `error` | `pack.failed`, `pack.rootfs_missing` | The packer failed for the image, or its root filesystem was missing; the agent binaries were built anyway |
+| image `error`, job error | `import.entry_invalid` | A manifest entry the gateway does not import: an invalid name, digest or directory, or a layout it could not read |
+| server `code`, job error | `import.stream_failed` | The layout could not be streamed to the storage listener; the upload was cancelled and the image backs off |
+| server `code`, job error | `import.digest_mismatch` | The ingested image's index digest is not the one the manifest names; the package is not catalogued |
+| server `code` | `import.start_failed` | The upload could not be started for a reason without a code of its own |
+| server `code` | `storage.package_exists` | A package of the version exists that is neither ready nor being written (missing, or failed with files on disk); delete it in the storage catalog |
+| server `code` | the codes of an upload that could not be started | `storage.agent_unreachable`, `storage.no_secure_path`, `storage.space_unknown`, `storage.space_insufficient`, `storage.dir_not_configured`, `storage.images_unsupported`, `storage.image_invalid`, `storage.upload_invalid`, `storage.agent_too_old`, `storage.manage_forbidden`, `server.not_found`, `system.smtp_key_required` (a missing encryption key of the gateway); see [Storage Servers §10](storage-servers.md#10-chunked-uploads) |
+| server `code` | the upload job's own code | `image.*` of the ingest ([§3](#3-uploads-and-their-codes)), `upload.*`, or `job.failed` / `job.cancelled` without one |
+
 Codes never carry a request value, a path, a registry URL or daemon text.
 
 ## 17. Switching image versions
@@ -983,7 +1077,7 @@ auto-update and auto-rollback in `service_workload_image_autoswitch.go`, the pic
 ### 17.1 Switches, their modes and states
 
 A switch is a row of `workload_image_switches`
-([Data Model](../reference/data-model.md#workload-servers), [migration 173](../reference/data-model.md#4-migration-history-173-migrations)):
+([Data Model](../reference/data-model.md#workload-servers), [migration 173](../reference/data-model.md#4-migration-history-174-migrations)):
 `id` (`wis_` + 32 hex), the definition (`container_id`), its `server_id`, the `image_name`, the
 `from_image` and `to_image` references, `mode`, `state`, `initiated_by` (the user, or
 `system:image-rollout`), `error_code`, `created_at`, `updated_at` and `applied_at` (null until it
@@ -1141,7 +1235,7 @@ holds it.
 
 ### 17.5 Auto-update
 
-`workload_containers.image_auto_update` ([migration 174](../reference/data-model.md#4-migration-history-173-migrations),
+`workload_containers.image_auto_update` ([migration 174](../reference/data-model.md#4-migration-history-174-migrations),
 an integer 0 or 1, default 0) moves a definition to the latest catalog version automatically.
 
 - **Defaults.** A definition created without the field gets it **on** when it is an agent
@@ -1265,9 +1359,224 @@ the first session after it runs the new image.
 
 ## 18. Later phases
 
-Phases 4 and 5 of the same feature add, in this order (none of it is behaviour of these stages):
+The fifth and last stage of the same feature adds the monitoring (none of it is behaviour of
+these stages):
 
-- **The reference build:** building the reference image with the `agent-builder` and importing
-  it into storage automatically, with a pre-copy to the servers that use it.
 - **Monitoring:** drift detection (`missing`) with self-heal, stall detection, the warning for a
   switch waiting for idle too long, and a problems overview.
+
+## 19. The reference build and the automatic import
+
+The reference image `agent-codex` is no longer built and pushed by hand. The **agent-builder**
+(`gateway/deploy/Dockerfile.agent-builder`), which already cross-compiles the agents on every
+update, also builds the image's root filesystem and packs it; the **gateway** finds the result on
+the agents volume, uploads it onto the image storage servers and pre-copies it to the servers
+that use an older version. From there on the image travels as in [§8](#8-rollout-to-workload-servers)
+to [§13](#13-states-and-the-matrix).
+
+### 19.1 The reference image and the agent-builder
+
+The image is described by `images/agent-codex/`: its `Dockerfile` (for the local `make
+build-agent-image` and the CI jobs), the entrypoint, and `image.json`, the **descriptor** the
+packer reads: the image `name` (`agent-codex`), its runtime `config` (`User`, `WorkingDir`,
+`Entrypoint`, `Env`) and its `labels`, among them `org.opencontainers.image.version` (the
+pinned codex-acp version), which becomes the version label. An unknown field in it is an error.
+
+`Dockerfile.agent-builder` holds the same `agent-codex` stages as `images/agent-codex/Dockerfile`
+(the block between `BEGIN agent-codex stages` and `END agent-codex stages`; CI fails when the
+two differ, `dockerfile_sync_test.sh`), and its final stage takes their root filesystems:
+
+- `/image-rootfs/agent-codex/<arch>/` for the builder's own architecture, the stage built for
+  `TARGETARCH`. The Go stage that builds `op-codex-setup` runs on the build platform and
+  cross-compiles, so it needs no emulation.
+- `/image-rootfs/agent-codex/<other>/` for `AGENT_IMAGE_OTHER_ARCH` (`amd64` or `arm64`, default
+  `none`, passed on by the compose file as a build argument): the same steps with a fixed
+  `--platform`, built by emulation (QEMU binfmt on the build host). With `none` the directory is
+  an empty placeholder and is skipped.
+- `/image-descriptors/agent-codex/image.json` and `/image-meta/git_revision` (the repository's
+  `HEAD`, empty when it cannot be read, as in a worktree; it is read from the build context and
+  never enters an image).
+
+The root filesystems are baked into the builder image at **image build time**; nothing of the
+image is built when the container runs. At container start `build-agents.sh` (`build_images`)
+packs every image that has a root filesystem and a descriptor into `<agents volume>/images/<name>/`
+with `op-image-pack pack`, then writes `<agents volume>/images/manifest.json` with
+`op-image-pack manifest`; the build time is `AGENT_BUILT_AT` or the current time. It is gated by
+`BUILD_AGENTS` like the rest of the builder: a start without it keeps the volume's earlier result.
+A pack that fails writes an entry with an error code, the script goes on, and the agent binaries
+are still built. With no root filesystem at all it writes no manifest and removes an earlier one.
+
+### 19.2 The packer and the build manifest
+
+`op-image-pack` (`server-agent/cmd/op-image-pack`, package `internal/imagepack`) has three
+subcommands:
+
+- **`pack`** writes the canonical OCI layout of one image (descriptor plus one root filesystem
+  per platform, as a directory or a `docker export` tar) into an absent or empty directory and
+  its manifest entry into a file. On any error nothing is left in the directory. A failed pack
+  still writes an entry, with `pack.failed` or (root filesystem missing) `pack.rootfs_missing`,
+  and exits 0.
+- **`manifest`** collects the entry files into the build manifest, by image name, through a
+  temporary file and a rename, mode 0644.
+- **`docker-archive`** writes one platform of a packed layout as the archive `docker load` reads
+  on the classic image store, tagged with a reference. CI loads the packed image with it. The
+  writer, and the one for the containerd store's OCI archive, are the same code the agent's
+  import uses (`ociimage.WriteDockerArchive`, `ociimage.WriteOCIArchive`).
+
+**What makes the digest reproducible** ([ADR-201](../09-architecture-decisions.md#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)):
+
+- One gzip layer per platform (best compression, no name, no mtime, unknown OS), one config and
+  one manifest per platform, and the canonical index of [§2](#2-the-storage-kind-image) over
+  them. Accepted platforms are `linux/amd64` and `linux/arm64`; an arm64 variant `""` or `v8`
+  is normalised to `""`.
+- The layer's entries are sorted by name; every mtime is the epoch, and no entry carries an atime
+  or ctime. Owner and mode (with setuid, setgid and sticky) come from the file. A file with
+  several links is one inode: its second and later paths become hard links to the first.
+- **Volatile paths** are stripped with everything below them: `var/log/*`, `var/cache/apt`,
+  `var/lib/apt/lists`, `var/cache/debconf/*-old`, `root/.npm`, `tmp/*`, `**/__pycache__` and
+  `**/*.pyc`. Regular files, directories, symlinks, hard links and named pipes go into the layer; devices
+  and sockets do not belong in an image and are left out.
+- The config has no created time and no history. **Neither the build time nor the git revision
+  enters the image**; they are in the build manifest only.
+
+**The build manifest** (`images/manifest.json`, schema 1): `schema`, `built_at` (RFC 3339),
+`git_revision` and `images[]`, each `{name, version_label, index_digest, index_size, platforms[]
+{platform, manifest_digest, config_digest, bytes}, dir}` or `{name, error}`. `dir` is the layout
+directory next to the manifest.
+
+**Checks in CI** ([Development & Quality](development-and-quality.md)): the drift check holds the
+Docker-built image against the descriptor and against the packed layer; the packed image is loaded
+into Docker and must carry the packed layers; the reproducibility job packs the stage twice without
+the cache and compares the index digests. A difference that only lies in `var/lib/dpkg/status` or
+in npm `package.json` files under `usr/local/lib/node_modules` is tolerated with a warning; any
+other fails.
+
+### 19.3 The image storage servers
+
+A storage server is marked as an **image storage server** with `ai_servers.storage_workload_images`
+(migration 175, `PUT /api/portal/storage-servers/{id}/workload-images`, the manage right on that
+server). The reference images are imported onto:
+
+- the marked storage servers; else
+- the only storage server there is (no mark needed for a deployment with one); else
+- nothing: the import state's `problem` is `image.no_storage_server`.
+
+Of these, only servers whose agent declares `storage_images` count; when none does, the problem
+is `image.storage_images_unsupported`. The set is sorted by server id. A mark on a server whose
+agent cannot store images has no effect until it is updated.
+
+### 19.4 The automatic import and its backoff
+
+The gateway's rollout loop ([§17](#17-switching-image-versions)) runs once a minute and once at start. Its
+import pass (`reference_import`, started in the background, because a stream may take minutes;
+one import runs at a time) works like this:
+
+1. **Read the build manifest** `<agent binary dir>/images/manifest.json` (the agents volume,
+   `OP_AI_GATEWAY_AGENT_BINARY_DIR`): at the first pass, whenever its mtime changed and for a
+   manual import, otherwise the earlier read is used. At most 1 MiB, schema 1, a valid RFC 3339
+   build time. An unreadable or invalid one is reported (`workload_image.reference_build_invalid`
+   in the view) and not read again until its mtime changes. For each image without an `error`
+   whose `dir` is a safe name the gateway lists the layout's files (`oci-layout`, `index.json` and
+   `blobs/sha256/<hex>`, each a regular file; at most 4096 blobs) and computes the size of the tar
+   it will stream; a layout it cannot read makes the entry `import.entry_invalid`.
+2. **Plan** (`PlanReferenceImageImports`, serialised, as `system:image-rollout`). The first plan
+   of a process cancels the reference uploads that are still running but that this process did
+   not start: an earlier gateway run left them streaming into nothing, and cancelling fails their
+   packages, so the plan replaces them at once instead of waiting for the upload's idle timeout.
+   This assumes one gateway per store (`replicas: 1`,
+   [Deployment View](../07-deployment-view.md)). Each plan then settles the uploads of earlier
+   plans: a done one (or one refused as a duplicate of a ready image) marks its image imported; a
+   failed or cancelled one backs it off.
+3. **Decide per image and image storage server**, with the automatic import on
+   (`workload_images_auto_import`, default on): an upload is started unless
+   - a ready image package of that name there already has the manifest's index digest, or a
+     package of that name and version is ingesting or being deleted there (the image counts as
+     imported or importing);
+   - an upload of it onto that server is running;
+   - the **ledger** says the gateway imported it there before, or its backoff is not over.
+   The upload is a normal image upload (`CreateStorageUpload`) of one OCI archive, version
+   `<version label>-<first 12 hex digits of the index digest>` (or `ref-<hex>` without a label), with
+   the build's time, git revision and index digest as its **reference**. The gateway then
+   streams the layout as a deterministic tar (USTAR, mode 0644, mtime 0, files in a fixed order,
+   no directories) in upload chunks straight to the storage listener, each chunk feeding the
+   upload's idle timeout.
+4. **Ingest**: the storage agent verifies the archive as for any upload ([§3](#3-uploads-and-their-codes)).
+   The settle then stores origin `reference_build` with the build's time and revision, and
+   **refuses an ingested index digest that differs from the manifest's**
+   (`import.digest_mismatch`, not catalogued). Retention runs as after any ingest
+   ([§5](#5-retention)).
+
+**The ledger.** The gateway remembers which index digest it imported onto which server, so that a
+version that retention removes right after its ingest (an older build, more versions than the
+retention keeps) is not brought back minute after minute. The ledger is **seeded from the
+persisted upload jobs** of the server (every done reference upload of the system principal, and
+every one refused as a duplicate of a ready image), once per process and server, so a restart does
+not re-import a version retention removed. Only a person's "import now" brings it back.
+
+**The backoff.** A failure of one image on one server (an upload that could not be started, a
+stream that failed, a failed or cancelled upload) is remembered with its code: the next attempt
+waits one minute after the first failure, twice as long after each further one, at most one hour.
+A stream that fails cancels its upload, which frees the version. A package of the version that
+is neither ready nor being written (missing, or failed with its files on disk) blocks the import
+as `storage.package_exists` until someone deletes it. The backoff and the ledger live in memory;
+a restart forgets the backoff, not the ledger.
+
+### 19.5 The import view and "import now"
+
+`GET /api/portal/workload-image-imports` answers the state (`WorkloadImageImportsDTO`); both
+modules must be on. What the caller sees follows the rights of [§6](#6-api) and the storage
+catalog ([Storage Servers §2](storage-servers.md#2-rights)):
+
+| Field | Meaning |
+|---|---|
+| `auto_import` | The system setting `workload_images_auto_import`; the only field a caller without a read right on any image storage server gets |
+| `built_at`, `git_revision` | The build manifest the gateway last read; empty before any |
+| `manifest_error`, `stale` | `workload_image.reference_build_invalid` when the manifest on disk could not be read since; `stale` then marks the build and its images as the last good read, not the current file |
+| `problem` | `image.no_storage_server` or `image.storage_images_unsupported` ([§19.3](#193-the-image-storage-servers)); shown only to a caller who may read some storage server |
+| `can_import` | The caller manages an image storage server |
+| `servers[]` | The image storage servers the caller may read |
+| `images[]` | Per image of the build, by name: `name`, catalog `version`, `index_digest`, and either its `error` (the build's `pack.failed` or `pack.rootfs_missing`, or the gateway's `import.entry_invalid`) or `servers[]` |
+| `images[].servers[]` | `server_id`, `state`, `job_id` (the running upload), `failures`, `code` (the last failure's) and `retry_at` |
+
+A server's `state` is `imported` (the image is ready there, or the gateway imported it before),
+`importing` (an upload is running, or the package is ingesting), `backoff` (the last attempt
+failed; the next is due at `retry_at`) or `pending` (the next pass imports it, or, with the
+automatic import off, the next "import now").
+
+`POST /api/portal/workload-image-imports` ("**import now**") plans the uploads of the last read
+build at once onto the image storage servers the caller manages, answers `202` and lets the
+gateway stream them in the background under the rollout loop's context. It ignores the backoff,
+the ledger and the automatic import being off, and hands the uploads over to the next plan when
+an import is already running. `409 workload_image.no_reference_build` while no manifest was read;
+with no usable image storage server a caller who manages a storage server learns which problem
+(`409`), anyone else is refused (`403 storage.manage_forbidden`), as is a caller who manages none
+of the image storage servers.
+
+### 19.6 The pre-copy
+
+After the import pass, the same loop runs the **pre-copy** (`pre_copy`,
+`PreCopyWorkloadImages`). For each image name, L is its latest ready version on a storage server
+([§4](#4-the-catalog-and-latest)), uploaded or imported alike. Every workload server with a
+definition that pins a catalogued version of that name **older than L** gets a copy of L, queued as
+`system:image-rollout` with reason `pre_copy`, so that a later switch ([§17](#17-switching-image-versions))
+finds the image ready. The copy is held as `next` meanwhile ([§12](#12-held-images-and-collection)).
+A definition on a registry image takes no part. A version the import has just made ready is
+pre-copied by a later pass.
+
+The pre-copy **delivers a version to a server once**. A server is skipped when
+
+- L is ready there, or a copy of it is queued or running;
+- a copy of L onto it is **done**, whatever its reason: a version the agent then reports failed is
+  not retried automatically, so an import the agent reports failed is never retried by the
+  system), and one the agent no longer reports is the drift self-heal's to deliver again (the next
+  stage, [§18](#18-later-phases));
+- a `pre_copy` job of L onto it failed less than an hour ago;
+- the verdict refuses the copy ([§8](#8-rollout-to-workload-servers): offline, too old an agent,
+  allowlist, space, no source, and so on): the refusal is left to the monitoring and the next pass
+  judges again.
+
+Each pass reads a target server's copy history once, each version's plan input once, and starts
+the copies it queued **together** in one NetBird policy pass. It takes no image switch lock (a copy
+changes no definition) and does nothing while either module is off. The pre-copy does not depend on
+the automatic import: it also delivers versions that were uploaded by hand, and it runs with the
+import switched off.
