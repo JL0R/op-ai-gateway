@@ -3380,8 +3380,8 @@ func (_d *APIWithTracing) NoteReferenceImageImport(ctx context.Context, s1 strin
 	return
 }
 
-func (_d *APIWithTracing) NoteReferenceManifestInvalid() {
-	_d.API.NoteReferenceManifestInvalid()
+func (_d *APIWithTracing) NoteReferenceManifestInvalid(t1 time.Time) {
+	_d.API.NoteReferenceManifestInvalid(t1)
 	return
 }
 

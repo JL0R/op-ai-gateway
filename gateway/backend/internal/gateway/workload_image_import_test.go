@@ -200,6 +200,7 @@ type importRecordingPortal struct {
 	chunks    int
 	outcomes  map[string]error
 	invalid   int
+	invalidAt []time.Time
 }
 
 func (p *importRecordingPortal) PlanReferenceImageImports(_ context.Context, m portal.ReferenceImageManifest, _ time.Time) ([]portal.ReferenceImageImport, error) {
@@ -212,10 +213,11 @@ func (p *importRecordingPortal) PlanReferenceImageImports(_ context.Context, m p
 	return p.plan(m), nil
 }
 
-func (p *importRecordingPortal) NoteReferenceManifestInvalid() {
+func (p *importRecordingPortal) NoteReferenceManifestInvalid(modTime time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.invalid++
+	p.invalidAt = append(p.invalidAt, modTime)
 }
 
 func (p *importRecordingPortal) ReferenceImportUploadTarget(_ context.Context, serverID, jobID string) (portal.StorageListenerTarget, error) {
@@ -407,7 +409,7 @@ func TestReferenceManifestPollerReadsOnMtimeChange(t *testing.T) {
 
 // TestImportReferenceImagesNotesAnInvalidManifest: a build manifest that
 // cannot be decoded, or has another schema, is reported to the portal (which
-// shows it) and nothing is planned.
+// shows it) with the file's mtime, and nothing is planned.
 func TestImportReferenceImagesNotesAnInvalidManifest(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "images"), 0o755); err != nil {
@@ -427,6 +429,9 @@ func TestImportReferenceImagesNotesAnInvalidManifest(t *testing.T) {
 		s.importReferenceImages(context.Background(), time.Now().UTC(), false)
 		if fp.invalid != i+1 || len(fp.manifests) != 0 {
 			t.Fatalf("%s: invalid %d, plans %d", raw, fp.invalid, len(fp.manifests))
+		}
+		if got := fp.invalidAt[i]; !got.Equal(at) {
+			t.Fatalf("%s: noted with mtime %v, want %v", raw, got, at)
 		}
 	}
 }

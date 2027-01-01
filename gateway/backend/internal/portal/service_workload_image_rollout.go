@@ -579,22 +579,7 @@ func (s *Service) imageCopyVerdict(ctx context.Context, name, indexDigest string
 // queued. The job is released at once and the target's workload document
 // pushed, so the copy is held before its import ends.
 func (s *Service) queueImageCopy(ctx context.Context, principal auth.Token, name, indexDigest, serverID, reason string) (jobID, code string, err error) {
-	dst, err := s.authorizeWorkloadServer(ctx, principal, serverID)
-	if errors.Is(err, ErrServerNotFound) {
-		return "", copyResultServerNotFound, nil
-	}
-	if err != nil {
-		return "", "", err
-	}
-	in, err := s.imagePlanInput(ctx, principal, name, indexDigest)
-	if err != nil {
-		return "", "", err
-	}
-	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{dst})
-	if err != nil {
-		return "", "", err
-	}
-	plan, err := s.planImageCopy(ctx, in, dst, states[imageServerKey{IndexDigest: indexDigest, ServerID: dst.ID}])
+	dst, plan, err := s.planCallerImageCopy(ctx, principal, name, indexDigest, serverID, "")
 	if err != nil || plan.code != "" {
 		return "", plan.code, err
 	}
@@ -604,6 +589,38 @@ func (s *Service) queueImageCopy(ctx context.Context, principal auth.Token, name
 	}
 	s.startImageCopies(ctx, []routing.StorageJob{job})
 	return job.ID, "", nil
+}
+
+// planCallerImageCopy is the verdict on a copy of the version indexDigest
+// of name onto serverID for principal (queueImageCopy): server.not_found
+// without the workload right on the target, else planImageCopy's on the
+// version's state there, where the copy ignoreJobID ("" for none: a stalled
+// copy the caller's retry is about to end) counts as no copy.
+func (s *Service) planCallerImageCopy(ctx context.Context, principal auth.Token, name, indexDigest, serverID, ignoreJobID string) (routing.AIServer, imageCopyPlan, error) {
+	dst, err := s.authorizeWorkloadServer(ctx, principal, serverID)
+	if errors.Is(err, ErrServerNotFound) {
+		return routing.AIServer{}, imageCopyPlan{code: copyResultServerNotFound}, nil
+	}
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	in, err := s.imagePlanInput(ctx, principal, name, indexDigest)
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{dst})
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	st := states[imageServerKey{IndexDigest: indexDigest, ServerID: dst.ID}]
+	if ignoreJobID != "" && st.JobID == ignoreJobID {
+		st = WorkloadImageServerState{}
+	}
+	plan, err := s.planImageCopy(ctx, in, dst, st)
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	return dst, plan, nil
 }
 
 // insertImageCopy writes the queued copy plan admits (insertCopyJob), for
@@ -991,40 +1008,17 @@ func preCopyBlocked(t imageCopyTarget, jobs []routing.StorageJob, now time.Time)
 }
 
 // autoImageCopy inserts the copy t for reason as the image-rollout system
-// (insertImageCopy) unless its version's state st on the server is ready or
-// on its way, the target is not a workload server the image-rollout system
-// may serve, or the verdict refuses it; job is nil then, and code the
-// refusal. inputs caches the plan input of each version for the pass. The
-// caller starts the inserted copies (startImageCopies), so a pass runs one
-// storage policy pass.
+// (insertImageCopy) when its verdict admits it (planAutoImageCopy); job is
+// nil otherwise, and code the refusal. inputs caches the plan input of each
+// version for the pass. The caller starts the inserted copies
+// (startImageCopies), so a pass runs one storage policy pass.
 func (s *Service) autoImageCopy(ctx context.Context, t imageCopyTarget, st WorkloadImageServerState, inputs map[[2]string]imagePlanInput, reason string) (job *routing.StorageJob, code string, err error) {
 	refused := func(code string) (*routing.StorageJob, string, error) {
 		slog.Debug("workload image: automatic copy refused", "image", t.name, "version", t.version, "index_digest", t.digest,
 			"server_id", t.serverID, "reason", reason, "code", code)
 		return nil, code, nil
 	}
-	switch {
-	case st.State == WorkloadImageStateReady:
-		return refused(CopyReasonAlreadyPresent)
-	case imageStateActive(st.State):
-		return refused(CopyReasonAlreadyRunning)
-	}
-	dst, err := s.authorizeWorkloadServer(ctx, imageRolloutPrincipal, t.serverID)
-	if errors.Is(err, ErrServerNotFound) {
-		return refused(copyResultServerNotFound)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	key := [2]string{t.name, t.digest}
-	in, cached := inputs[key]
-	if !cached {
-		if in, err = s.imagePlanInput(ctx, imageRolloutPrincipal, t.name, t.digest); err != nil {
-			return nil, "", err
-		}
-		inputs[key] = in
-	}
-	plan, err := s.planImageCopy(ctx, in, dst, st)
+	dst, plan, err := s.planAutoImageCopy(ctx, t, st, inputs)
 	if err != nil {
 		return nil, "", err
 	}
@@ -1039,6 +1033,42 @@ func (s *Service) autoImageCopy(ctx context.Context, t imageCopyTarget, st Workl
 		return refused(code)
 	}
 	return &inserted, "", nil
+}
+
+// planAutoImageCopy is the verdict on the automatic copy t, whose
+// version's state on the server is st: copy.already_present when it is
+// ready there, copy.already_running when it is on its way,
+// server.not_found when the target is not a workload server the
+// image-rollout system may serve, else planImageCopy's. dst is the target
+// when the verdict got that far. inputs caches the plan input of each
+// version.
+func (s *Service) planAutoImageCopy(ctx context.Context, t imageCopyTarget, st WorkloadImageServerState, inputs map[[2]string]imagePlanInput) (routing.AIServer, imageCopyPlan, error) {
+	switch {
+	case st.State == WorkloadImageStateReady:
+		return routing.AIServer{}, imageCopyPlan{code: CopyReasonAlreadyPresent}, nil
+	case imageStateActive(st.State):
+		return routing.AIServer{}, imageCopyPlan{code: CopyReasonAlreadyRunning}, nil
+	}
+	dst, err := s.authorizeWorkloadServer(ctx, imageRolloutPrincipal, t.serverID)
+	if errors.Is(err, ErrServerNotFound) {
+		return routing.AIServer{}, imageCopyPlan{code: copyResultServerNotFound}, nil
+	}
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	key := [2]string{t.name, t.digest}
+	in, cached := inputs[key]
+	if !cached {
+		if in, err = s.imagePlanInput(ctx, imageRolloutPrincipal, t.name, t.digest); err != nil {
+			return routing.AIServer{}, imageCopyPlan{}, err
+		}
+		inputs[key] = in
+	}
+	plan, err := s.planImageCopy(ctx, in, dst, st)
+	if err != nil {
+		return routing.AIServer{}, imageCopyPlan{}, err
+	}
+	return dst, plan, nil
 }
 
 // --- per-server states --------------------------------------------------------

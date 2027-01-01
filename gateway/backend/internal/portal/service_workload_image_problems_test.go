@@ -117,13 +117,16 @@ func TestProblemsListsEveryKind(t *testing.T) {
 		x.preCopyJobAt(t, "sjb_heal_"+string(rune('a'+i)), wl3, "9", ImageCopyReasonSelfHeal, routing.StorageJobDone, "", now.Add(-time.Duration(h)*time.Hour))
 	}
 	x.reportMissing(wl3, "9")
-	// wl4: a failed copy of 2.16.1.
-	x.imageCopyJob(t, "sjb_fail", wl4, imageDigest("1"), routing.StorageJobFailed, "copy.verify_failed", now.Add(-30*time.Minute))
+	// wl4: a failed copy of 2.17.0, which a definition there runs.
+	x.definition(t, "wlc_fail", wl4, testImageRef("9"))
+	x.imageCopyJob(t, "sjb_fail", wl4, imageDigest("9"), routing.StorageJobFailed, "copy.verify_failed", now.Add(-30*time.Minute))
 	// The reference build: a pack error and a failed import.
 	importJob := x.failedImport(t)
 
 	list := x.problems(t, x.system)
 	retry, dismiss, switchNow := []string{ProblemActionRetry}, []string{ProblemActionDismiss}, []string{ProblemActionSwitchNow}
+	retryDismiss := []string{ProblemActionRetry, ProblemActionDismiss}
+	importRetryAt := now.Add(referenceImportFirstWait)
 	want := []WorkloadImageProblemDTO{
 		{
 			Kind: ProblemKindBuildError, Severity: ProblemSeverityProblem, Code: "pack.failed", Image: "agent-other",
@@ -132,15 +135,15 @@ func TestProblemsListsEveryKind(t *testing.T) {
 		{
 			Kind: ProblemKindImportFailed, Severity: ProblemSeverityProblem, Code: ReferenceImportStreamFailed,
 			ServerID: x.st.ID, ServerName: x.st.Name, Image: testImageName, Version: "3.0.0-" + hexOf("7")[:12], JobID: importJob,
-			Actions: retry, Since: now,
+			Actions: retry, Since: now, RetryAt: &importRetryAt,
 		},
 		{
 			Kind: ProblemKindCopyFailed, Severity: ProblemSeverityProblem, Code: "copy.verify_failed", ServerID: wl4, ServerName: "name-" + wl4,
-			Image: testImageName, Version: "2.16.1", JobID: "sjb_fail", Actions: retry, Since: now.Add(-29 * time.Minute),
+			Image: testImageName, Version: "2.17.0", JobID: "sjb_fail", Actions: retryDismiss, Since: now.Add(-29 * time.Minute),
 		},
 		{
 			Kind: ProblemKindStalled, Severity: ProblemSeverityProblem, Code: CodeImageCopyStalled, ServerID: wl1, ServerName: x.wl1.Name,
-			Image: testImageName, Version: "2.17.0", JobID: "sjb_stall", Actions: retry, Since: now.Add(-time.Hour),
+			Image: testImageName, Version: "2.17.0", JobID: "sjb_stall", Actions: retryDismiss, Since: now.Add(-time.Hour),
 		},
 		{
 			Kind: ProblemKindDriftExhausted, Severity: ProblemSeverityProblem, Code: CodeImageDriftExhausted, ServerID: wl3, ServerName: "name-" + wl3,
@@ -183,13 +186,13 @@ func TestProblemsListsEveryKind(t *testing.T) {
 			t.Fatalf("key of %s = %q", got.Kind, got.Key)
 		}
 	}
-	if key := problemOf(t, list, ProblemKindCopyFailed, "copy.verify_failed").Key; key != "copy_failed|"+wl4+"|"+imageDigest("1")+"|copy.verify_failed|sjb_fail" {
+	if key := problemOf(t, list, ProblemKindCopyFailed, "copy.verify_failed").Key; key != "copy_failed|"+wl4+"|"+imageDigest("9")+"|copy.verify_failed|sjb_fail" {
 		t.Fatalf("copy_failed key = %q", key)
 	}
 
 	// An unreadable build manifest is a build error of its own; the last
 	// good build's rows stay.
-	x.e.svc.NoteReferenceManifestInvalid()
+	x.e.svc.NoteReferenceManifestInvalid(now)
 	list = x.problems(t, x.system)
 	invalid := problemOf(t, list, ProblemKindBuildError, ErrReferenceManifestInvalid.Error())
 	if !reflect.DeepEqual(invalid.Actions, dismiss) || invalid.Remedy == "" || !invalid.Since.Equal(now) {
@@ -232,7 +235,8 @@ func TestProblemsDismissHidesUntilRecurrence(t *testing.T) {
 	x.definition(t, "wlc_rb", wl1, testImageRef("1"))
 	x.autoUpdate(t, "wlc_rb")
 	x.autoRollback(t, "wis_rb1", "wlc_rb", wl1, "crashed", x.e.now.Add(-time.Hour))
-	x.imageCopyJob(t, "sjb_fail", x.wl2.ID, imageDigest("1"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
+	x.definition(t, "wlc_pin", x.wl2.ID, testImageRef("9"))
+	x.imageCopyJob(t, "sjb_fail", x.wl2.ID, imageDigest("9"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
 
 	first := problemOf(t, x.problems(t, x.owner), ProblemKindAutoRollback, "crashed")
 	if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.stranger, first.Key); !errors.Is(err, ErrWorkloadImageProblemNotFound) {
@@ -262,9 +266,19 @@ func TestProblemsDismissHidesUntilRecurrence(t *testing.T) {
 		t.Fatalf("recurrence = %+v, first %+v", again, first)
 	}
 
+	// A failed copy can be dismissed too; a problem without dismiss cannot.
 	failed := problemOf(t, x.problems(t, x.system), ProblemKindCopyFailed, "copy.verify_failed")
-	if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.system, failed.Key); !errors.Is(err, ErrWorkloadImageProblemNoAction) {
-		t.Fatalf("dismiss of a retry-only problem = %v", err)
+	if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.system, failed.Key); err != nil {
+		t.Fatalf("dismiss of a failed copy = %v", err)
+	}
+	for _, p := range x.problems(t, x.system) {
+		if p.Kind == ProblemKindCopyFailed {
+			t.Fatalf("dismissed failed copy still listed: %+v", p)
+		}
+	}
+	none := problemOf(t, x.problems(t, x.system), ProblemKindNoImageStorage, ImageReasonNoStorageServer)
+	if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.system, none.Key); !errors.Is(err, ErrWorkloadImageProblemNoAction) {
+		t.Fatalf("dismiss of a problem without actions = %v", err)
 	}
 	for _, key := range []string{"", "auto_rollback|x|y|z|w", "nonsense"} {
 		if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.system, key); !errors.Is(err, ErrWorkloadImageProblemNotFound) {
@@ -279,18 +293,27 @@ func TestProblemsDismissHidesUntilRecurrence(t *testing.T) {
 // TestProblemsRetry: a copy_failed retry queues a copy for the caller; a
 // stalled copy still running is ended and copied again; drift_exhausted
 // resets the self-heal bound (persisted, so a new process respects it) and
-// starts a self-heal copy; an import failure imports now.
+// starts a self-heal copy; an import failure imports now. Retry is offered
+// only to a caller who may run it, and a retry whose copy is refused
+// changes nothing.
 func TestProblemsRetry(t *testing.T) {
 	x := newSwitchFixture(t)
 	wl1, wl2 := x.wl1.ID, x.wl2.ID
 	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64").ID
 	now := x.e.now
 
-	// copy_failed on wl1 (the owner's): the retry is the owner's copy.
+	// copy_failed on wl1 (the owner's): the retry is the owner's copy. A
+	// reader of the copy's storage server sees it but may not retry it.
+	x.definition(t, "wlc_pin", wl1, testImageRef("1"))
 	x.imageCopyJob(t, "sjb_fail", wl1, imageDigest("1"), routing.StorageJobFailed, "copy.verify_failed", now.Add(-time.Hour))
 	failed := problemOf(t, x.problems(t, x.owner), ProblemKindCopyFailed, "copy.verify_failed")
-	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.member, failed.Key); !errors.Is(err, ErrWorkloadImageProblemRetryRefused) ||
-		!strings.HasSuffix(err.Error(), copyResultServerNotFound) {
+	if want := []string{ProblemActionRetry, ProblemActionDismiss}; !reflect.DeepEqual(failed.Actions, want) {
+		t.Fatalf("owner's actions = %v, want %v", failed.Actions, want)
+	}
+	if got := problemOf(t, x.problems(t, x.member), ProblemKindCopyFailed, "copy.verify_failed").Actions; !reflect.DeepEqual(got, []string{ProblemActionDismiss}) {
+		t.Fatalf("storage reader's actions = %v, want dismiss only", got)
+	}
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.member, failed.Key); !errors.Is(err, ErrWorkloadImageProblemNoAction) {
 		t.Fatalf("retry by a storage reader = %v", err)
 	}
 	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.owner, failed.Key); err != nil {
@@ -313,6 +336,19 @@ func TestProblemsRetry(t *testing.T) {
 	if stalled.JobID != "sjb_run" || stalled.ServerID != wl2 {
 		t.Fatalf("stalled = %+v", stalled)
 	}
+	// While the new copy would be refused, the retry leaves the stalled copy
+	// running.
+	x.verdicts[wl2] = map[string]bool{testImageName: false}
+	x.noteCaps(wl2)
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.system, stalled.Key); !errors.Is(err, ErrWorkloadImageProblemRetryRefused) ||
+		!strings.HasSuffix(err.Error(), ImageReasonNotAllowed) {
+		t.Fatalf("stall retry refused = %v", err)
+	}
+	if j := x.job(t, "sjb_run"); j.State != routing.StorageJobRunning {
+		t.Fatalf("stalled copy after a refused retry = %+v", j)
+	}
+	delete(x.verdicts, wl2)
+	x.noteCaps(wl2)
 	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.system, stalled.Key); err != nil {
 		t.Fatal(err)
 	}
@@ -331,9 +367,26 @@ func TestProblemsRetry(t *testing.T) {
 	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.stranger, exhausted.Key); !errors.Is(err, ErrWorkloadImageProblemNotFound) {
 		t.Fatalf("retry by someone who does not see it = %v", err)
 	}
-	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.owner, exhausted.Key); !errors.Is(err, ErrWorkloadImageProblemRetryRefused) {
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.owner, exhausted.Key); !errors.Is(err, ErrWorkloadImageProblemNoAction) {
 		t.Fatalf("retry by a reader of the copy's storage server = %v", err)
 	}
+	// A refused copy keeps the bound: no reset is stored, and the version
+	// stays exhausted.
+	x.verdicts[wl3] = map[string]bool{testImageName: false}
+	x.noteCaps(wl3)
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.system, exhausted.Key); !errors.Is(err, ErrWorkloadImageProblemRetryRefused) ||
+		!strings.HasSuffix(err.Error(), ImageReasonNotAllowed) {
+		t.Fatalf("drift retry refused = %v", err)
+	}
+	if dismissals, err := x.e.routes.WorkloadImageProblemDismissals(x.e.ctx); err != nil || len(dismissals) != 0 {
+		t.Fatalf("dismissals after a refused drift retry = %v, %v", dismissals, err)
+	}
+	if n := len(x.selfHealJobs(t, wl3)); n != 3 {
+		t.Fatalf("self-heal copies after a refused retry = %d, want 3", n)
+	}
+	problemOf(t, x.problems(t, x.system), ProblemKindDriftExhausted, CodeImageDriftExhausted)
+	delete(x.verdicts, wl3)
+	x.reportMissing(wl3, "9")
 	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.system, exhausted.Key); err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +410,10 @@ func TestProblemsRetry(t *testing.T) {
 	// An import failure: retry imports now onto the caller's servers.
 	x.failedImport(t)
 	imp := problemOf(t, x.problems(t, x.owner), ProblemKindImportFailed, ReferenceImportStreamFailed)
-	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.member, imp.Key); !errors.Is(err, ErrStorageManageForbidden) {
+	if got := problemOf(t, x.problems(t, x.member), ProblemKindImportFailed, ReferenceImportStreamFailed).Actions; len(got) != 0 {
+		t.Fatalf("reader's import actions = %v, want none", got)
+	}
+	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.member, imp.Key); !errors.Is(err, ErrWorkloadImageProblemNoAction) {
 		t.Fatalf("import retry by a reader = %v", err)
 	}
 	if err := x.e.svc.RetryWorkloadImageProblem(x.e.ctx, x.owner, imp.Key); err != nil {
@@ -386,8 +442,12 @@ func TestProblemsVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// wl2: a failed copy from the fixture's storage server and one from the
-	// outsider, which only system scope reads.
+	// wl2: a definition on 2.16.1 with auto-update on (2.17.0 is its
+	// pre-copy target), a failed copy of 2.16.1 from the fixture's storage
+	// server and one of 2.17.0 from the outsider, which only system scope
+	// reads.
+	x.definition(t, "wlc_pin", wl2, testImageRef("1"))
+	x.autoUpdate(t, "wlc_pin")
 	x.imageCopyJob(t, "sjb_st", wl2, imageDigest("1"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
 	x.imageCopyJobFrom(t, "sjb_out", x.outsider.ID, wl2, imageDigest("9"), routing.StorageJobFailed, "copy.transfer_failed", x.e.now.Add(-time.Hour))
 	// wl3: a predicted refusal and its info row.
@@ -456,6 +516,7 @@ func TestProblemsInfoNotCounted(t *testing.T) {
 		}
 	}
 	count("info only", 0)
+	x.definition(t, "wlc_pin", x.wl2.ID, testImageRef("9"))
 	x.imageCopyJob(t, "sjb_fail", x.wl2.ID, imageDigest("9"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
 	x.verdicts[x.wl1.ID] = map[string]bool{testImageName: false}
 	x.noteCaps(x.wl1.ID)
@@ -474,5 +535,225 @@ func TestProblemsNeedBothModules(t *testing.T) {
 	setStorageModules(t, x.e.svc, false, false)
 	if _, err := x.e.svc.WorkloadImageProblems(x.e.ctx, x.owner); !errors.Is(err, ErrStorageModuleDisabled) {
 		t.Fatalf("storage off = %v", err)
+	}
+}
+
+// TestProblemsCopyRowsNeedAWantedVersion: a failed copy is listed only
+// while its version is catalogued and the gateway still wants it on the
+// server; a definition that moves off the version, or the version's
+// deletion from storage, ends the problem.
+func TestProblemsCopyRowsNeedAWantedVersion(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl1, wl2 := x.wl1.ID, x.wl2.ID
+	x.definition(t, "wlc_moves", wl2, testImageRef("1"))
+	x.autoUpdate(t, "wlc_moves")
+	x.imageCopyJob(t, "sjb_moves", wl2, imageDigest("1"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
+	x.definition(t, "wlc_deleted", wl1, testImageRef("1"))
+	x.autoUpdate(t, "wlc_deleted")
+	x.imageCopyJob(t, "sjb_deleted", wl1, imageDigest("1"), routing.StorageJobFailed, "copy.transfer_failed", x.e.now.Add(-time.Hour))
+	// A failed copy onto a server with no definition that wants it is none.
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64").ID
+	x.imageCopyJob(t, "sjb_unwanted", wl3, imageDigest("9"), routing.StorageJobFailed, "copy.verify_failed", x.e.now.Add(-time.Hour))
+	copies := func() []string {
+		var out []string
+		for _, p := range x.problems(t, x.system) {
+			if p.Kind == ProblemKindCopyFailed {
+				out = append(out, p.JobID)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+	if got := copies(); !reflect.DeepEqual(got, []string{"sjb_deleted", "sjb_moves"}) {
+		t.Fatalf("failed copies listed = %v", got)
+	}
+	c, err := x.e.routes.WorkloadContainer(x.e.ctx, "wlc_moves")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Image = testImageRef("9")
+	if err := x.e.routes.UpdateWorkloadContainer(x.e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := copies(); !reflect.DeepEqual(got, []string{"sjb_deleted"}) {
+		t.Fatalf("after the definition moved off 2.16.1 = %v", got)
+	}
+	if err := x.e.routes.DeleteStoragePackage(x.e.ctx, "spk_img"); err != nil {
+		t.Fatal(err)
+	}
+	if got := copies(); len(got) != 0 {
+		t.Fatalf("after 2.16.1 was deleted from storage = %v", got)
+	}
+}
+
+// TestProblemsPredictedRefusalSkipsReadyVersions: the latest version ready
+// (or on its way) on a server is no predicted refusal, whatever the verdict
+// would say of a new copy, as the pre-copy itself skips it.
+func TestProblemsPredictedRefusalSkipsReadyVersions(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64").ID
+	wl4 := x.addWorkloadServer(t, "srv_wl4", "linux-x86_64").ID
+	for _, id := range []string{wl3, wl4} {
+		x.definition(t, "wlc_"+id, id, testImageRef("1"))
+		x.autoUpdate(t, "wlc_"+id)
+	}
+	x.readyOn(t, wl4, "9")
+	presence := x.e.svc.agentPresence.(fakeAgentPresenceReader)
+	presence.reporting[wl3], presence.reporting[wl4] = false, false
+	var refusals []string
+	for _, p := range x.problems(t, x.system) {
+		if p.Kind == ProblemKindPredictedRefusal {
+			refusals = append(refusals, p.Code+" "+p.ServerID)
+		}
+	}
+	if want := []string{ImageReasonServerOffline + " " + wl3}; !reflect.DeepEqual(refusals, want) {
+		t.Fatalf("predicted refusals = %v, want %v", refusals, want)
+	}
+}
+
+// TestProblemsWaitingIdleSwitchNowNeedsTheRight: switch_now is offered
+// only to a caller who may switch the definition's image: the workload
+// right on the server shows another user's personal agent's switch, but
+// does not switch it.
+func TestProblemsWaitingIdleSwitchNowNeedsTheRight(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl1 := x.wl1.ID
+	x.definition(t, "wlc_wait", wl1, testImageRef("9"))
+	other := "usr_other"
+	x.agentDefinition(t, "wlc_personal", wl1, testImageRef("9"), &other)
+	for _, c := range []string{"wlc_wait", "wlc_personal"} {
+		if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, routing.WorkloadImageSwitch{
+			ID: "wis_" + c, ContainerID: c, ServerID: wl1, ImageName: testImageName, FromImage: testImageRef("1"),
+			ToImage: testImageRef("9"), Mode: routing.WorkloadImageSwitchAuto, State: routing.WorkloadImageSwitchWaitingIdle,
+			InitiatedBy: imageRolloutPrincipal.UserID, CreatedAt: x.e.now.Add(-26 * time.Hour), UpdatedAt: x.e.now.Add(-25 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	actions := map[string][]string{}
+	for _, p := range x.problems(t, x.owner) {
+		if p.Kind == ProblemKindWaitingIdle {
+			actions[p.DefinitionID] = p.Actions
+		}
+	}
+	if want := map[string][]string{"wlc_wait": {ProblemActionSwitchNow}, "wlc_personal": {}}; !reflect.DeepEqual(actions, want) {
+		t.Fatalf("owner's waiting switches = %v, want %v", actions, want)
+	}
+}
+
+// importProblems are the import_failed and build_error rows owner sees.
+func (f refImportFixture) importProblems(t *testing.T) []WorkloadImageProblemDTO {
+	t.Helper()
+	list, err := f.e.svc.WorkloadImageProblems(f.e.ctx, f.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(list, func(p WorkloadImageProblemDTO) bool {
+		return p.Kind != ProblemKindImportFailed && p.Kind != ProblemKindBuildError
+	})
+}
+
+// TestProblemsImportFailedFromTheJobHistory: an import failure comes from
+// the persisted upload history, so it stays after a restart with the
+// automatic import off; the backoff's next attempt is shown while the
+// process knows it, and a newer upload ends the problem.
+func TestProblemsImportFailedFromTheJobHistory(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "1")
+	imports := f.plan(t, m, f.e.now, false)
+	if len(imports) != 1 {
+		t.Fatalf("imports = %+v", imports)
+	}
+	f.e.svc.NoteReferenceImageImport(f.e.ctx, imports[0].JobID, errors.New("listener gone"), f.e.now)
+	list := f.importProblems(t)
+	if len(list) != 1 || list[0].Code != ReferenceImportStreamFailed || list[0].JobID != imports[0].JobID || list[0].RetryAt == nil ||
+		!list[0].RetryAt.Equal(f.e.now.Add(referenceImportFirstWait)) || !reflect.DeepEqual(list[0].Actions, []string{ProblemActionRetry}) {
+		t.Fatalf("before the restart = %+v", list)
+	}
+
+	f.restart()
+	if err := f.e.svc.settings.SetSystemSetting(f.e.ctx, workloadImagesAutoImportKey, "false", f.e.now); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.plan(t, m, f.e.now.Add(time.Hour), false); len(got) != 0 {
+		t.Fatalf("plan with the automatic import off = %+v", got)
+	}
+	job, err := f.e.routes.StorageJob(f.e.ctx, imports[0].JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list = f.importProblems(t)
+	if len(list) != 1 || list[0].Kind != ProblemKindImportFailed || list[0].JobID != job.ID || list[0].Code != uploadFailureCode(job) ||
+		list[0].Code == "" || list[0].RetryAt != nil || job.FinishedAt == nil || !list[0].Since.Equal(*job.FinishedAt) {
+		t.Fatalf("after the restart = %+v (job %+v)", list, job)
+	}
+
+	// The retry imports now: the new upload runs, then is done.
+	if err := f.e.svc.RetryWorkloadImageProblem(f.e.ctx, f.owner, list[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	retried := f.plan(t, m, f.e.now.Add(time.Hour), false)
+	if len(retried) != 1 {
+		t.Fatalf("handed over = %+v", retried)
+	}
+	if list = f.importProblems(t); len(list) != 0 {
+		t.Fatalf("while the new upload runs = %+v", list)
+	}
+	f.reportDone(retried[0].JobID, imageResult())
+	if list = f.importProblems(t); len(list) != 0 {
+		t.Fatalf("after the new upload = %+v", list)
+	}
+}
+
+// TestProblemsInvalidManifestKeyIsStable: the problem of a build manifest
+// that cannot be read is keyed by the manifest (its mtime, or its content
+// when it is read but invalid), so its dismissal holds across a restart
+// until the manifest changes.
+func TestProblemsInvalidManifestKeyIsStable(t *testing.T) {
+	f := newRefImportFixture(t)
+	mtime := f.e.now.Add(-time.Hour)
+	f.e.svc.NoteReferenceManifestInvalid(mtime)
+	list := f.importProblems(t)
+	if len(list) != 1 || list[0].Code != ErrReferenceManifestInvalid.Error() {
+		t.Fatalf("problems = %+v", list)
+	}
+	if err := f.e.svc.DismissWorkloadImageProblem(f.e.ctx, f.owner, list[0].Key); err != nil {
+		t.Fatal(err)
+	}
+	// A restart an hour later notes the same manifest again.
+	f.restart()
+	later := f.e.now.Add(time.Hour)
+	f.e.svc.clock = func() time.Time { return later }
+	f.e.svc.NoteReferenceManifestInvalid(mtime)
+	if got := f.importProblems(t); len(got) != 0 {
+		t.Fatalf("the same manifest after a restart = %+v", got)
+	}
+	f.e.svc.NoteReferenceManifestInvalid(mtime.Add(time.Minute))
+	if got := f.importProblems(t); len(got) != 1 || got[0].Key == list[0].Key {
+		t.Fatalf("a changed manifest = %+v", got)
+	}
+
+	// A manifest read but invalid is keyed by its content.
+	bad := refManifest(refBuiltAt, "1")
+	bad.Schema = 2
+	keyOf := func(now time.Time) string {
+		t.Helper()
+		if _, err := f.e.svc.PlanReferenceImageImports(f.e.ctx, bad, now); !errors.Is(err, ErrReferenceManifestInvalid) {
+			t.Fatalf("plan of another schema = %v", err)
+		}
+		got := f.importProblems(t)
+		if len(got) != 1 {
+			t.Fatalf("problems of an invalid manifest = %+v", got)
+		}
+		return got[0].Key
+	}
+	first := keyOf(later)
+	f.restart()
+	if again := keyOf(later.Add(time.Hour)); again != first {
+		t.Fatalf("key after a restart = %q, want %q", again, first)
+	}
+	bad.GitRevision = "fedcba98"
+	if changed := keyOf(later.Add(time.Hour)); changed == first {
+		t.Fatalf("a changed manifest kept the key %q", changed)
 	}
 }

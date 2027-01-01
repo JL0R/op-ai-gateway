@@ -106,6 +106,19 @@ func (p *referenceImagePoller) current(dir string, force bool) (m portal.Referen
 	return m, true, nil
 }
 
+// badModTime is the mtime of the build manifest the last read could not
+// read (zero when its file could not even be stat'ed): it names that
+// manifest the same across restarts, so a dismissal of its problem holds
+// until the file changes.
+func (p *referenceImagePoller) badModTime() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.bad {
+		return time.Time{}
+	}
+	return p.modTime
+}
+
 // setLoopContext records the rollout loop's context.
 func (p *referenceImagePoller) setLoopContext(ctx context.Context) {
 	p.mu.Lock()
@@ -366,7 +379,7 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	}
 	m, ok, err := s.refImages.current(s.agentBinaryDir, force)
 	if err != nil {
-		s.Portal.NoteReferenceManifestInvalid()
+		s.Portal.NoteReferenceManifestInvalid(s.refImages.badModTime())
 		slog.Warn("workload image import: the build manifest cannot be read", "code", portal.ErrReferenceManifestInvalid.Error(), "err", err)
 		return
 	}

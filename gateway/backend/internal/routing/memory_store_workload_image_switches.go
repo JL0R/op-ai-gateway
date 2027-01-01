@@ -102,7 +102,7 @@ func workloadImageSwitchNewer(a, b WorkloadImageSwitch) bool {
 func (m *MemoryStore) DismissWorkloadImageProblem(_ context.Context, key, _ string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.workloadImageProblemDismissals[key] = at
+	m.workloadImageProblemDismissals[key] = at.UTC()
 	return nil
 }
 

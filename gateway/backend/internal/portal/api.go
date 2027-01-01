@@ -363,7 +363,7 @@ type API interface {
 	HealWorkloadImageDrift(context.Context, time.Time) error
 	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time) ([]ReferenceImageImport, error)
 	NoteReferenceImageImport(context.Context, string, error, time.Time)
-	NoteReferenceManifestInvalid()
+	NoteReferenceManifestInvalid(time.Time)
 	ReferenceImportUploadTarget(context.Context, string, string) (StorageListenerTarget, error)
 	WorkloadImageImports(context.Context, auth.Token) (WorkloadImageImportsDTO, error)
 	RequestReferenceImageImport(context.Context, auth.Token) error

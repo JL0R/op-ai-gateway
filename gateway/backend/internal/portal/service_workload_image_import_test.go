@@ -655,7 +655,7 @@ func TestWorkloadImageImportsRights(t *testing.T) {
 // then the last good one, stale) until a valid one is planned.
 func TestReferenceManifestInvalidIsVisible(t *testing.T) {
 	f := newRefImportFixture(t)
-	f.e.svc.NoteReferenceManifestInvalid()
+	f.e.svc.NoteReferenceManifestInvalid(f.e.now)
 	dto, err := f.e.svc.WorkloadImageImports(f.e.ctx, f.owner)
 	if err != nil || dto.ManifestError != ErrReferenceManifestInvalid.Error() || dto.Stale || dto.BuiltAt != "" {
 		t.Fatalf("before any build = %+v, %v", dto, err)
@@ -674,7 +674,7 @@ func TestReferenceManifestInvalidIsVisible(t *testing.T) {
 		!dto.Stale || dto.BuiltAt != refBuiltAt {
 		t.Fatalf("after another schema = %+v, %v", dto, err)
 	}
-	f.e.svc.NoteReferenceManifestInvalid()
+	f.e.svc.NoteReferenceManifestInvalid(f.e.now)
 	f.plan(t, m, f.e.now.Add(2*time.Minute), false)
 	if dto, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.owner); err != nil || dto.ManifestError != "" || dto.Stale {
 		t.Fatalf("after a valid build again = %+v, %v", dto, err)

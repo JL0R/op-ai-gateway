@@ -149,7 +149,8 @@ func TestConformanceWorkloadImageProblemDismissals(t *testing.T) {
 		if err := s.DismissWorkloadImageProblem(ctx, a, "usr_a", t0); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.DismissWorkloadImageProblem(ctx, b, "usr_b", t0.Add(time.Minute)); err != nil {
+		// A time in another zone is stored, and read back, in UTC.
+		if err := s.DismissWorkloadImageProblem(ctx, b, "usr_b", t0.Add(time.Minute).In(time.FixedZone("UTC+1", 3600))); err != nil {
 			t.Fatal(err)
 		}
 		if err := s.DismissWorkloadImageProblem(ctx, a, "usr_c", t0.Add(2*time.Minute)); err != nil {

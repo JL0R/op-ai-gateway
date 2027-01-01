@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -89,23 +90,26 @@ var (
 // digest (the image name for a build error, empty when neither applies) and
 // id the job, switch, definition or build it comes from, so a problem that
 // recurs after a dismissal has a new key. Remedy is a fixed text; Since is
-// when the state began (zero when unknown). Actions are retry, switch_now
-// and dismiss, never nil.
+// when the state began (zero when unknown). Actions are those of retry,
+// switch_now and dismiss the caller may run, never nil. RetryAt is, on an
+// import_failed row whose image backs off, when the next automatic attempt
+// is due.
 type WorkloadImageProblemDTO struct {
-	Key          string    `json:"key"`
-	Kind         string    `json:"kind"`
-	Severity     string    `json:"severity"`
-	Code         string    `json:"code"`
-	ServerID     string    `json:"server_id,omitempty"`
-	ServerName   string    `json:"server_name,omitempty"`
-	Image        string    `json:"image,omitempty"`
-	Version      string    `json:"version,omitempty"`
-	DefinitionID string    `json:"definition_id,omitempty"`
-	JobID        string    `json:"job_id,omitempty"`
-	SwitchID     string    `json:"switch_id,omitempty"`
-	Remedy       string    `json:"remedy"`
-	Since        time.Time `json:"since"`
-	Actions      []string  `json:"actions"`
+	Key          string     `json:"key"`
+	Kind         string     `json:"kind"`
+	Severity     string     `json:"severity"`
+	Code         string     `json:"code"`
+	ServerID     string     `json:"server_id,omitempty"`
+	ServerName   string     `json:"server_name,omitempty"`
+	Image        string     `json:"image,omitempty"`
+	Version      string     `json:"version,omitempty"`
+	DefinitionID string     `json:"definition_id,omitempty"`
+	JobID        string     `json:"job_id,omitempty"`
+	SwitchID     string     `json:"switch_id,omitempty"`
+	Remedy       string     `json:"remedy"`
+	Since        time.Time  `json:"since"`
+	Actions      []string   `json:"actions"`
+	RetryAt      *time.Time `json:"retry_at,omitempty"`
 }
 
 // imageProblem is a problem with the index digest its actions work on.
@@ -168,20 +172,29 @@ func noImageStorageRemedy(storageServers int) string {
 
 // --- rights -------------------------------------------------------------------
 
-// imageProblemRights answers, cached for one list, what the caller may see:
-// the workload right on a server (authorizeWorkloadServer), the storage
-// catalog read right on a storage server (authorizeStorageCatalog) and the
-// definitions it manages (imageManagedDefinitions).
+// imageProblemRights answers, cached for one list, what the caller may see
+// and run: the workload right on a server (authorizeWorkloadServer), the
+// storage catalog read and manage rights on a storage server
+// (authorizeStorageCatalog), the definitions it manages
+// (imageManagedDefinitions) and those whose image it may switch
+// (authorizeImageDefinitionIn).
 type imageProblemRights struct {
 	s         *Service
 	principal auth.Token
 	workload  map[string]bool
-	storage   map[string]bool
+	storage   map[string]storageRights
 	defs      map[string]bool
+	switches  map[string]bool
+	templates map[string]routing.AgentTemplate
 }
 
+// storageRights are the storage catalog rights on one storage server.
+type storageRights struct{ read, manage bool }
+
 func (s *Service) newImageProblemRights(principal auth.Token) *imageProblemRights {
-	return &imageProblemRights{s: s, principal: principal, workload: map[string]bool{}, storage: map[string]bool{}}
+	return &imageProblemRights{
+		s: s, principal: principal, workload: map[string]bool{}, storage: map[string]storageRights{}, switches: map[string]bool{},
+	}
 }
 
 // workloadRight reports the workload right on serverID.
@@ -197,16 +210,45 @@ func (r *imageProblemRights) workloadRight(ctx context.Context, serverID string)
 	return err == nil, nil
 }
 
+// storageRights are the storage catalog rights on serverID.
+func (r *imageProblemRights) storageRights(ctx context.Context, serverID string) (storageRights, error) {
+	if rights, known := r.storage[serverID]; known {
+		return rights, nil
+	}
+	_, manage, err := r.s.authorizeStorageCatalog(ctx, r.principal, serverID)
+	if err != nil && !errors.Is(err, ErrServerNotFound) {
+		return storageRights{}, err
+	}
+	rights := storageRights{read: err == nil, manage: err == nil && manage}
+	r.storage[serverID] = rights
+	return rights, nil
+}
+
 // storageRead reports the storage catalog read right on serverID.
 func (r *imageProblemRights) storageRead(ctx context.Context, serverID string) (bool, error) {
-	if ok, known := r.storage[serverID]; known {
+	rights, err := r.storageRights(ctx, serverID)
+	return rights.read, err
+}
+
+// switchRight reports whether the caller may switch the image of the
+// definition containerID (authorizeImageDefinitionIn), as the switch's
+// force route requires.
+func (r *imageProblemRights) switchRight(ctx context.Context, containerID string) (bool, error) {
+	if ok, known := r.switches[containerID]; known {
 		return ok, nil
 	}
-	_, _, err := r.s.authorizeStorageCatalog(ctx, r.principal, serverID)
-	if err != nil && !errors.Is(err, ErrServerNotFound) {
+	if r.templates == nil {
+		templates, err := r.s.agentTemplatesByContainer(ctx)
+		if err != nil {
+			return false, err
+		}
+		r.templates = templates
+	}
+	_, err := r.s.authorizeImageDefinitionIn(ctx, r.principal, containerID, r.templates)
+	if err != nil && !errors.Is(err, ErrContainerNotFound) {
 		return false, err
 	}
-	r.storage[serverID] = err == nil
+	r.switches[containerID] = err == nil
 	return err == nil, nil
 }
 
@@ -245,7 +287,10 @@ func (r *imageProblemRights) definition(ctx context.Context, containerID, server
 
 // --- the list -------------------------------------------------------------------
 
-// imageProblemList collects the problems one caller sees.
+// imageProblemList collects the problems one caller sees. states are the
+// states of every version on the workload servers (imageServerStatesFor),
+// desire the references the gateway wants on them, inputs the plan inputs
+// of the predicted refusals.
 type imageProblemList struct {
 	s        *Service
 	rights   *imageProblemRights
@@ -253,6 +298,9 @@ type imageProblemList struct {
 	servers  []routing.AIServer
 	names    map[string]string
 	versions map[string][]*workloadImageVersion
+	states   map[imageServerKey]WorkloadImageServerState
+	desire   *imageDesire
+	inputs   map[[2]string]imagePlanInput
 	out      []imageProblem
 }
 
@@ -284,9 +332,16 @@ func (s *Service) visibleImageProblems(ctx context.Context, principal auth.Token
 	if err != nil {
 		return nil, err
 	}
+	workload := slices.DeleteFunc(slices.Clone(servers), func(srv routing.AIServer) bool { return !srv.HasRole(routing.ServerRoleWorkload) })
+	states, err := s.imageServerStatesFor(ctx, workload)
+	if err != nil {
+		return nil, err
+	}
+	desire := s.newImageDesire()
+	desire.versions, desire.read = versions, true
 	l := &imageProblemList{
 		s: s, rights: s.newImageProblemRights(principal), now: s.clock().UTC(), servers: servers,
-		names: map[string]string{}, versions: versions,
+		names: map[string]string{}, versions: versions, states: states, desire: desire, inputs: map[[2]string]imagePlanInput{},
 	}
 	for _, srv := range servers {
 		l.names[srv.ID] = srv.Name
@@ -338,21 +393,27 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 // caller sees (spec §5.10), not dismissed:
 //   - build_error: an entry of the build manifest with an error, and a build
 //     manifest the gateway could not read (reference_build_invalid, the last
-//     good build's rows staying); dismiss;
-//   - import_failed: an image whose import onto an image storage server
-//     failed and waits or backs off, with the code of its last attempt;
-//     retry imports now (RequestReferenceImageImport);
+//     good build's rows staying), keyed by the manifest's mtime or content
+//     so a dismissal holds until it changes; dismiss;
+//   - import_failed: an image of the build whose newest upload onto an
+//     image storage server failed (the persisted job history), or that the
+//     gateway could not start an upload of since (importFailureLocked), with
+//     that code and, while it backs off, the next attempt's time; retry
+//     imports now (RequestReferenceImageImport);
 //   - no_image_storage: the problem that stops every import, no action;
 //   - copy_failed, stalled, drift_exhausted: the state of a version on a
 //     workload server (imageServerStatesFor) failed with a copy or import
 //     code, stalled (running without progress, or a stall retry that
-//     stalled) or failed with image.drift_retries_exhausted; retry;
+//     stalled) or failed with image.drift_retries_exhausted, while the
+//     version is catalogued and the gateway still wants it there
+//     (addCopyProblems); retry, and dismiss but on drift_exhausted;
 //   - auto_rollback: a definition's newest auto switch, rolled back with the
 //     failing state as its code; dismiss;
 //   - waiting_idle: a switch waiting for idle for more than 24 hours;
 //     switch_now;
-//   - predicted_refusal: the verdict (imageCopyVerdict) refusing the latest
-//     version on a server whose definitions run an older one; dismiss;
+//   - predicted_refusal: the verdict the pre-copy meets (planAutoImageCopy)
+//     refusing the latest version on a server whose definitions run an
+//     older one; dismiss;
 //   - old_version (info): a definition with auto-update off on a version
 //     older than the latest; dismiss.
 //
@@ -361,7 +422,11 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 // switch's or definition's problem also to whoever manages the definition
 // (imageManagedDefinitions). The build and import problems need the read
 // right on an image storage server, no_image_storage the read right on any
-// storage server (WorkloadImageImports).
+// storage server (WorkloadImageImports). A row offers only the actions the
+// caller may run: retry of an import needs the manage right on its storage
+// server, retry of a copy the workload right on its server, switch_now the
+// right to switch the definition's image (authorizeImageDefinitionIn);
+// dismiss is for whoever sees the row.
 func (s *Service) WorkloadImageProblems(ctx context.Context, principal auth.Token) ([]WorkloadImageProblemDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return nil, err
@@ -381,6 +446,7 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 	}
 	var readable []routing.AIServer
 	pkgs := map[string][]routing.StoragePackage{}
+	uploads := map[string][]routing.StorageJob{}
 	for _, srv := range imageServers {
 		ok, err := l.rights.storageRead(ctx, srv.ID)
 		if err != nil {
@@ -392,10 +458,21 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 		if pkgs[srv.ID], err = l.s.routes.StoragePackagesByServer(ctx, srv.ID); err != nil {
 			return err
 		}
+		if uploads[srv.ID], err = l.s.referenceUploads(ctx, srv.ID); err != nil {
+			return err
+		}
 		readable = append(readable, srv)
 	}
 	if len(readable) == 0 {
 		return nil
+	}
+	retry := map[string]bool{}
+	for _, srv := range readable {
+		rights, err := l.rights.storageRights(ctx, srv.ID)
+		if err != nil {
+			return err
+		}
+		retry[srv.ID] = rights.manage
 	}
 	rt := &l.s.refImports
 	rt.mu.Lock()
@@ -403,7 +480,7 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 	if rt.manifestError != "" {
 		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 			Kind: ProblemKindBuildError, Code: rt.manifestError, Since: rt.manifestErrorAt, Actions: []string{ProblemActionDismiss},
-		}}, "", rt.manifestErrorAt.UTC().Format(time.RFC3339Nano))
+		}}, "", rt.manifestErrorStamp)
 	}
 	if rt.manifest == nil {
 		return nil
@@ -422,20 +499,96 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 		}
 		version := referenceVersion(img.VersionLabel, img.IndexDigest)
 		for _, srv := range readable {
-			st, known := rt.states[referenceImportKey{name: img.Name, digest: img.IndexDigest, serverID: srv.ID}]
-			if !known || st.failures == 0 || st.code == "" {
+			p, ok := rt.importFailureLocked(img, version, srv.ID, pkgs[srv.ID], uploads[srv.ID], l.now)
+			if !ok {
 				continue
 			}
-			if row := rt.serverImportLocked(img, version, srv.ID, pkgs[srv.ID], l.now); row.State != ReferenceImportBackoff && row.State != ReferenceImportPending {
-				continue
+			if retry[srv.ID] {
+				p.Actions = []string{ProblemActionRetry}
 			}
-			l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-				Kind: ProblemKindImportFailed, Code: st.code, ServerID: srv.ID, Image: img.Name, Version: version,
-				JobID: st.jobID, Since: st.failedAt, Actions: []string{ProblemActionRetry},
-			}, digest: img.IndexDigest}, img.IndexDigest, st.jobID)
+			l.add(p, img.IndexDigest, p.JobID)
 		}
 	}
 	return nil
+}
+
+// referenceUploads are the reference uploads (imageRolloutPrincipal, with a
+// reference in their snapshot) from serverID, newest first.
+func (s *Service) referenceUploads(ctx context.Context, serverID string) ([]routing.StorageJob, error) {
+	jobs, err := s.routes.StorageJobsBySource(ctx, serverID, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(jobs, func(j routing.StorageJob) bool {
+		if j.Kind != routing.StorageJobUpload || j.InitiatedBy != imageRolloutPrincipal.UserID {
+			return true
+		}
+		snap, ok := parseStorageSnapshot(j)
+		return !ok || snap.Reference == nil || snap.Reference.IndexDigest == ""
+	}), nil
+}
+
+// importFailureLocked is the import_failed problem of img (catalog
+// version) on serverID, whose packages are pkgs and reference uploads
+// uploads (newest first), at now; ok is false when its import did not fail.
+// It failed when no package of it is ready or being written there and
+//   - the newest upload of its name and index digest failed or was
+//     cancelled (and was no duplicate of a ready image), with the job's
+//     code, or the code the gateway noted for it (a stream that failed): the
+//     persisted history, so a restart, or the automatic import being off,
+//     keeps the problem;
+//   - or, after that upload, the gateway could not start one (the refusal
+//     it backs off on, kept in memory only).
+//
+// RetryAt is when the backoff lets the next automatic attempt run. Call
+// with mu held.
+func (rt *referenceImportRuntime) importFailureLocked(img ReferenceImage, version, serverID string, pkgs []routing.StoragePackage, uploads []routing.StorageJob, now time.Time) (imageProblem, bool) {
+	if referencePackageState(pkgs, img.Name, img.IndexDigest, version) != "" {
+		return imageProblem{}, false
+	}
+	var newest *routing.StorageJob
+	for i, j := range uploads {
+		if snap, _ := parseStorageSnapshot(j); snap.Name == img.Name && snap.Reference.IndexDigest == img.IndexDigest {
+			newest = &uploads[i]
+			break
+		}
+	}
+	st, known := rt.states[referenceImportKey{name: img.Name, digest: img.IndexDigest, serverID: serverID}]
+	p := imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+		Kind: ProblemKindImportFailed, ServerID: serverID, Image: img.Name, Version: version,
+	}, digest: img.IndexDigest}
+	switch {
+	case known && st.failures > 0 && st.code != "" && st.jobID == "" && (newest == nil || st.failedAt.After(newest.CreatedAt)):
+		p.Code, p.Since = st.code, st.failedAt
+	case newest == nil || newest.ErrorCode == StorageErrImageDuplicate ||
+		(newest.State != routing.StorageJobFailed && newest.State != routing.StorageJobCancelled):
+		return imageProblem{}, false
+	default:
+		p.Code, p.JobID, p.Since = uploadFailureCode(*newest), newest.ID, newest.CreatedAt
+		if newest.FinishedAt != nil {
+			p.Since = *newest.FinishedAt
+		}
+		if known && st.jobID == newest.ID && st.code != "" {
+			p.Code = st.code
+		}
+	}
+	if known && now.Before(st.retryAt) {
+		retryAt := st.retryAt
+		p.RetryAt = &retryAt
+	}
+	return p, true
+}
+
+// uploadFailureCode is the code of a failed or cancelled upload: its error
+// code, else job.failed or job.cancelled.
+func uploadFailureCode(j routing.StorageJob) string {
+	switch {
+	case j.ErrorCode != "":
+		return j.ErrorCode
+	case j.State == routing.StorageJobCancelled:
+		return StorageErrJobCancelled
+	}
+	return storageErrJobFailed
 }
 
 // addNoImageStorage adds the problem that stops every import, for a caller
@@ -478,16 +631,26 @@ func copyProblemKind(st WorkloadImageServerState) (kind, code string) {
 }
 
 // addCopyProblems adds the copy, stall and drift problems of every workload
-// server (WorkloadImageProblems).
+// server (WorkloadImageProblems). A problem is kept only while its version
+// is catalogued and the gateway still wants it on the server (imageDesire:
+// a definition pins it, or it is held: the pre-copy target of a pinned
+// version, an open switch's target, a rollback, the newest delivery, a copy
+// on its way); a version no longer wanted, or deleted, is no problem.
 func (l *imageProblemList) addCopyProblems(ctx context.Context) error {
-	servers := slices.DeleteFunc(slices.Clone(l.servers), func(srv routing.AIServer) bool { return !srv.HasRole(routing.ServerRoleWorkload) })
-	states, err := l.s.imageServerStatesFor(ctx, servers)
-	if err != nil {
-		return err
-	}
-	for key, st := range states {
+	for key, st := range l.states {
 		kind, code := copyProblemKind(st)
 		if kind == "" {
+			continue
+		}
+		name, version, catalogued := l.catalogVersion(key.IndexDigest)
+		if !catalogued {
+			continue
+		}
+		wanted, err := l.desire.set(ctx, key.ServerID)
+		if err != nil {
+			return err
+		}
+		if !wanted[routing.ImageReference(name, key.IndexDigest)] {
 			continue
 		}
 		if ok, err := l.rights.server(ctx, key.ServerID, st.SourceServerID); err != nil || !ok {
@@ -496,39 +659,32 @@ func (l *imageProblemList) addCopyProblems(ctx context.Context) error {
 			}
 			continue
 		}
-		name, version, err := l.versionOf(ctx, key.IndexDigest, st.JobID)
-		if err != nil {
+		var actions []string
+		if ok, err := l.rights.workloadRight(ctx, key.ServerID); err != nil {
 			return err
+		} else if ok {
+			actions = append(actions, ProblemActionRetry)
+		}
+		if kind != ProblemKindDriftExhausted {
+			actions = append(actions, ProblemActionDismiss)
 		}
 		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 			Kind: kind, Code: code, ServerID: key.ServerID, Image: name, Version: version, JobID: st.JobID,
-			Since: st.Since, Actions: []string{ProblemActionRetry},
+			Since: st.Since, Actions: actions,
 		}, digest: key.IndexDigest}, key.IndexDigest, st.JobID)
 	}
 	return nil
 }
 
-// versionOf is the image name and catalog version of the index digest, or,
-// for a version no longer catalogued, those the copy jobID recorded.
-func (l *imageProblemList) versionOf(ctx context.Context, digest, jobID string) (name, version string, err error) {
-	for n, versions := range l.versions {
-		if r := imageVersionRank(versions, digest); r >= 0 {
-			return n, versions[r].head.Version, nil
+// catalogVersion is the image name and catalog version of the index
+// digest; catalogued is false for a version the catalog no longer has.
+func (l *imageProblemList) catalogVersion(digest string) (name, version string, catalogued bool) {
+	for _, n := range slices.Sorted(maps.Keys(l.versions)) {
+		if r := imageVersionRank(l.versions[n], digest); r >= 0 {
+			return n, l.versions[n][r].head.Version, true
 		}
 	}
-	if jobID == "" {
-		return "", "", nil
-	}
-	j, err := l.s.routes.StorageJob(ctx, jobID)
-	if errors.Is(err, routing.ErrStorageJobNotFound) {
-		return "", "", nil
-	}
-	if err != nil {
-		return "", "", err
-	}
-	snap, _ := parseStorageSnapshot(j)
-	name, _, _ = imageCopyVersion(j)
-	return name, snap.Version, nil
+	return "", "", false
 }
 
 // addSwitchProblems adds the switches waiting for idle too long and the
@@ -542,7 +698,13 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 		if sw.State != routing.WorkloadImageSwitchWaitingIdle || l.now.Sub(sw.UpdatedAt) <= imageSwitchWaitWarnAfter {
 			continue
 		}
-		if err := l.addSwitchProblem(ctx, sw, ProblemKindWaitingIdle, CodeImageSwitchWaitingIdle, ProblemActionSwitchNow); err != nil {
+		var actions []string
+		if ok, err := l.rights.switchRight(ctx, sw.ContainerID); err != nil {
+			return err
+		} else if ok {
+			actions = []string{ProblemActionSwitchNow}
+		}
+		if err := l.addSwitchProblem(ctx, sw, ProblemKindWaitingIdle, CodeImageSwitchWaitingIdle, actions); err != nil {
 			return err
 		}
 	}
@@ -563,7 +725,7 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 			continue
 		}
 		if sw := switches[i]; sw.State == routing.WorkloadImageSwitchRolledBack && sw.ErrorCode != "" {
-			if err := l.addSwitchProblem(ctx, sw, ProblemKindAutoRollback, sw.ErrorCode, ProblemActionDismiss); err != nil {
+			if err := l.addSwitchProblem(ctx, sw, ProblemKindAutoRollback, sw.ErrorCode, []string{ProblemActionDismiss}); err != nil {
 				return err
 			}
 		}
@@ -571,16 +733,16 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 	return nil
 }
 
-// addSwitchProblem adds the problem of kind with code of the switch sw, when
-// the caller sees its definition.
-func (l *imageProblemList) addSwitchProblem(ctx context.Context, sw routing.WorkloadImageSwitch, kind, code, action string) error {
+// addSwitchProblem adds the problem of kind with code and actions of the
+// switch sw, when the caller sees its definition.
+func (l *imageProblemList) addSwitchProblem(ctx context.Context, sw routing.WorkloadImageSwitch, kind, code string, actions []string) error {
 	if ok, err := l.rights.definition(ctx, sw.ContainerID, sw.ServerID); err != nil || !ok {
 		return err
 	}
 	_, digest, _ := routing.ParseImageReference(sw.ToImage)
 	l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 		Kind: kind, Code: code, ServerID: sw.ServerID, Image: sw.ImageName, Version: imageVersionLabel(l.versions, sw.ToImage),
-		DefinitionID: sw.ContainerID, SwitchID: sw.ID, Since: sw.UpdatedAt, Actions: []string{action},
+		DefinitionID: sw.ContainerID, SwitchID: sw.ID, Since: sw.UpdatedAt, Actions: actions,
 	}, digest: digest}, digest, sw.ID)
 	return nil
 }
@@ -591,7 +753,9 @@ var predictedRefusalSkipped = []string{"", CopyReasonAlreadyPresent, CopyReasonA
 
 // addDefinitionProblems adds the predicted refusals of the pre-copy
 // targets and the info rows of definitions on an older version
-// (WorkloadImageProblems).
+// (WorkloadImageProblems). A predicted refusal is the verdict the pre-copy
+// itself meets (planAutoImageCopy): a version ready on the server, or on its
+// way, is none, whatever else the server's state.
 func (l *imageProblemList) addDefinitionProblems(ctx context.Context) error {
 	targets, err := l.s.preCopyTargets(ctx)
 	if err != nil {
@@ -604,20 +768,16 @@ func (l *imageProblemList) addDefinitionProblems(ctx context.Context) error {
 			}
 			continue
 		}
-		dst, err := l.s.routes.AIServerByID(ctx, t.serverID)
+		_, plan, err := l.s.planAutoImageCopy(ctx, t, l.states[imageServerKey{IndexDigest: t.digest, ServerID: t.serverID}], l.inputs)
 		if err != nil {
 			return err
 		}
-		code, remedy, err := l.s.imageCopyVerdict(ctx, t.name, t.digest, dst)
-		if err != nil {
-			return err
-		}
-		if slices.Contains(predictedRefusalSkipped, code) {
+		if slices.Contains(predictedRefusalSkipped, plan.code) {
 			continue
 		}
 		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-			Kind: ProblemKindPredictedRefusal, Code: code, ServerID: t.serverID, Image: t.name, Version: t.version,
-			Remedy: remedy, Since: l.latestSince(t.name), Actions: []string{ProblemActionDismiss},
+			Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: t.serverID, Image: t.name, Version: t.version,
+			Remedy: plan.remedy, Since: l.latestSince(t.name), Actions: []string{ProblemActionDismiss},
 		}, digest: t.digest}, t.digest, "")
 	}
 	defs, err := l.s.routes.WorkloadContainers(ctx)
@@ -701,21 +861,21 @@ func (s *Service) DismissWorkloadImageProblem(ctx context.Context, principal aut
 }
 
 // RetryWorkloadImageProblem retries the problem key the caller sees, when
-// it offers retry:
+// it offers retry (workloadImageProblem: the caller may run it):
 //   - import_failed imports the build now onto the image storage servers
 //     the caller manages (RequestReferenceImageImport);
 //   - copy_failed and stalled queue a copy of the version onto the server
-//     for the caller (queueImageCopy: the workload right on the server and a
-//     readable source); a stalled copy still running is ended first, as the
-//     stall detection ends it;
-//   - drift_exhausted resets the self-heal bound of the version on the
-//     server (the caller needs the workload right there): the reset point
-//     is persisted (driftResetKey), the earlier self-heal copies no longer
-//     count, and a self-heal copy is queued at once as the image-rollout
-//     system.
+//     for the caller (planCallerImageCopy: the workload right on the server
+//     and a readable source). A stalled copy still running is ended, as the
+//     stall detection ends it, only once the new copy's verdict admits it;
+//   - drift_exhausted queues a self-heal copy at once as the image-rollout
+//     system, once its verdict (planAutoImageCopy) admits it, and only then
+//     resets the self-heal bound of the version on the server: the reset
+//     point is persisted (driftResetKey), and the earlier self-heal copies no
+//     longer count.
 //
-// A copy that cannot be queued is ErrWorkloadImageProblemRetryRefused with
-// the refusal code (server.not_found without the workload right).
+// A copy whose verdict refuses it is ErrWorkloadImageProblemRetryRefused with
+// the refusal code, and nothing changed.
 func (s *Service) RetryWorkloadImageProblem(ctx context.Context, principal auth.Token, key string) error {
 	p, err := s.workloadImageProblem(ctx, principal, key, ProblemActionRetry)
 	if err != nil {
@@ -735,7 +895,8 @@ func imageRetryRefused(code string) error {
 	return fmt.Errorf("%w: %s", ErrWorkloadImageProblemRetryRefused, code)
 }
 
-// requireRetryServer checks the workload right on p's server for a retry.
+// requireRetryServer checks the workload right on p's server for a retry
+// (the right may have gone since the list offered it).
 func (s *Service) requireRetryServer(ctx context.Context, principal auth.Token, p imageProblem) error {
 	_, err := s.authorizeWorkloadServer(ctx, principal, p.ServerID)
 	if errors.Is(err, ErrServerNotFound) {
@@ -747,33 +908,46 @@ func (s *Service) requireRetryServer(ctx context.Context, principal auth.Token, 
 // retryImageCopy is the retry of a copy_failed or stalled problem p
 // (RetryWorkloadImageProblem).
 func (s *Service) retryImageCopy(ctx context.Context, principal auth.Token, p imageProblem) error {
-	if err := s.requireRetryServer(ctx, principal, p); err != nil {
-		return err
-	}
+	var running *routing.StorageJob
 	if p.Kind == ProblemKindStalled && p.JobID != "" {
 		j, err := s.routes.StorageJob(ctx, p.JobID)
 		if err != nil {
 			return err
 		}
 		if j.State == routing.StorageJobRunning {
-			if err := s.endStorageJob(ctx, j, routing.StorageJobCancelled, CodeImageCopyStalled, msgImageCopyStalled); err != nil &&
-				!errors.Is(err, routing.ErrStorageJobFinished) {
-				return err
-			}
-			s.imageHealth.mu.Lock()
-			delete(s.imageHealth.marks, j.ID)
-			s.imageHealth.mu.Unlock()
+			running = &j
 		}
 	}
-	jobID, code, err := s.queueImageCopy(ctx, principal, p.Image, p.digest, p.ServerID, ImageCopyReasonRollout)
+	ignore := ""
+	if running != nil {
+		ignore = running.ID
+	}
+	dst, plan, err := s.planCallerImageCopy(ctx, principal, p.Image, p.digest, p.ServerID, ignore)
+	if err != nil {
+		return err
+	}
+	if plan.code != "" {
+		return imageRetryRefused(plan.code)
+	}
+	if running != nil {
+		if err := s.endStorageJob(ctx, *running, routing.StorageJobCancelled, CodeImageCopyStalled, msgImageCopyStalled); err != nil &&
+			!errors.Is(err, routing.ErrStorageJobFinished) {
+			return err
+		}
+		s.imageHealth.mu.Lock()
+		delete(s.imageHealth.marks, running.ID)
+		s.imageHealth.mu.Unlock()
+	}
+	job, code, err := s.insertImageCopy(ctx, principal, plan, dst, ImageCopyReasonRollout, "")
 	if err != nil {
 		return err
 	}
 	if code != "" {
 		return imageRetryRefused(code)
 	}
+	s.startImageCopies(ctx, []routing.StorageJob{job})
 	slog.Info("workload image: problem retried", "kind", p.Kind, "code", p.Code, "image", p.Image, "version", p.Version,
-		"server_id", p.ServerID, "job_id", p.JobID, "retry_job_id", jobID, "user_id", principal.UserID)
+		"server_id", p.ServerID, "job_id", p.JobID, "retry_job_id", job.ID, "user_id", principal.UserID)
 	return nil
 }
 
@@ -783,26 +957,32 @@ func (s *Service) retryImageDrift(ctx context.Context, principal auth.Token, p i
 	if err := s.requireRetryServer(ctx, principal, p); err != nil {
 		return err
 	}
-	now := s.clock().UTC()
-	if err := s.routes.DismissWorkloadImageProblem(ctx, driftResetKey(p.ServerID, p.digest), principal.UserID, now); err != nil {
-		return err
-	}
-	slog.Info("workload image: self-heal bound reset", "image", p.Image, "version", p.Version, "index_digest", p.digest,
-		"server_id", p.ServerID, "user_id", principal.UserID)
 	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{{ID: p.ServerID}})
 	if err != nil {
 		return err
 	}
 	t := imageCopyTarget{name: p.Image, version: p.Version, digest: p.digest, serverID: p.ServerID}
-	job, code, err := s.autoImageCopy(ctx, t, states[imageServerKey{IndexDigest: p.digest, ServerID: p.ServerID}], map[[2]string]imagePlanInput{}, ImageCopyReasonSelfHeal)
+	dst, plan, err := s.planAutoImageCopy(ctx, t, states[imageServerKey{IndexDigest: p.digest, ServerID: p.ServerID}], map[[2]string]imagePlanInput{})
 	if err != nil {
 		return err
 	}
-	if job == nil {
+	if plan.code != "" {
+		return imageRetryRefused(plan.code)
+	}
+	if err := s.routes.DismissWorkloadImageProblem(ctx, driftResetKey(p.ServerID, p.digest), principal.UserID, s.clock().UTC()); err != nil {
+		return err
+	}
+	slog.Info("workload image: self-heal bound reset", "image", p.Image, "version", p.Version, "index_digest", p.digest,
+		"server_id", p.ServerID, "user_id", principal.UserID)
+	job, code, err := s.insertImageCopy(ctx, imageRolloutPrincipal, plan, dst, ImageCopyReasonSelfHeal, "")
+	if err != nil {
+		return err
+	}
+	if code != "" {
 		return imageRetryRefused(code)
 	}
 	slog.Info("workload image: missing on the server, copying it again", "image", p.Image, "version", p.Version,
 		"index_digest", p.digest, "server_id", p.ServerID, "state", WorkloadImageStateMissing, "job_id", job.ID)
-	s.startImageCopies(ctx, []routing.StorageJob{*job})
+	s.startImageCopies(ctx, []routing.StorageJob{job})
 	return nil
 }

@@ -6,6 +6,9 @@ package portal
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"maps"
@@ -236,11 +239,13 @@ type referenceImportRuntime struct {
 	// manifest is the build manifest the last plan was given.
 	manifest *ReferenceImageManifest
 	// manifestError is the code of a build manifest that could not be read
-	// since (cleared by the next plan of a valid one), and manifestErrorAt
-	// when it was first noted.
-	manifestError   string
-	manifestErrorAt time.Time
-	states          map[referenceImportKey]*referenceImportState
+	// since (cleared by the next plan of a valid one), manifestErrorStamp
+	// names that manifest (its mtime, or a digest of its content) the same
+	// across restarts, and manifestErrorAt is when it was first noted.
+	manifestError      string
+	manifestErrorStamp string
+	manifestErrorAt    time.Time
+	states             map[referenceImportKey]*referenceImportState
 	// seeded are the servers whose ledger was seeded from their jobs.
 	seeded map[string]bool
 	// jobs are the uploads the plans started that have not settled yet.
@@ -466,21 +471,35 @@ func (s *Service) SetStorageServerWorkloadImages(ctx context.Context, principal 
 }
 
 // NoteReferenceManifestInvalid records that the gateway could not read or
-// decode the build manifest: the view shows
-// workload_image.reference_build_invalid until a valid one is planned.
-func (s *Service) NoteReferenceManifestInvalid() {
-	s.refImports.noteManifestError(ErrReferenceManifestInvalid.Error(), s.clock().UTC())
+// decode the build manifest whose file has the mtime modTime (zero when
+// unknown): the view shows workload_image.reference_build_invalid until a
+// valid one is planned.
+func (s *Service) NoteReferenceManifestInvalid(modTime time.Time) {
+	stamp := "mtime-" + modTime.UTC().Format(time.RFC3339Nano)
+	s.refImports.noteManifestError(ErrReferenceManifestInvalid.Error(), stamp, s.clock().UTC())
 }
 
-// noteManifestError records the build manifest's code at now; the time is
-// kept from the first note until a valid manifest clears the code.
-func (rt *referenceImportRuntime) noteManifestError(code string, now time.Time) {
+// noteManifestError records the code of the build manifest stamp at now;
+// the time is kept from the first note of that manifest until a valid one
+// clears the code.
+func (rt *referenceImportRuntime) noteManifestError(code, stamp string, now time.Time) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if rt.manifestError == "" {
+	if rt.manifestError == "" || rt.manifestErrorStamp != stamp {
 		rt.manifestErrorAt = now
 	}
-	rt.manifestError = code
+	rt.manifestError, rt.manifestErrorStamp = code, stamp
+}
+
+// referenceManifestStamp names the build manifest m by a digest of its
+// content, the same across restarts.
+func referenceManifestStamp(m ReferenceImageManifest) string {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256-" + hex.EncodeToString(sum[:8])
 }
 
 // PlanReferenceImageImports is the automatic import of the build m at now
@@ -514,7 +533,7 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 	rt := &s.refImports
 	ref, err := parseReferenceBuild(m)
 	if err != nil {
-		rt.noteManifestError(err.Error(), now)
+		rt.noteManifestError(err.Error(), referenceManifestStamp(m), now)
 		return nil, err
 	}
 	rt.planMu.Lock()
@@ -522,7 +541,7 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 	kept := m
 	kept.Images = slices.Clone(m.Images)
 	rt.mu.Lock()
-	rt.manifest, rt.manifestError, rt.manifestErrorAt = &kept, "", time.Time{}
+	rt.manifest, rt.manifestError, rt.manifestErrorStamp, rt.manifestErrorAt = &kept, "", "", time.Time{}
 	rt.mu.Unlock()
 	s.recoverReferenceImports(ctx)
 	if err := s.settleReferenceImports(ctx, now); err != nil {
@@ -797,13 +816,7 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 				"job_id", id, "code", job.ErrorCode)
 			continue
 		}
-		code := job.ErrorCode
-		if code == "" {
-			code = storageErrJobFailed
-			if job.State == routing.StorageJobCancelled {
-				code = StorageErrJobCancelled
-			}
-		}
+		code := uploadFailureCode(job)
 		retryAt := rt.backoff(j.key, code, id, now)
 		slog.Warn("workload image import: the upload failed", "image", j.key.name, "version", j.version, "server_id", j.key.serverID,
 			"job_id", id, "code", code, "retry_at", retryAt)
