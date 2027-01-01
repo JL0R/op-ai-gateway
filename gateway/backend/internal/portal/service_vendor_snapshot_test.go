@@ -607,6 +607,35 @@ func TestDeletedAccountRowsKeepCost(t *testing.T) {
 				}
 			},
 		},
+		// windowless rows after a learned window take its factor
+		// (fallback_learned); the price changes between them, so their one
+		// live bucket spans two slots and is split-priced before the delete
+		"subscription learned split": {
+			build: func(t *testing.T) (*Service, string) {
+				events := learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 2)
+				events = append(events, subRow("t", at(2, 10, 30), 0.80, -1, &resW1, weekMinutes),
+					subRow("f1", at(9, 10, 0), 0.80, -1, nil, 0), subRow("f2", at(11, 10, 0), 0.80, -1, nil, 0))
+				prices := []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil), eurPrice("p2", at(10, 0, 0), 200, nil)}
+				return subscriptionService(t, 1.10, prices, events...), "acc_1"
+			},
+			want: func(t *testing.T, v costView) {
+				f1, f2 := v.rows["f1"], v.rows["f2"]
+				if f1.VendorCostMethod != string(vendorCostFallbackLearn) || f2.VendorCostMethod != string(vendorCostFallbackLearn) ||
+					f1.VendorCost == nil || f2.VendorCost == nil || near(*f1.VendorCost, *f2.VendorCost) {
+					t.Fatalf("windowless rows f1 %s, f2 %s: want fallback_learned at two prices", describeRow(f1), describeRow(f2))
+				}
+				// the totals match the rows only when the bucket was split
+				sum := 0.0
+				for _, r := range v.rows {
+					if r.VendorCost != nil && r.VendorCostUnit == vendorCostUnitEUR {
+						sum += *r.VendorCost
+					}
+				}
+				if !near(v.totals.TotalVendorCostEUR, sum) {
+					t.Fatalf("total EUR %v, rows sum to %v: the bucket was not split-priced", v.totals.TotalVendorCostEUR, sum)
+				}
+			},
+		},
 		"copilot stated": {
 			build: func(t *testing.T) (*Service, string) {
 				svc := copilotCostService(t, 1.10)
