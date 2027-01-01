@@ -1266,9 +1266,6 @@ type Service struct {
 	// while no session is live on it (SetAgentIdleSwitchGate); nil applies
 	// at once.
 	agentIdleSwitchGate func(containerID string, apply func() error) (bool, error)
-	// autoSwitchStarts is the first start the auto-rollback saw of each
-	// auto switch's new image (service_workload_image_autoswitch.go).
-	autoSwitchStarts autoSwitchStartLog
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.

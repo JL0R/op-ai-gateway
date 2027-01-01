@@ -7,11 +7,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
-	"sync"
 	"time"
 )
 
@@ -87,44 +85,6 @@ var autoSwitchStartedStates = []string{"pulling", "starting", "running", "backof
 // same version, so a store failing on the job insert does not record one
 // failed switch per definition and pass.
 const autoSwitchCopyRetry = 10 * time.Minute
-
-// autoSwitchStartLog is the first start the auto-rollback saw of each
-// applied auto switch's new image, by switch id. It is memory only: after a
-// restart an agent definition's first start is read again from its
-// sessions, a generic or MCP definition's from the since of its reported
-// state.
-type autoSwitchStartLog struct {
-	mu sync.Mutex
-	at map[string]time.Time
-}
-
-// note records the earliest of seen as the first start of the switch id
-// unless an earlier one is known, and returns the first start; ok is false
-// while none is known.
-func (l *autoSwitchStartLog) note(id string, seen ...time.Time) (time.Time, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	first, ok := l.at[id]
-	for _, at := range seen {
-		if !ok || at.Before(first) {
-			first, ok = at, true
-		}
-	}
-	if ok {
-		if l.at == nil {
-			l.at = map[string]time.Time{}
-		}
-		l.at[id] = first
-	}
-	return first, ok
-}
-
-// keepOnly forgets every switch but those of ids.
-func (l *autoSwitchStartLog) keepOnly(ids map[string]bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	maps.DeleteFunc(l.at, func(id string, _ time.Time) bool { return !ids[id] })
-}
 
 // SetAgentIdleSwitchGate sets (or replaces) the agent hub's idle gate: fn
 // runs apply, the image switch of the agent definition containerID, only
@@ -647,7 +607,7 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 		}
 	}
 	p := autoRollbackPass{
-		waiting: waiting, templates: templates, judged: map[string]bool{}, now: now,
+		waiting: waiting, templates: templates, now: now,
 	}
 	p.values, p.settingsOK = s.systemSettingsSnapshot(ctx)
 	var errs []error
@@ -663,20 +623,17 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 			errs = append(errs, err)
 		}
 	}
-	s.autoSwitchStarts.keepOnly(p.judged)
 	return errors.Join(errs...)
 }
 
 // autoRollbackPass is what one auto-rollback pass shares: the auto switches
 // waiting for idle by definition, the agent templates by container id, the
-// system settings, and the applied auto switches it judged (their first
-// starts are kept, every other is forgotten).
+// system settings.
 type autoRollbackPass struct {
 	waiting    map[string]routing.WorkloadImageSwitch
 	templates  map[string]routing.AgentTemplate
 	values     map[string]string
 	settingsOK bool
-	judged     map[string]bool
 	now        time.Time
 }
 
@@ -696,14 +653,16 @@ func (s *Service) rollBackFailedImageSwitch(ctx context.Context, c routing.Workl
 	if err != nil || !ok || sw.Mode != routing.WorkloadImageSwitchAuto || sw.AppliedAt == nil {
 		return err
 	}
-	p.judged[sw.ID] = true
 	r := s.readAutoSwitchReport(c, sw)
 	if t, ok := p.templates[c.ID]; ok && r.agent {
 		if r.sessions, r.firstSession, err = s.sessionStartsSince(ctx, t.ID, r.sent); err != nil {
 			return err
 		}
 	}
-	start, started := s.autoSwitchFirstStart(sw, r)
+	start, started, err := s.autoSwitchFirstStart(ctx, sw, r)
+	if err != nil {
+		return err
+	}
 	window := time.Duration(c.StartupTimeoutSeconds)*time.Second + autoRollbackGrace
 	if !started || p.now.Sub(start) > window {
 		return nil
@@ -821,15 +780,21 @@ func (s *Service) sessionStartsSince(ctx context.Context, templateID string, sen
 }
 
 // autoSwitchFirstStart is the first start of the applied auto switch sw's
-// new image (autoSwitchStarts), updated from r: an agent definition's first
-// session since the switch sent the new spec; a container reported in a
-// state that shows a start attempt (autoSwitchStartedStates) on the
-// switch's target (or an image not reported), at its since when that is no
-// earlier than the switch sent the new spec (the receive time when it has
-// none); and the receive time of a report that shows a generic or MCP
-// definition's instances on the new image. started is false while the new
-// image has not started.
-func (s *Service) autoSwitchFirstStart(sw routing.WorkloadImageSwitch, r autoSwitchReport) (time.Time, bool) {
+// new image. It is persisted on the switch (FirstStartedAt, set once), so a
+// gateway restart does not take a later failure of a long-running
+// container for its first start. Until then it is read from r: an agent
+// definition's first session since the switch sent the new spec; a
+// container reported in a state that shows a start attempt
+// (autoSwitchStartedStates) on the switch's target (or an image not
+// reported), at its since when that is no earlier than the switch sent the
+// new spec (the receive time when it has none); and the receive time of a
+// report that shows a generic or MCP definition's instances on the new
+// image. The earliest seen is stored. started is false while the new image
+// has not started.
+func (s *Service) autoSwitchFirstStart(ctx context.Context, sw routing.WorkloadImageSwitch, r autoSwitchReport) (time.Time, bool, error) {
+	if sw.FirstStartedAt != nil {
+		return *sw.FirstStartedAt, true, nil
+	}
 	var seen []time.Time
 	if !r.firstSession.IsZero() {
 		seen = append(seen, r.firstSession)
@@ -847,7 +812,14 @@ func (s *Service) autoSwitchFirstStart(sw routing.WorkloadImageSwitch, r autoSwi
 			seen = append(seen, r.sampleAt)
 		}
 	}
-	return s.autoSwitchStarts.note(sw.ID, seen...)
+	if len(seen) == 0 {
+		return time.Time{}, false, nil
+	}
+	first, err := s.routes.NoteWorkloadImageSwitchFirstStart(ctx, sw.ID, slices.MinFunc(seen, func(a, b time.Time) int { return a.Compare(b) }))
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return first, true, nil
 }
 
 // autoSwitchFailure reports whether the start of the auto switch sw's new

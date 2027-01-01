@@ -13,14 +13,14 @@ import (
 )
 
 const workloadImageSwitchColumns = `id, container_id, server_id, image_name, from_image, to_image, mode, state,
-	initiated_by, error_code, created_at, updated_at, applied_at`
+	initiated_by, error_code, created_at, updated_at, applied_at, first_started_at`
 
 // CreateWorkloadImageSwitch inserts a switch; a duplicate id is an error.
 func (s *SQLStore) CreateWorkloadImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch) error {
 	_, err := s.exec(ctx, `insert into workload_image_switches (`+workloadImageSwitchColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sw.ID, sw.ContainerID, sw.ServerID, sw.ImageName, sw.FromImage, sw.ToImage, sw.Mode, sw.State,
-		sw.InitiatedBy, sw.ErrorCode, sw.CreatedAt, sw.UpdatedAt, sw.AppliedAt)
+		sw.InitiatedBy, sw.ErrorCode, sw.CreatedAt, sw.UpdatedAt, sw.AppliedAt, sw.FirstStartedAt)
 	if err != nil {
 		return fmt.Errorf("create workload image switch: %w", err)
 	}
@@ -28,7 +28,9 @@ func (s *SQLStore) CreateWorkloadImageSwitch(ctx context.Context, sw routing.Wor
 }
 
 // UpdateWorkloadImageSwitch writes to_image, mode, state, error_code,
-// updated_at and applied_at. An unknown id is ErrWorkloadImageSwitchNotFound.
+// updated_at and applied_at (never first_started_at: it is set once, by
+// NoteWorkloadImageSwitchFirstStart). An unknown id is
+// ErrWorkloadImageSwitchNotFound.
 func (s *SQLStore) UpdateWorkloadImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch) error {
 	res, err := s.exec(ctx, `update workload_image_switches set
 			to_image = ?, mode = ?, state = ?, error_code = ?, updated_at = ?, applied_at = ?
@@ -38,6 +40,24 @@ func (s *SQLStore) UpdateWorkloadImageSwitch(ctx context.Context, sw routing.Wor
 		return fmt.Errorf("update workload image switch: %w", err)
 	}
 	return requireAffectedAs(res, routing.ErrWorkloadImageSwitchNotFound)
+}
+
+// NoteWorkloadImageSwitchFirstStart sets first_started_at to at unless it is
+// set already (one conditional update, so the first writer wins) and returns
+// the stored value. An unknown id is ErrWorkloadImageSwitchNotFound.
+func (s *SQLStore) NoteWorkloadImageSwitchFirstStart(ctx context.Context, id string, at time.Time) (time.Time, error) {
+	if _, err := s.exec(ctx, `update workload_image_switches set first_started_at = ?
+		where id = ? and first_started_at is null`, at.UTC(), id); err != nil {
+		return time.Time{}, fmt.Errorf("note workload image switch first start: %w", err)
+	}
+	sw, err := s.WorkloadImageSwitch(ctx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if sw.FirstStartedAt == nil {
+		return time.Time{}, fmt.Errorf("note workload image switch first start: %s not set", id)
+	}
+	return *sw.FirstStartedAt, nil
 }
 
 // WorkloadImageSwitch returns the switch by id, or
@@ -83,9 +103,9 @@ func (s *SQLStore) listWorkloadImageSwitches(ctx context.Context, tail string, a
 
 func scanWorkloadImageSwitch(row rowScanner) (routing.WorkloadImageSwitch, error) {
 	var sw routing.WorkloadImageSwitch
-	var applied sql.NullTime
+	var applied, firstStarted sql.NullTime
 	err := row.Scan(&sw.ID, &sw.ContainerID, &sw.ServerID, &sw.ImageName, &sw.FromImage, &sw.ToImage, &sw.Mode,
-		&sw.State, &sw.InitiatedBy, &sw.ErrorCode, &sw.CreatedAt, &sw.UpdatedAt, &applied)
+		&sw.State, &sw.InitiatedBy, &sw.ErrorCode, &sw.CreatedAt, &sw.UpdatedAt, &applied, &firstStarted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.WorkloadImageSwitch{}, err
 	}
@@ -96,6 +116,10 @@ func scanWorkloadImageSwitch(row rowScanner) (routing.WorkloadImageSwitch, error
 	if applied.Valid {
 		t := applied.Time.UTC()
 		sw.AppliedAt = &t
+	}
+	if firstStarted.Valid {
+		t := firstStarted.Time.UTC()
+		sw.FirstStartedAt = &t
 	}
 	return sw, nil
 }

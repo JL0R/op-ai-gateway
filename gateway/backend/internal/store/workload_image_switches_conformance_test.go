@@ -23,7 +23,7 @@ func workloadImageSwitchFixture(id, containerID string, created time.Time) routi
 
 // TestConformanceWorkloadImageSwitches pins create, update, get, the newest
 // first list per container, the open list (queued and waiting_idle, oldest
-// first) and the unknown id.
+// first), the set-once first start and the unknown id.
 func TestConformanceWorkloadImageSwitches(t *testing.T) {
 	t0 := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
@@ -87,6 +87,27 @@ func TestConformanceWorkloadImageSwitches(t *testing.T) {
 		open, err = s.OpenWorkloadImageSwitches(ctx)
 		if err != nil || len(open) != 2 || open[0].ID != "wis_b" || open[1].ID != "wis_c" {
 			t.Fatalf("open after update = %+v, %v; want b, c", open, err)
+		}
+
+		// The first start is set once: a later note keeps the first, an
+		// update does not touch it, and an unknown id is not found.
+		first := t0.Add(6 * time.Minute)
+		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_d", first); err != nil || !got.Equal(first) {
+			t.Fatalf("note first start = %v, %v; want %v", got, err, first)
+		}
+		if got, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_d", first.Add(time.Hour)); err != nil || !got.Equal(first) {
+			t.Fatalf("second note = %v, %v; want the first %v", got, err, first)
+		}
+		updD := d
+		updD.UpdatedAt = t0.Add(7 * time.Minute)
+		if err := s.UpdateWorkloadImageSwitch(ctx, updD); err != nil {
+			t.Fatalf("update d: %v", err)
+		}
+		if got, err := s.WorkloadImageSwitch(ctx, "wis_d"); err != nil || got.FirstStartedAt == nil || !got.FirstStartedAt.Equal(first) {
+			t.Fatalf("d after update = %+v, %v; want first start %v", got, err, first)
+		}
+		if _, err := s.NoteWorkloadImageSwitchFirstStart(ctx, "wis_missing", first); !errors.Is(err, routing.ErrWorkloadImageSwitchNotFound) {
+			t.Fatalf("note unknown = %v, want ErrWorkloadImageSwitchNotFound", err)
 		}
 
 		missing := workloadImageSwitchFixture("wis_missing", "wc_1", t0)

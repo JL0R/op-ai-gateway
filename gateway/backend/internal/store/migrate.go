@@ -7243,8 +7243,10 @@ func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // container definition from one image version to another. It has no foreign
 // key to workload_containers: a deleted definition keeps its history (the
 // delete cancels its open switches). applied_at is null until the switch took
-// effect. The state index serves the open-switch list. The statements are
-// idempotent.
+// effect; first_started_at is null until the auto-rollback saw the new image
+// start (set once, it survives a gateway restart). The state index serves the
+// open-switch list. The statements are idempotent, and first_started_at is
+// added to a table an earlier form of this migration created without it.
 func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
 	for _, stmt := range []string{
@@ -7261,7 +7263,8 @@ func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			error_code text not null default '',
 			created_at ` + ts + ` not null,
 			updated_at ` + ts + ` not null,
-			applied_at ` + ts + `
+			applied_at ` + ts + `,
+			first_started_at ` + ts + `
 		)`,
 		`create index if not exists idx_workload_image_switches_container on workload_image_switches(container_id, created_at)`,
 		// OpenWorkloadImageSwitches (state in queued, waiting_idle) runs on
@@ -7272,6 +7275,9 @@ func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 174: %w", err)
 		}
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "workload_image_switches", "first_started_at "+ts); err != nil {
+		return fmt.Errorf("migration 174: %w", err)
 	}
 	return nil
 }

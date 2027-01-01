@@ -18,6 +18,10 @@ func copyWorkloadImageSwitch(sw WorkloadImageSwitch) WorkloadImageSwitch {
 		t := *sw.AppliedAt
 		sw.AppliedAt = &t
 	}
+	if sw.FirstStartedAt != nil {
+		t := *sw.FirstStartedAt
+		sw.FirstStartedAt = &t
+	}
 	return sw
 }
 
@@ -46,6 +50,22 @@ func (m *MemoryStore) UpdateWorkloadImageSwitch(_ context.Context, sw WorkloadIm
 	cur.UpdatedAt, cur.AppliedAt = sw.UpdatedAt, sw.AppliedAt
 	m.workloadImageSwitches[sw.ID] = copyWorkloadImageSwitch(cur)
 	return nil
+}
+
+// NoteWorkloadImageSwitchFirstStart mirrors the SQL set-once update.
+func (m *MemoryStore) NoteWorkloadImageSwitchFirstStart(_ context.Context, id string, at time.Time) (time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.workloadImageSwitches[id]
+	if !ok {
+		return time.Time{}, ErrWorkloadImageSwitchNotFound
+	}
+	if cur.FirstStartedAt == nil {
+		t := at.UTC()
+		cur.FirstStartedAt = &t
+		m.workloadImageSwitches[id] = cur
+	}
+	return *cur.FirstStartedAt, nil
 }
 
 // WorkloadImageSwitch returns the switch by id.

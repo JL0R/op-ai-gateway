@@ -49,6 +49,12 @@ type WorkloadImageSwitch struct {
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	AppliedAt   *time.Time
+	// FirstStartedAt is the first start of the new image the auto-rollback
+	// saw (an agent definition's first session since the switch, a generic
+	// or MCP definition's first reported start): its rollback window runs
+	// from there. Set once (NoteWorkloadImageSwitchFirstStart), never by
+	// UpdateWorkloadImageSwitch, so a gateway restart keeps it.
+	FirstStartedAt *time.Time
 }
 
 // WorkloadImageSwitchStore persists the image switches.
@@ -58,6 +64,10 @@ type WorkloadImageSwitchStore interface {
 	// UpdateWorkloadImageSwitch writes state, error_code, to_image, mode,
 	// updated_at and applied_at; an unknown id is ErrWorkloadImageSwitchNotFound.
 	UpdateWorkloadImageSwitch(ctx context.Context, sw WorkloadImageSwitch) error
+	// NoteWorkloadImageSwitchFirstStart sets the switch's first_started_at
+	// to at unless it is set already, and returns the stored value; an
+	// unknown id is ErrWorkloadImageSwitchNotFound.
+	NoteWorkloadImageSwitchFirstStart(ctx context.Context, id string, at time.Time) (time.Time, error)
 	// WorkloadImageSwitch returns the switch by id, or
 	// ErrWorkloadImageSwitchNotFound.
 	WorkloadImageSwitch(ctx context.Context, id string) (WorkloadImageSwitch, error)

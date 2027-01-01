@@ -1756,6 +1756,18 @@ func (_d *RoutingStoreWithTracing) ModelSettings(ctx context.Context) (ma1 []_so
 	return _d.Store.ModelSettings(ctx)
 }
 
+func (_d *RoutingStoreWithTracing) NoteWorkloadImageSwitchFirstStart(ctx context.Context, id string, at time.Time) (t1 time.Time, err error) {
+	ctx, span := Start(ctx, "routing.Store.NoteWorkloadImageSwitchFirstStart")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.NoteWorkloadImageSwitchFirstStart(ctx, id, at)
+}
+
 func (_d *RoutingStoreWithTracing) OAuthClient(ctx context.Context, clientID string) (o1 _sourceRouting.OAuthClient, err error) {
 	ctx, span := Start(ctx, "routing.Store.OAuthClient")
 	defer span.End()

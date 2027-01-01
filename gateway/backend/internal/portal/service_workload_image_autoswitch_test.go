@@ -1216,3 +1216,26 @@ func TestConfirmIdleSwitchAfterAgentDowngrade(t *testing.T) {
 	x.confirmIdlePass(t, x.e.now.Add(time.Minute))
 	x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
 }
+
+// TestAutoRollbackFirstStartIsPersisted: the first start of the new image
+// is stored on the switch, set once, so after a gateway restart (nothing in
+// memory) a crash hours later, whose since lies inside the startup window
+// of the pass, is not taken for the first start (fix wave re-review N3).
+func TestAutoRollbackFirstStartIsPersisted(t *testing.T) {
+	x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+	started := x.e.now.Add(20 * time.Second)
+	x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "running", Since: started, RunningImage: testImageRef("9")})
+	x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+	x.rollbackPass(t, x.e.now.Add(time.Minute))
+	got := x.switchRecord(t, sw.ID)
+	if got.State != routing.WorkloadImageSwitchApplied || got.FirstStartedAt == nil || !got.FirstStartedAt.Equal(started) {
+		t.Fatalf("switch = %+v, want applied with first start %v", got, started)
+	}
+	later := x.e.now.Add(3 * time.Hour)
+	x.reportAt(later, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exited", Since: later, RunningImage: testImageRef("9")})
+	x.rollbackPass(t, later.Add(time.Minute))
+	got = x.switchRecord(t, sw.ID)
+	if got.State != routing.WorkloadImageSwitchApplied || got.FirstStartedAt == nil || !got.FirstStartedAt.Equal(started) {
+		t.Fatalf("switch after the later crash = %+v", got)
+	}
+}
