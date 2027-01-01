@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/auth"
@@ -450,6 +451,65 @@ func TestAgentTemplateStateReportsUnsupportedAgent(t *testing.T) {
 	if got, _ = x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID); got.State != containerStateAgentOffline {
 		t.Fatalf("offline agent wins over unsupported: %q", got.State)
 	}
+	// Supported and online, but no report: unknown with a zero count.
+	x.s.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{x.wl.ID: true}}
+	if got, _ = x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID); got.State != containerStateUnknown || got.InstancesRunning == nil || *got.InstancesRunning != 0 {
+		t.Fatalf("no report: %q / %v, want unknown / 0", got.State, got.InstancesRunning)
+	}
+	// An offline agent ignores a report that is still cached.
+	x.s.NoteWorkloadCaps(x.wl.ID, &WorkloadCaps{
+		Docker:     &WorkloadKindCaps{Allowed: true, Available: true},
+		Containers: []WorkloadContainerStatus{{ID: dto.ContainerID, State: "stopped"}},
+	})
+	x.s.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
+	if got, _ = x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID); got.State != containerStateAgentOffline {
+		t.Fatalf("offline agent with a report: %q, want agent_offline", got.State)
+	}
+}
+
+// A healthy template takes the agent's report: an idle definition is ready, the
+// manager views carry the number of active sessions, the usable list does not.
+func TestAgentTemplateStateLayersAgentReport(t *testing.T) {
+	x := newAgentTemplateFixture(t)
+	x.s.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{x.wl.ID: true}}
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadAgent}}
+	dto := x.create(t, x.wlCM, x.input("layered"))
+	if _, err := x.s.SetAgentTemplateResourceGroups(x.ctx, x.f.system, dto.ID, []string{x.rgLinked.ID}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(state, reason string, instanceStates ...string) {
+		st := WorkloadContainerStatus{ID: dto.ContainerID, State: state, Reason: reason}
+		for i, s := range instanceStates {
+			st.Instances = append(st.Instances, WorkloadInstanceStatus{Key: fmt.Sprintf("%024x", i), State: s})
+		}
+		x.s.NoteWorkloadCaps(x.wl.ID, &WorkloadCaps{
+			Docker:     &WorkloadKindCaps{Allowed: true, Available: true},
+			Containers: []WorkloadContainerStatus{st},
+		})
+	}
+	check := func(state, reason string, count int) {
+		t.Helper()
+		got, err := x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID)
+		if err != nil || got.State != state || got.Reason != reason || got.InstancesRunning == nil || *got.InstancesRunning != count {
+			t.Fatalf("GetAgentTemplate = %q/%q/%v (%v), want %q/%q/%d", got.State, got.Reason, got.InstancesRunning, err, state, reason, count)
+		}
+		list, err := x.s.AgentTemplatesForManager(x.ctx, x.wlCM)
+		if err != nil || len(list) != 1 || list[0].State != state || list[0].InstancesRunning == nil || *list[0].InstancesRunning != count {
+			t.Fatalf("manager list = %+v (%v), want %q / %d", list, err, state, count)
+		}
+	}
+	report("stopped", "", "running", "running", "stopped")
+	check("ready", "", 2)
+	usable, err := x.s.UsableAgentTemplates(x.ctx, token("usr_pdirect"))
+	if err != nil || len(usable) != 1 || usable[0].State != "ready" || usable[0].InstancesRunning != nil {
+		t.Fatalf("usable = %+v (%v), want ready without a count", usable, err)
+	}
+	raw, err := json.Marshal(usable[0])
+	if err != nil || strings.Contains(string(raw), "instances_running") {
+		t.Fatalf("usable JSON carries instances_running: %s (%v)", raw, err)
+	}
+	report("stopped", "force_stopped")
+	check("stopped", "force_stopped", 0)
 }
 
 // An agent container is provisioned through its template only: the direct

@@ -158,38 +158,41 @@ type AgentTemplateContainerDTO struct {
 // manages the template; the usable list shows neither the image nor the
 // environment.
 type AgentTemplateDTO struct {
-	ID                        string                     `json:"id"`
-	Slug                      string                     `json:"slug"`
-	Name                      string                     `json:"name"`
-	Description               string                     `json:"description"`
-	ContainerID               string                     `json:"container_id"`
-	OwnerUserID               *string                    `json:"owner_user_id"`
-	Personal                  bool                       `json:"personal"`
-	RepoURL                   string                     `json:"repo_url"`
-	RepoRef                   string                     `json:"repo_ref"`
-	RepoUserEditable          bool                       `json:"repo_user_editable"`
-	RepoHosts                 []string                   `json:"repo_hosts"`
-	MaxSessions               int                        `json:"max_sessions"`
-	IdleTimeoutSeconds        int                        `json:"idle_timeout_seconds"`
-	MaxSessionSeconds         int                        `json:"max_session_seconds"`
-	Approval                  string                     `json:"approval"`
-	BindRunTokenAddress       bool                       `json:"bind_run_token_address"`
-	CatalogAllowHTTP          bool                       `json:"catalog_allow_http"`
-	ApprovalWaitSeconds       int                        `json:"approval_wait_seconds"`
-	TaskPermissionWaitSeconds int                        `json:"task_permission_wait_seconds"`
-	InitialMode               string                     `json:"initial_mode"`
-	DefaultModel              string                     `json:"default_model"`
-	SyncMode                  string                     `json:"sync_mode"`
-	SyncIntervalSeconds       int                        `json:"sync_interval_seconds"`
-	WorkspaceUID              int                        `json:"workspace_uid"`
-	WorkspaceGID              int                        `json:"workspace_gid"`
-	StateDir                  string                     `json:"state_dir"`
-	State                     string                     `json:"state"`
-	Reason                    string                     `json:"reason,omitempty"`
-	Container                 *AgentTemplateContainerDTO `json:"container,omitempty"`
-	ResourceGroupIDs          []string                   `json:"resource_group_ids"`
-	CreatedAt                 time.Time                  `json:"created_at"`
-	UpdatedAt                 time.Time                  `json:"updated_at"`
+	ID                        string   `json:"id"`
+	Slug                      string   `json:"slug"`
+	Name                      string   `json:"name"`
+	Description               string   `json:"description"`
+	ContainerID               string   `json:"container_id"`
+	OwnerUserID               *string  `json:"owner_user_id"`
+	Personal                  bool     `json:"personal"`
+	RepoURL                   string   `json:"repo_url"`
+	RepoRef                   string   `json:"repo_ref"`
+	RepoUserEditable          bool     `json:"repo_user_editable"`
+	RepoHosts                 []string `json:"repo_hosts"`
+	MaxSessions               int      `json:"max_sessions"`
+	IdleTimeoutSeconds        int      `json:"idle_timeout_seconds"`
+	MaxSessionSeconds         int      `json:"max_session_seconds"`
+	Approval                  string   `json:"approval"`
+	BindRunTokenAddress       bool     `json:"bind_run_token_address"`
+	CatalogAllowHTTP          bool     `json:"catalog_allow_http"`
+	ApprovalWaitSeconds       int      `json:"approval_wait_seconds"`
+	TaskPermissionWaitSeconds int      `json:"task_permission_wait_seconds"`
+	InitialMode               string   `json:"initial_mode"`
+	DefaultModel              string   `json:"default_model"`
+	SyncMode                  string   `json:"sync_mode"`
+	SyncIntervalSeconds       int      `json:"sync_interval_seconds"`
+	WorkspaceUID              int      `json:"workspace_uid"`
+	WorkspaceGID              int      `json:"workspace_gid"`
+	StateDir                  string   `json:"state_dir"`
+	State                     string   `json:"state"`
+	Reason                    string   `json:"reason,omitempty"`
+	// InstancesRunning is the number of active sessions of the template, set
+	// in the manager views only.
+	InstancesRunning *int                       `json:"instances_running,omitempty"`
+	Container        *AgentTemplateContainerDTO `json:"container,omitempty"`
+	ResourceGroupIDs []string                   `json:"resource_group_ids"`
+	CreatedAt        time.Time                  `json:"created_at"`
+	UpdatedAt        time.Time                  `json:"updated_at"`
 }
 
 // Input is the template as an update body: the template fields and the
@@ -474,15 +477,17 @@ func (s *Service) authorizeAgentTemplate(ctx context.Context, principal auth.Tok
 // state of its container definition, where an agent that does not declare
 // workload_agent is agent_unsupported (Reason agents.agent_unsupported). A
 // refusal earlier in the precedence (missing role, docker, offline) wins, like
-// for a container.
-func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (state, reason string, err error) {
+// for a container. Past those the agent's report decides: an agent container is
+// always instanced, so an idle one reads ready, and running is the number of its
+// active sessions. Without a report the state stays unknown.
+func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (state, reason string, running int, err error) {
 	server, err := s.routes.AIServerByID(ctx, c.ServerID)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	state, reason, err = s.workloadContainerGatewayState(ctx, server, routing.EffectiveWorkloadIsolation(c, server), values, settingsOK)
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	if state == containerStateUnknown && !s.agentWorkloadSupported(server.ID) {
 		state = containerStateAgentUnsupported
@@ -490,13 +495,19 @@ func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadCont
 	if state == containerStateAgentUnsupported {
 		reason = agentTemplateUnsupportedReason
 	}
-	return state, reason, nil
+	if state == containerStateUnknown {
+		if st := reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID); st != nil {
+			state, reason = instancedState(st.State, st.Reason)
+			running = WorkloadInstancesRunning(st)
+		}
+	}
+	return state, reason, running, nil
 }
 
 // agentTemplateDTO renders t. With detail the container definition and the
 // resource groups (groupIDs) are included.
 func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail bool, groupIDs []string, values map[string]string, settingsOK bool) (AgentTemplateDTO, error) {
-	state, reason, err := s.agentTemplateState(ctx, c, values, settingsOK)
+	state, reason, running, err := s.agentTemplateState(ctx, c, values, settingsOK)
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -513,6 +524,7 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 	if !detail {
 		return dto, nil
 	}
+	dto.InstancesRunning = &running
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
 		return AgentTemplateDTO{}, err
