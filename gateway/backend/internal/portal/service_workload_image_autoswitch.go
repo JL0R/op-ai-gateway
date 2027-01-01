@@ -52,13 +52,30 @@ var autoRollbackInstanceStates = []string{"start_failed", "crashed"}
 // count against the new version (spec §5.8: a start or image reason): the
 // image could not be delivered, pulled, loaded, found or prepared, or the
 // container did not come up (its startup timeout, an exit, out of memory,
-// no port). Any other reason is not the image's: an operator's or the idle
-// policy's stop, an admission wait, a volume, area or lease problem, Docker
-// or the VM backend not usable.
+// no port), with autoRollbackStartFailedReasons in start_failed. Any other
+// reason is not the image's: an operator's or the idle policy's stop, an
+// admission wait, a volume, area or lease problem, Docker or the VM backend
+// not usable.
 var autoRollbackReasons = []string{
 	"image_not_delivered", "image_pull_failed", "image_load_failed", "image_ref_invalid", "image_not_allowed",
 	"image_digest_required", "not_found", "rootfs_prepare_failed",
 	"start_timeout", "exited", "oom_killed", "no_port",
+}
+
+// autoRollbackStartFailedReasons count against the new version only while
+// the container is in start_failed: the start call itself failed. On
+// Docker a start the daemon refuses (an entrypoint missing from the image,
+// an image of another architecture) is docker_error; the VM backend's
+// start failure, a guest refusing the image's start config included, is
+// start_failed. In any other state the same reasons are the backend's, not
+// the image's.
+var autoRollbackStartFailedReasons = []string{"docker_error", "start_failed"}
+
+// autoRollbackReason reports whether a reported container state with reason
+// counts against the new version.
+func autoRollbackReason(state, reason string) bool {
+	return slices.Contains(autoRollbackReasons, reason) ||
+		(state == "start_failed" && slices.Contains(autoRollbackStartFailedReasons, reason))
 }
 
 // autoSwitchStartedStates are the reported states of a container that show
@@ -840,7 +857,7 @@ func (s *Service) autoSwitchFirstStart(sw routing.WorkloadImageSwitch, r autoSwi
 // fresh (received at or after the switch sent the new spec). It shows the
 // container in start_failed, crashed or backoff, its since no earlier than
 // the switch sent the new spec and its reason a start or image reason
-// (autoRollbackReasons), or one of its instances of the new image
+// (autoRollbackReason), or one of its instances of the new image
 // (autoSwitchReport.instances) in start_failed or crashed: for an agent
 // definition only the instance of a session created since the switch, so an
 // instance that crashed before it, and stays crashed while its stop runs,
@@ -861,7 +878,7 @@ func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadConta
 	if !r.fresh || st == nil || (st.RunningImage != sw.ToImage && (r.needTarget || st.RunningImage != "")) {
 		return "", false, nil
 	}
-	if slices.Contains(autoRollbackStates, st.State) && slices.Contains(autoRollbackReasons, st.Reason) &&
+	if slices.Contains(autoRollbackStates, st.State) && autoRollbackReason(st.State, st.Reason) &&
 		(st.Since.IsZero() || !st.Since.Before(r.sent)) {
 		return st.State, true, nil
 	}

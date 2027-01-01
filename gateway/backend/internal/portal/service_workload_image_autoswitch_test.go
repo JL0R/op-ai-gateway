@@ -1082,6 +1082,31 @@ func TestAutoRollbackCountsOnlyTheNewImage(t *testing.T) {
 			x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
 		})
 	}
+	// A failed start call counts with the backend's reason, but only in
+	// start_failed (fix wave re-review N2): Docker's docker_error for a
+	// start the daemon refuses, the VM backend's start_failed.
+	for _, tc := range []struct {
+		state, reason string
+		rolled        bool
+	}{
+		{"start_failed", "docker_error", true},
+		{"start_failed", "start_failed", true},
+		{"crashed", "docker_error", false},
+		{"backoff", "start_failed", false},
+	} {
+		t.Run(tc.state+" "+tc.reason, func(t *testing.T) {
+			x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+			at := x.e.now.Add(30 * time.Second)
+			x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: tc.state, Reason: tc.reason, Since: at, RunningImage: testImageRef("9")})
+			x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+			x.rollbackPass(t, x.e.now.Add(time.Minute))
+			want := routing.WorkloadImageSwitchApplied
+			if tc.rolled {
+				want = routing.WorkloadImageSwitchRolledBack
+			}
+			x.wantSwitchState(t, sw.ID, want)
+		})
+	}
 	t.Run("generic instances before the confirmation", func(t *testing.T) {
 		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeMcp)
 		at := x.e.now.Add(30 * time.Second)
