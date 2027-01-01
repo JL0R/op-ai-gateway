@@ -731,6 +731,11 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		return err
 	}
 	doc.Containers = append(doc.Containers, e)
+	// The image keys of a feature agent, for the definitions after the write.
+	after := slices.DeleteFunc(slices.Clone(defs), func(c routing.WorkloadContainer) bool { return c.ID == next.ID })
+	if err := s.addWorkloadImageKeys(ctx, serverID, append(after, next), &doc); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -784,6 +789,11 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 		return AgentWorkloadDocumentDTO{}, err
 	}
 	if !docker && !vm {
+		// No containers run, but a feature agent still keeps what is
+		// delivered and pinned (addWorkloadImageKeys).
+		if err := s.addWorkloadImageKeys(ctx, serverID, nil, &doc); err != nil {
+			return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
+		}
 		doc.ETag = agentWorkloadDocumentETag(doc)
 		return doc, nil
 	}
@@ -811,7 +821,7 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 		}
 		doc.Containers = append(doc.Containers, entry)
 	}
-	if err := s.addWorkloadImageKeys(ctx, serverID, &doc); err != nil {
+	if err := s.addWorkloadImageKeys(ctx, serverID, defs, &doc); err != nil {
 		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
 	}
 	doc.ETag = agentWorkloadDocumentETag(doc)

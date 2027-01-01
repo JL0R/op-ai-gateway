@@ -621,6 +621,16 @@ func TestParseWorkloadCapsImages(t *testing.T) {
 	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true}}`)); !ok || caps.Images != nil {
 		t.Fatalf("no images: %+v ok=%v", caps, ok)
 	}
+	// A wrong-typed field of the block loses only itself.
+	entry := `{"image":"` + ref("a") + `","state":"present"}`
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"images":{"store":5,"verdicts":{},"entries":[` + entry + `]}}`)); !ok || caps.Images == nil ||
+		len(caps.Images.Entries) != 1 || len(caps.Images.Verdicts) != 0 || caps.Images.Store != "" {
+		t.Fatalf("wrong-typed store and verdicts: %+v ok=%v", caps.Images, ok)
+	}
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"images":{"store":"classic","entries":"nope","verdicts":[{"name":"agent-codex","allowed":true}]}}`)); !ok || caps.Images == nil ||
+		len(caps.Images.Entries) != 0 || !caps.Images.Verdicts["agent-codex"] || caps.Images.Store != "classic" {
+		t.Fatalf("wrong-typed entries: %+v ok=%v", caps.Images, ok)
+	}
 	// An overlong or non-printable running image loses only itself.
 	long := strings.Repeat("x", 300)
 	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"containers":[{"id":"c1","state":"running","running_image":"` + long + `"}]}`)); !ok || len(caps.Containers) != 1 || caps.Containers[0].RunningImage != "" {

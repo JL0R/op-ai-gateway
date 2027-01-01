@@ -119,10 +119,12 @@ var workloadImageCodePattern = regexp.MustCompile(`^[a-z]{1,16}\.[a-z_]{1,64}$`)
 // per sample.
 const maxWorkloadImageEntries = 256
 
+// workloadImagesWire is the images block, each field decoded on its own
+// (parseWorkloadImages), so a wrong-typed one loses only itself.
 type workloadImagesWire struct {
-	Entries  []json.RawMessage `json:"entries"`
-	Verdicts []json.RawMessage `json:"verdicts"`
-	Store    string            `json:"store"`
+	Entries  json.RawMessage `json:"entries"`
+	Verdicts json.RawMessage `json:"verdicts"`
+	Store    json.RawMessage `json:"store"`
 }
 
 type workloadImageEntryWire struct {
@@ -141,19 +143,24 @@ type workloadImageVerdictWire struct {
 // whose state is unknown or whose image repeats is dropped alone, and so is
 // a verdict whose name is not an image name (routing.ValidImageName) or
 // repeats; a malformed code loses only itself, an unknown store reads as
-// none. At most maxWorkloadImageEntries of each are kept. A block that is
-// not an object is none.
+// none, and a wrong-typed entries, verdicts or store reads as empty. At
+// most maxWorkloadImageEntries of each are kept. A block that is not an
+// object is none.
 func parseWorkloadImages(raw json.RawMessage) *WorkloadImageReport {
 	var w workloadImagesWire
 	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &w) != nil {
 		return nil
 	}
 	out := &WorkloadImageReport{Entries: []WorkloadImageEntry{}, Verdicts: map[string]bool{}}
-	if slices.Contains(workloadImageStores, w.Store) {
-		out.Store = w.Store
+	var store string
+	if json.Unmarshal(w.Store, &store) == nil && slices.Contains(workloadImageStores, store) {
+		out.Store = store
 	}
+	var entries, verdicts []json.RawMessage
+	_ = json.Unmarshal(w.Entries, &entries)   // wrong-typed: no entries
+	_ = json.Unmarshal(w.Verdicts, &verdicts) // wrong-typed: no verdicts
 	seen := map[string]bool{}
-	for _, item := range w.Entries {
+	for _, item := range entries {
 		var e workloadImageEntryWire
 		if len(out.Entries) >= maxWorkloadImageEntries || json.Unmarshal(item, &e) != nil || seen[e.Image] ||
 			!slices.Contains(workloadImageStates, e.State) {
@@ -168,7 +175,7 @@ func parseWorkloadImages(raw json.RawMessage) *WorkloadImageReport {
 		}
 		out.Entries = append(out.Entries, WorkloadImageEntry(e))
 	}
-	for _, item := range w.Verdicts {
+	for _, item := range verdicts {
 		var v workloadImageVerdictWire
 		if len(out.Verdicts) >= maxWorkloadImageEntries || json.Unmarshal(item, &v) != nil || !routing.ValidImageName(v.Name) {
 			continue
@@ -323,10 +330,8 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 		len(w.ImageDigest) > maxWorkloadContainerRefLen || len(w.DockerID) > maxWorkloadContainerRefLen {
 		return WorkloadContainerStatus{}, false
 	}
-	for _, r := range w.ID + w.ImageDigest + w.DockerID {
-		if !unicode.IsPrint(r) {
-			return WorkloadContainerStatus{}, false
-		}
+	if !printable(w.ID + w.ImageDigest + w.DockerID) {
+		return WorkloadContainerStatus{}, false
 	}
 	var since time.Time
 	if w.Since != "" {
@@ -414,10 +419,8 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 		if utf8.RuneCountInString(k.Version) > maxWorkloadVersionLen {
 			return nil, false
 		}
-		for _, r := range k.Version {
-			if !unicode.IsPrint(r) {
-				return nil, false
-			}
+		if !printable(k.Version) {
+			return nil, false
 		}
 	}
 	return &c, true
