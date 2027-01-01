@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Box,
   Button,
@@ -19,9 +19,11 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import UploadIcon from '@mui/icons-material/Upload';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import type {
+  WorkloadContainer,
   WorkloadImage,
   WorkloadImageDetail,
   WorkloadImageServer,
+  WorkloadImageSwitchRef,
   WorkloadImageVersion,
 } from '../api';
 import type { MessageKey, PortalApi, Translation } from './shared/types';
@@ -39,13 +41,32 @@ import {
   type WorkloadImageRolloutApi,
 } from './WorkloadImageRolloutDialog';
 import {
+  WorkloadImageSwitchDialog,
+  type WorkloadImageSwitchApi,
+} from './WorkloadImageSwitchDialog';
+import {
   WorkloadImageUploadDialog,
   type WorkloadImageUploadDialogProps,
 } from './WorkloadImageUploadDialog';
 
-export type WorkloadImagesApi = Pick<PortalApi, 'listWorkloadImages' | 'getWorkloadImage'> &
+export type WorkloadImagesApi = Pick<
+  PortalApi,
+  'listWorkloadImages' | 'getWorkloadImage' | 'listWorkloadContainers'
+> &
   WorkloadImageUploadDialogProps['api'] &
-  WorkloadImageRolloutApi;
+  WorkloadImageRolloutApi &
+  WorkloadImageSwitchApi;
+
+// What the switch dialog of the detail panel is open for.
+type SwitchTarget =
+  | { kind: 'switch'; definitionId: string; toVersion: string }
+  | { kind: 'rollback'; definitionId: string; ref: WorkloadImageSwitchRef };
+
+// Image fields of a container definition by id, for the used-by rows.
+type DefinitionImages = Map<
+  string,
+  Pick<WorkloadContainer, 'image_auto_update' | 'latest_applied_switch'>
+>;
 
 // The first 12 hex digits of an index digest (sha256:<hex>); '' when none.
 export function shortIndexDigest(digest: string): string {
@@ -182,13 +203,21 @@ function originLabel(t: Translation, origin: string): string {
 function VersionCard({
   t,
   version,
+  latestVersion,
+  definitions,
   onCopy,
   onRollout,
+  onSwitch,
+  onRollback,
 }: Readonly<{
   t: Translation;
   version: WorkloadImageVersion;
+  latestVersion: string;
+  definitions: DefinitionImages;
   onCopy: (reference: string) => void;
   onRollout: (version: string) => void;
+  onSwitch: (definitionId: string) => void;
+  onRollback: (definitionId: string, ref: WorkloadImageSwitchRef) => void;
 }>) {
   const { image } = version;
   const hasMeta = version.reference !== '';
@@ -275,11 +304,45 @@ function VersionCard({
         {version.used_by.length === 0 ? (
           <Typography variant="body2">{t.workloadImageNotUsed}</Typography>
         ) : (
-          version.used_by.map((u) => (
-            <Typography key={u.container_id} variant="body2">
-              {`${u.name} (${u.server_name})`}
-            </Typography>
-          ))
+          version.used_by.map((u) => {
+            const def = definitions.get(u.container_id);
+            const last = def?.latest_applied_switch;
+            return (
+              <Stack
+                key={u.container_id}
+                direction="row"
+                spacing={1}
+                sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+              >
+                <Typography variant="body2">{`${u.name} (${u.server_name})`}</Typography>
+                {def && (
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    label={
+                      def.image_auto_update
+                        ? t.workloadImageAutoUpdateOn
+                        : t.workloadImageAutoUpdateOff
+                    }
+                  />
+                )}
+                {version.version !== latestVersion && (
+                  <Button size="small" type="button" onClick={() => onSwitch(u.container_id)}>
+                    {t.workloadImageSwitchAction}
+                  </Button>
+                )}
+                {last && (
+                  <Button
+                    size="small"
+                    type="button"
+                    onClick={() => onRollback(u.container_id, last)}
+                  >
+                    {t.workloadImageRollbackAction}
+                  </Button>
+                )}
+              </Stack>
+            );
+          })
         )}
       </Box>
     </Box>
@@ -294,6 +357,8 @@ function ImageDetail({
 }: Readonly<{ t: Translation; api: WorkloadImagesApi; name: string; onBack: () => void }>) {
   const { showSuccess, showError } = useToast();
   const [rolloutVersion, setRolloutVersion] = useState<string | null>(null);
+  const [switchTarget, setSwitchTarget] = useState<SwitchTarget | null>(null);
+  const [definitions, setDefinitions] = useState<DefinitionImages>(new Map());
   const { data, error, reload } = useResource<WorkloadImageDetail>(
     () => api.getWorkloadImage(name),
     [api, name, t],
@@ -303,6 +368,20 @@ function ImageDetail({
     if (error) showError(error);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [error]);
+
+  // The auto-update state and latest applied switch of the definitions the
+  // used-by rows name; a caller that cannot list them just sees no such state.
+  const loadDefinitions = useCallback(async () => {
+    try {
+      const list = await api.listWorkloadContainers();
+      setDefinitions(new Map(list.map((c) => [c.id, c])));
+    } catch {
+      // The rows stay without the state.
+    }
+  }, [api]);
+  useEffect(() => {
+    void loadDefinitions();
+  }, [loadDefinitions]);
 
   async function copy(reference: string) {
     try {
@@ -332,10 +411,34 @@ function ImageDetail({
           key={v.version}
           t={t}
           version={v}
+          latestVersion={data.latest_version}
+          definitions={definitions}
           onCopy={(r) => void copy(r)}
           onRollout={setRolloutVersion}
+          onSwitch={(definitionId) =>
+            setSwitchTarget({ kind: 'switch', definitionId, toVersion: data.latest_version })
+          }
+          onRollback={(definitionId, ref) =>
+            setSwitchTarget({ kind: 'rollback', definitionId, ref })
+          }
         />
       ))}
+      {switchTarget && (
+        <WorkloadImageSwitchDialog
+          open
+          onClose={() => setSwitchTarget(null)}
+          onDone={() => {
+            void reload();
+            void loadDefinitions();
+          }}
+          t={t}
+          api={api}
+          name={name}
+          toVersion={switchTarget.kind === 'switch' ? switchTarget.toVersion : ''}
+          definitionIds={[switchTarget.definitionId]}
+          rollback={switchTarget.kind === 'rollback' ? switchTarget.ref : undefined}
+        />
+      )}
       {rolloutVersion !== null && (
         <WorkloadImageRolloutDialog
           open

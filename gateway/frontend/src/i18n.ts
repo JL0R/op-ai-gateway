@@ -1055,6 +1055,59 @@ const de = {
   workloadImageStatePreparing: 'Wird vorbereitet',
   workloadImageStateReady: 'Bereit',
   workloadImageStateFailed: 'Fehlgeschlagen',
+  workloadImagePickerTitle: 'Image aus dem Katalog',
+  workloadImagePickerNone: 'Eigene Referenz eingeben',
+  workloadImagePickerImage: 'Katalog-Image',
+  workloadImagePickerVersion: 'Version',
+  workloadImagePickerLatest: (version: string) => `${version} (neueste)`,
+  workloadImagePickerHelp:
+    'Wähle ein Image und eine Version aus dem Katalog; die Referenz unten wird entsprechend gesetzt. Du kannst sie weiterhin selbst eintragen.',
+  workloadImageAutoUpdateLabel: 'Automatisch auf neue Versionen wechseln',
+  workloadImageAutoUpdateHelp:
+    'Wechselt die Definition auf die neueste Katalog-Version, sobald sie auf dem Server bereit ist und keine Sitzung oder Instanz mehr läuft.',
+  workloadImageAutoUpdateOn: 'Automatische Updates an',
+  workloadImageAutoUpdateOff: 'Automatische Updates aus',
+  workloadImageNewVersionBadge: (latest: string) => `Neue Version ${latest}`,
+  workloadImageNewVersionHint: (current: string, latest: string) => `${current} → ${latest}`,
+  workloadImageNewVersionNotReady: 'Wird zuerst auf den Server kopiert.',
+  workloadImageSwitchAction: 'Wechseln',
+  workloadImageMoveAction: (name: string) => `Auf das Katalog-Image ${name} umstellen`,
+  workloadImageMoveHelp: (latest: string) =>
+    `Dieses Registry-Image gibt es im Katalog; die Definition wechselt auf Version ${latest}.`,
+  workloadImageSwitchTitle: (name: string) => `${name}: Version wechseln`,
+  workloadImageSwitchIntro:
+    'Die Vorschau zeigt je Definition, was der Wechsel bewirkt. Laufende Arbeit beendet ein Wechsel nicht; er wartet, bis die Definition frei ist.',
+  workloadImageSwitchColDefinition: 'Definition',
+  workloadImageSwitchColServer: 'Server',
+  workloadImageSwitchColChange: 'Wechsel',
+  workloadImageSwitchColStatus: 'Status',
+  workloadImageSwitchUnknownVersion: 'Registry-Referenz',
+  workloadImageSwitchReady: 'Bereit',
+  workloadImageSwitchWaitsCopy: 'Wartet auf die Kopie',
+  workloadImageSwitchLive: (sessions: number, instances: number) =>
+    `Laufende Arbeit: ${sessions} Sitzung(en), ${instances} Instanz(en)`,
+  workloadImageSwitchNoLive: 'Keine laufende Arbeit',
+  workloadImageSwitchNothing: 'Keine Definition kann diese Version annehmen.',
+  workloadImageSwitchConfirm: 'Wechseln',
+  workloadImageSwitchClose: 'Schließen',
+  workloadImageSwitchStateApplied: 'Angewendet',
+  workloadImageSwitchStateQueued: 'Eingeplant, wartet auf die Kopie',
+  workloadImageSwitchStateWaitingIdle: 'Wartet, bis keine Sitzung oder Instanz mehr läuft',
+  workloadImageSwitchStateFailed: 'Fehlgeschlagen',
+  workloadImageSwitchStateRolledBack: 'Zurückgerollt',
+  workloadImageSwitchStateSuperseded: 'Durch einen neueren Wechsel ersetzt',
+  workloadImageSwitchStateCancelled: 'Abgebrochen',
+  workloadImageSwitchForce: 'Jetzt wechseln',
+  workloadImageSwitchForceHint:
+    'Beendet die laufenden Sitzungen und Instanzen der Definition sofort.',
+  workloadImageSwitchDone: (n: number) =>
+    n === 1 ? 'Ein Wechsel ist erfasst.' : `${n} Wechsel sind erfasst.`,
+  workloadImageSwitchNoneRecorded: 'Es wurde kein Wechsel erfasst.',
+  workloadImageRollbackAction: 'Zurückrollen',
+  workloadImageRollbackTitle: 'Wechsel zurückrollen',
+  workloadImageRollbackIntro: (from: string, to: string) =>
+    `Die Definition geht von ${to} zurück auf ${from}.`,
+  workloadImageRollbackConfirm: 'Zurückrollen',
   systemWorkloadImagesRetentionLabel: 'Aufbewahrte Image-Versionen',
   systemWorkloadImagesRetentionHelp:
     'Wie viele fertige Versionen jedes Workload-Images der Storage-Server behält; ältere, ungenutzte Versionen werden entfernt. 1 bis 100, Standard 3.',
@@ -1072,6 +1125,14 @@ const de = {
     'Die Auswahl der Workload-Server ist ungültig. Wähle einen bis 32 Server aus und versuche es erneut.',
   errorWorkloadImageNotFound:
     'Dieses Image gibt es nicht oder du darfst keine Version davon sehen.',
+  errorWorkloadImageSwitchInvalid:
+    'Die Auswahl für den Wechsel ist ungültig. Wähle eine bis 64 Definitionen und eine vorhandene Version.',
+  errorWorkloadImageSwitchNotFound: 'Diesen Wechsel gibt es nicht oder du darfst ihn nicht sehen.',
+  errorWorkloadImageSwitchNotWaiting:
+    'Der Wechsel wartet nicht mehr auf eine freie Definition. Lade die Ansicht neu.',
+  errorWorkloadImageRollbackNotLatest:
+    'Nur der letzte angewendete Wechsel einer Definition, der noch gilt, lässt sich zurückrollen.',
+  errorImageNotReadyOnServer: 'Das Image liegt noch nicht auf dem Workload-Server',
   errorWorkloadImageRequestFailed:
     'Die Workload-Images konnten nicht geladen werden. Versuche es erneut.',
   errorContainerImageReferenceInvalid:
@@ -8252,6 +8313,58 @@ const en: PortalMessages = {
   workloadImageStatePreparing: 'Preparing',
   workloadImageStateReady: 'Ready',
   workloadImageStateFailed: 'Failed',
+  workloadImagePickerTitle: 'Image from the catalog',
+  workloadImagePickerNone: 'Enter your own reference',
+  workloadImagePickerImage: 'Catalog image',
+  workloadImagePickerVersion: 'Version',
+  workloadImagePickerLatest: (version: string) => `${version} (latest)`,
+  workloadImagePickerHelp:
+    'Pick an image and a version from the catalog; the reference below is set accordingly. You can still type one yourself.',
+  workloadImageAutoUpdateLabel: 'Switch to new versions automatically',
+  workloadImageAutoUpdateHelp:
+    'Moves the definition to the latest catalog version once it is ready on the server and no session or instance is running.',
+  workloadImageAutoUpdateOn: 'Auto-update on',
+  workloadImageAutoUpdateOff: 'Auto-update off',
+  workloadImageNewVersionBadge: (latest: string) => `New version ${latest}`,
+  workloadImageNewVersionHint: (current: string, latest: string) => `${current} → ${latest}`,
+  workloadImageNewVersionNotReady: 'Copied to the server first.',
+  workloadImageSwitchAction: 'Switch',
+  workloadImageMoveAction: (name: string) => `Move to the catalog image ${name}`,
+  workloadImageMoveHelp: (latest: string) =>
+    `The catalog has this registry image; the definition moves to version ${latest}.`,
+  workloadImageSwitchTitle: (name: string) => `${name}: switch version`,
+  workloadImageSwitchIntro:
+    'The preview shows per definition what the switch does. A switch does not end running work; it waits until the definition is idle.',
+  workloadImageSwitchColDefinition: 'Definition',
+  workloadImageSwitchColServer: 'Server',
+  workloadImageSwitchColChange: 'Switch',
+  workloadImageSwitchColStatus: 'Status',
+  workloadImageSwitchUnknownVersion: 'registry reference',
+  workloadImageSwitchReady: 'Ready',
+  workloadImageSwitchWaitsCopy: 'Waits for the copy',
+  workloadImageSwitchLive: (sessions: number, instances: number) =>
+    `Live work: ${sessions} session(s), ${instances} instance(s)`,
+  workloadImageSwitchNoLive: 'No live work',
+  workloadImageSwitchNothing: 'No definition can take this version.',
+  workloadImageSwitchConfirm: 'Switch',
+  workloadImageSwitchClose: 'Close',
+  workloadImageSwitchStateApplied: 'Applied',
+  workloadImageSwitchStateQueued: 'Queued, waits for the copy',
+  workloadImageSwitchStateWaitingIdle: 'Waits until no session or instance is running',
+  workloadImageSwitchStateFailed: 'Failed',
+  workloadImageSwitchStateRolledBack: 'Rolled back',
+  workloadImageSwitchStateSuperseded: 'Replaced by a newer switch',
+  workloadImageSwitchStateCancelled: 'Cancelled',
+  workloadImageSwitchForce: 'Switch now',
+  workloadImageSwitchForceHint: "Ends the definition's live sessions and instances at once.",
+  workloadImageSwitchDone: (n: number) =>
+    n === 1 ? 'One switch is recorded.' : `${n} switches are recorded.`,
+  workloadImageSwitchNoneRecorded: 'No switch was recorded.',
+  workloadImageRollbackAction: 'Roll back',
+  workloadImageRollbackTitle: 'Roll back the switch',
+  workloadImageRollbackIntro: (from: string, to: string) =>
+    `The definition goes back from ${to} to ${from}.`,
+  workloadImageRollbackConfirm: 'Roll back',
   systemWorkloadImagesRetentionLabel: 'Image versions kept',
   systemWorkloadImagesRetentionHelp:
     'How many ready versions of each workload image a storage server keeps; older versions that nothing uses are removed. 1 to 100, default 3.',
@@ -8267,6 +8380,14 @@ const en: PortalMessages = {
   errorWorkloadImageRolloutInvalid:
     'The selection of workload servers is not valid. Choose one to 32 servers and try again.',
   errorWorkloadImageNotFound: 'This image does not exist, or you may not see any version of it.',
+  errorWorkloadImageSwitchInvalid:
+    'The selection for the switch is not valid. Choose one to 64 definitions and an existing version.',
+  errorWorkloadImageSwitchNotFound: 'This switch does not exist, or you may not see it.',
+  errorWorkloadImageSwitchNotWaiting:
+    'The switch is no longer waiting for an idle definition. Reload the view.',
+  errorWorkloadImageRollbackNotLatest:
+    "Only a definition's latest applied switch that is still in effect can be rolled back.",
+  errorImageNotReadyOnServer: 'The image is not on the workload server yet',
   errorWorkloadImageRequestFailed: 'The workload images could not be loaded. Try again.',
   errorContainerImageReferenceInvalid:
     'The image reference is not valid. For an image from a storage server, copy the reference unchanged from the Workload images view.',

@@ -15,6 +15,11 @@ import type { PortalApi, Translation } from './shared/types';
 import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
+import {
+  WorkloadImageEditorSection,
+  useWorkloadImageChoices,
+  type WorkloadImageEditorApi,
+} from './WorkloadImageEditorSection';
 import { vmVcpus } from './shared/workloadContainerLabels';
 import {
   WorkloadContainerSecrets,
@@ -44,7 +49,8 @@ export type WorkloadContainerEditorApi = Pick<
   | 'createWorkloadContainer'
   | 'updateWorkloadContainer'
   | 'setWorkloadContainerSecrets'
->;
+> &
+  WorkloadImageEditorApi;
 
 // The create defaults; the backend fills 0 timeouts with the same values.
 const DEFAULT_MEMORY_MB = 512;
@@ -87,6 +93,7 @@ export function WorkloadContainerEditor({
   onCreated,
   onDone,
   onCancel,
+  onSwitched,
 }: Readonly<{
   t: Translation;
   api: WorkloadContainerEditorApi;
@@ -95,6 +102,8 @@ export function WorkloadContainerEditor({
   onCreated?: (created: WorkloadContainer) => void;
   onDone: () => void;
   onCancel: () => void;
+  // An image switch was recorded from the form: the saved definition changed.
+  onSwitched?: () => void;
 }>) {
   const [savedId, setSavedId] = useState(container?.id ?? '');
   const [servers, setServers] = useState<PortalServer[] | null>(null);
@@ -102,6 +111,8 @@ export function WorkloadContainerEditor({
   const [name, setName] = useState(container?.name ?? '');
   const [serverId, setServerId] = useState(container?.server_id ?? '');
   const [image, setImage] = useState(container?.image ?? '');
+  const [autoUpdate, setAutoUpdate] = useState(container?.image_auto_update ?? false);
+  const choices = useWorkloadImageChoices(api);
   const [port, setPort] = useState(container?.port == null ? '' : String(container.port));
   const [healthPath, setHealthPath] = useState(container?.health_path ?? '');
   const [args, setArgs] = useState((container?.args ?? []).join('\n'));
@@ -192,6 +203,7 @@ export function WorkloadContainerEditor({
       workload_type: workloadType,
       idle_timeout_seconds: Number(idle),
       startup_timeout_seconds: Number(startup),
+      image_auto_update: autoUpdate,
     };
     // volumes: omitted keeps the stored ones, so a container that never had
     // any sends none; an emptied list ([]) removes them.
@@ -289,6 +301,20 @@ export function WorkloadContainerEditor({
         onChange={(e) => setImage(e.target.value)}
         helperText={t.workloadContainerImageHelp}
         required
+      />
+      <WorkloadImageEditorSection
+        t={t}
+        api={api}
+        idPrefix="workload-container"
+        choices={choices}
+        image={image}
+        onImageChange={setImage}
+        autoUpdate={autoUpdate}
+        onAutoUpdateChange={setAutoUpdate}
+        fields={container ?? undefined}
+        definitionId={container?.id ?? ''}
+        savedImage={container?.image ?? ''}
+        onSwitched={() => onSwitched?.()}
       />
       <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: { sm: '1fr 1fr' } }}>
         <SelectField

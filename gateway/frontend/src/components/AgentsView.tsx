@@ -26,6 +26,11 @@ import {
 import { AgentSessionsTable } from './AgentSessionsTable';
 import { AgentTemplateEditor, type AgentTemplateEditorApi } from './AgentTemplateEditor';
 import { AgentTemplateResourceGroupsSection } from './AgentTemplateResourceGroupsSection';
+import { WorkloadImageHintBadge } from './WorkloadImageEditorSection';
+import {
+  WorkloadImageSwitchDialog,
+  type WorkloadImageSwitchApi,
+} from './WorkloadImageSwitchDialog';
 
 export type AgentsApi = AgentTemplateEditorApi &
   Pick<
@@ -36,7 +41,8 @@ export type AgentsApi = AgentTemplateEditorApi &
     | 'stopAgentSession'
     | 'resourceGroups'
     | 'setAgentTemplateResourceGroups'
-  >;
+  > &
+  WorkloadImageSwitchApi;
 
 type Mode = 'list' | 'create' | { edit: AgentTemplate };
 
@@ -84,6 +90,7 @@ export function AgentsView({
     setMode(next);
   };
   const [confirmingDelete, setConfirmingDelete] = useState<AgentTemplate | null>(null);
+  const [switching, setSwitching] = useState<AgentTemplate | null>(null);
   const editingId = typeof mode === 'object' ? mode.edit.id : '';
   const loadSessions = useCallback(
     () => api.managedAgentSessions().then((all) => all.filter((s) => s.template_id === editingId)),
@@ -117,6 +124,16 @@ export function AgentsView({
       label: t.workloadContainerServerLabel,
       value: (r) => r.container?.server_name ?? '',
       filter: 'enum',
+    },
+    {
+      id: 'image',
+      label: t.workloadContainerImageLabel,
+      value: (r) => r.container?.image ?? '',
+      sortable: false,
+      render: (r) =>
+        r.container ? (
+          <WorkloadImageHintBadge t={t} fields={r.container} onSwitch={() => setSwitching(r)} />
+        ) : null,
     },
     {
       id: 'state',
@@ -229,6 +246,7 @@ export function AgentsView({
               backToList();
             }}
             onCancel={backToList}
+            onSwitched={backToList}
           />
         </Panel>
         {/* Only a saved template has resource-group links and sessions. */}
@@ -306,6 +324,18 @@ export function AgentsView({
           onCancel={() => setConfirmingDelete(null)}
         />
       </Panel>
+      {switching?.container?.image_update && (
+        <WorkloadImageSwitchDialog
+          open
+          onClose={() => setSwitching(null)}
+          onDone={() => load.reload()}
+          t={t}
+          api={api}
+          name={switching.container.image_update.name}
+          toVersion={switching.container.image_update.latest_version}
+          definitionIds={[switching.container_id]}
+        />
+      )}
     </>
   );
 }

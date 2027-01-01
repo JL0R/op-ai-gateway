@@ -108,7 +108,22 @@ const DETAIL: WorkloadImageDetail = {
       },
       created_at: '2026-12-01T09:00:00Z',
       storage: [{ server_id: 's1', server_name: 'Store One', package_id: 'p0', state: 'failed' }],
-      used_by: [],
+      used_by: [
+        {
+          container_id: 'c2',
+          name: 'Backend',
+          workload_type: 'generic',
+          server_id: 'w1',
+          server_name: 'Docker host',
+        },
+        {
+          container_id: 'c3',
+          name: 'Worker job',
+          workload_type: 'generic',
+          server_id: 'w1',
+          server_name: 'Docker host',
+        },
+      ],
       servers: [
         {
           server_id: 'w1',
@@ -139,6 +154,55 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
       listStorageJobs: vi.fn(async () => []),
       listWorkloadServers: vi.fn(async () => ({ data: [] })),
       rolloutWorkloadImage: vi.fn(async () => []),
+      listWorkloadContainers: vi.fn(async () => [
+        { id: 'c2', image_auto_update: false },
+        {
+          id: 'c3',
+          image_auto_update: true,
+          latest_applied_switch: {
+            id: 'sw9',
+            mode: 'auto',
+            from_version: '20261101-0900',
+            to_version: '20261201-0900',
+            from_image: 'a',
+            to_image: 'b',
+          },
+        },
+      ]),
+      previewWorkloadImageSwitch: vi.fn(async () => [
+        {
+          definition_id: 'c2',
+          definition_name: 'Backend',
+          server_id: 'w1',
+          server_name: 'Docker host',
+          from_image: 'a',
+          from_version: '20261201-0900',
+          to_image: 'b',
+          to_version: '20261230-1000',
+          ready_on_server: true,
+          live_sessions: 0,
+          live_instances: 0,
+        },
+      ]),
+      applyWorkloadImageSwitch: vi.fn(async () => []),
+      rollbackWorkloadImageSwitch: vi.fn(async () => ({
+        id: 'sw10',
+        container_id: 'c3',
+        server_id: 'w1',
+        image_name: 'web-app',
+        from_image: 'b',
+        from_version: '20261201-0900',
+        to_image: 'a',
+        to_version: '20261101-0900',
+        mode: 'rollback',
+        state: 'applied',
+        initiated_by: 'u',
+        error_code: '',
+        created_at: '',
+        updated_at: '',
+        applied_at: null,
+      })),
+      forceWorkloadImageSwitch: vi.fn(),
     } as unknown as WorkloadImagesApi;
     render(
       <ToastProvider>
@@ -187,6 +251,39 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     expect(within(articles[1]).getByText(t.workloadImageVersionPending)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: t.workloadImagesBack }));
     expect(screen.queryByText(t.workloadImageDetailTitle('web-app'))).not.toBeInTheDocument();
+  });
+
+  it('switches a used-by definition to the latest version and shows its auto-update state', async () => {
+    const api = renderView() as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const older = await screen.findByRole('article', { name: '20261201-0900' });
+    const newest = await screen.findByRole('article', { name: '20261230-1000' });
+    // The definition already on the latest version has nothing to switch to.
+    expect(within(newest).queryByRole('button', { name: t.workloadImageSwitchAction })).toBeNull();
+    await waitFor(() =>
+      expect(within(older).getByText(t.workloadImageAutoUpdateOff)).toBeInTheDocument(),
+    );
+    expect(within(older).getByText(t.workloadImageAutoUpdateOn)).toBeInTheDocument();
+    fireEvent.click(within(older).getAllByRole('button', { name: t.workloadImageSwitchAction })[0]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c2'],
+        name: 'web-app',
+        to_version: '20261230-1000',
+      }),
+    );
+  });
+
+  it('rolls back the latest applied switch of a used-by definition', async () => {
+    const api = renderView() as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const older = await screen.findByRole('article', { name: '20261201-0900' });
+    fireEvent.click(
+      await within(older).findByRole('button', { name: t.workloadImageRollbackAction }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRollbackConfirm }));
+    await waitFor(() => expect(api.rollbackWorkloadImageSwitch).toHaveBeenCalledWith('sw9'));
   });
 
   it('shows the matrix with a state per version and server', async () => {

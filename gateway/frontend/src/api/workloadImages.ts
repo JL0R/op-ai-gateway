@@ -98,6 +98,109 @@ export interface WorkloadImageDetail {
   versions: WorkloadImageVersion[];
 }
 
+// One version the picker offers: its label, the reference an editor writes,
+// its build time and whether it is the latest (portal.WorkloadImageChoiceVersionDTO).
+export interface WorkloadImageChoiceVersion {
+  version: string;
+  reference: string;
+  built_at: string;
+  latest: boolean;
+}
+
+// An image of the picker with its ready versions, newest first.
+export interface WorkloadImageChoice {
+  name: string;
+  versions: WorkloadImageChoiceVersion[];
+}
+
+// The "new version available" hint of a definition on an older catalogued version.
+export interface WorkloadImageHint {
+  name: string;
+  current_version: string;
+  latest_version: string;
+  latest_reference: string;
+  ready_on_server: boolean;
+}
+
+// The "move to the catalog image" offer of a definition whose registry image
+// matches a catalog image.
+export interface WorkloadImageMove {
+  name: string;
+  latest_version: string;
+  latest_reference: string;
+}
+
+// The definition's latest applied image switch while still in effect: the one
+// a rollback reverses. Versions are empty for a reference the catalog does not know.
+export interface WorkloadImageSwitchRef {
+  id: string;
+  mode: string;
+  from_version?: string;
+  to_version?: string;
+  from_image: string;
+  to_image: string;
+  applied_at?: string;
+}
+
+// The image fields a container definition DTO and an agent template's container carry.
+export interface WorkloadImageFields {
+  // Always set by the gateway; optional here so a fixture may leave it out.
+  image_auto_update?: boolean;
+  image_update?: WorkloadImageHint;
+  image_move?: WorkloadImageMove;
+  latest_applied_switch?: WorkloadImageSwitchRef;
+}
+
+// POST .../workload-images/switches body (portal.ImageSwitchRequest); an empty
+// to_version means the latest.
+export interface ImageSwitchRequest {
+  definition_ids: string[];
+  name: string;
+  to_version: string;
+}
+
+// One definition of a switch preview. wait_reason (image.not_ready_on_server)
+// says the switch waits for the copy; refusal (image.no_platform,
+// image.not_allowed) says the server can never take the target.
+export interface ImageSwitchPreview {
+  definition_id: string;
+  definition_name: string;
+  server_id: string;
+  server_name: string;
+  from_image: string;
+  from_version: string;
+  to_image: string;
+  to_version: string;
+  ready_on_server: boolean;
+  wait_reason?: string;
+  live_sessions: number;
+  live_instances: number;
+  refusal?: string;
+}
+
+// The states of a recorded switch, typed wide on purpose (queued, waiting_idle,
+// applied, failed, rolled_back, superseded, cancelled).
+export interface WorkloadImageSwitch {
+  id: string;
+  container_id: string;
+  server_id: string;
+  image_name: string;
+  from_image: string;
+  from_version: string;
+  to_image: string;
+  to_version: string;
+  // manual, auto, rollback, move.
+  mode: string;
+  state: string;
+  initiated_by: string;
+  error_code: string;
+  created_at: string;
+  updated_at: string;
+  applied_at: string | null;
+}
+
+const switchesPath = '/api/portal/workload-images/switches';
+
 export function workloadImagesApi(fetcher: Fetcher) {
   return {
     listWorkloadImages: async (): Promise<WorkloadImage[]> => {
@@ -126,5 +229,44 @@ export function workloadImagesApi(fetcher: Fetcher) {
       );
       return res.data;
     },
+    // The images and ready versions the definition editors' picker offers,
+    // newest first (the route is beside the catalog, not under it).
+    listWorkloadImageChoices: async (): Promise<WorkloadImageChoice[]> => {
+      const res = await request<{ data: WorkloadImageChoice[] }>(
+        fetcher,
+        '/api/portal/workload-image-choices',
+      );
+      return res.data;
+    },
+    // The per-definition preview of a switch; nothing is written. 400
+    // workload_image.switch_invalid, 404 workload_image.not_found or container.not_found.
+    previewWorkloadImageSwitch: async (body: ImageSwitchRequest): Promise<ImageSwitchPreview[]> => {
+      const res = await request<{ data: ImageSwitchPreview[] }>(fetcher, switchesPath, {
+        method: 'POST',
+        body,
+      });
+      return res.data;
+    },
+    // The recorded switches (one per definition that was not refused).
+    applyWorkloadImageSwitch: async (body: ImageSwitchRequest): Promise<WorkloadImageSwitch[]> => {
+      const res = await request<{ data: WorkloadImageSwitch[] }>(
+        fetcher,
+        `${switchesPath}?confirm=1`,
+        { method: 'POST', body },
+      );
+      return res.data;
+    },
+    // Back to the image the switch left. 404 workload_image.switch_not_found,
+    // 409 workload_image.rollback_not_latest.
+    rollbackWorkloadImageSwitch: (id: string) =>
+      request<WorkloadImageSwitch>(fetcher, `${switchesPath}/${encodeURIComponent(id)}/rollback`, {
+        method: 'POST',
+      }),
+    // "Switch now" on a switch waiting for its definition to be idle: ends the
+    // live work. 404 workload_image.switch_not_found, 409 workload_image.switch_not_waiting.
+    forceWorkloadImageSwitch: (id: string) =>
+      request<WorkloadImageSwitch>(fetcher, `${switchesPath}/${encodeURIComponent(id)}/force`, {
+        method: 'POST',
+      }),
   };
 }

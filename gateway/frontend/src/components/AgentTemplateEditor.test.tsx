@@ -3,7 +3,12 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PortalApiError, type AgentTemplate, type AgentTemplateRequest } from '../api';
+import {
+  PortalApiError,
+  type AgentTemplate,
+  type AgentTemplateRequest,
+  type WorkloadImageChoice,
+} from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
 import { AgentTemplateEditor, agentSlugValid, containerSpecChanged } from './AgentTemplateEditor';
@@ -60,6 +65,8 @@ function makeTemplate(over: Partial<AgentTemplate> = {}): AgentTemplate {
   };
 }
 
+const CODEX_NEW = `op-images.invalid/agent-codex@sha256:${'d'.repeat(64)}`;
+
 const dockerServer = {
   id: 'srv_1',
   name: 'Docker host',
@@ -77,6 +84,7 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       update?: (id: string, b: Partial<AgentTemplateRequest>) => Promise<AgentTemplate>;
       agentServers?: { id: string; name: string; isolation_policy?: string }[];
       workloadServers?: unknown[];
+      choices?: WorkloadImageChoice[];
     } = {},
   ) {
     const api = {
@@ -84,6 +92,25 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       myAgentServers: vi.fn(
         async () => opts.agentServers ?? [{ id: 'srv_own', name: 'Own server' }],
       ),
+      listWorkloadImageChoices: vi.fn(async () => opts.choices ?? []),
+      previewWorkloadImageSwitch: vi.fn(async () => [
+        {
+          definition_id: 'ctr_1',
+          definition_name: 'Codex',
+          server_id: 'srv_1',
+          server_name: 'Docker host',
+          from_image: 'ghcr.io/x/codex@sha256:abc',
+          from_version: '',
+          to_image: CODEX_NEW,
+          to_version: '2.0',
+          ready_on_server: true,
+          live_sessions: 0,
+          live_instances: 0,
+        },
+      ]),
+      applyWorkloadImageSwitch: vi.fn(async () => []),
+      rollbackWorkloadImageSwitch: vi.fn(),
+      forceWorkloadImageSwitch: vi.fn(),
       createAgentTemplate: vi.fn(opts.create ?? (async () => makeTemplate())),
       updateAgentTemplate: vi.fn(opts.update ?? (async () => makeTemplate())),
     };
@@ -151,6 +178,7 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
       cpu_millis: null,
       startup_timeout_seconds: 120,
       isolation: 'container',
+      image_auto_update: false,
     });
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
   });
@@ -350,6 +378,69 @@ describe.each(['de', 'en'] as const)('AgentTemplateEditor [%s]', (locale) => {
     expect(await screen.findByTestId('agent-unsupported')).toHaveTextContent(
       t.agentTemplateUnsupported,
     );
+  });
+
+  it('saves image_auto_update', async () => {
+    const { api } = renderEditor(makeTemplate());
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateNameLabel}`));
+    fireEvent.click(screen.getByRole('checkbox', { name: t.workloadImageAutoUpdateLabel }));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.updateAgentTemplate.mock.calls[0][1]).toMatchObject({ image_auto_update: true });
+  });
+
+  it('offers move to the catalog image for a matching registry image', async () => {
+    const template = makeTemplate();
+    template.container = {
+      ...template.container!,
+      image_move: { name: 'agent-codex', latest_version: '2.0', latest_reference: CODEX_NEW },
+    };
+    const { api } = renderEditor(template);
+    fireEvent.click(
+      await screen.findByRole('button', { name: t.workloadImageMoveAction('agent-codex') }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['ctr_1'],
+        name: 'agent-codex',
+        to_version: '2.0',
+      }),
+    );
+  });
+
+  it('prefills the latest agent-codex with auto-update on for a new template', async () => {
+    const { api } = renderEditor(null, {
+      choices: [
+        {
+          name: 'agent-codex',
+          versions: [
+            {
+              version: '2.0',
+              reference: CODEX_NEW,
+              built_at: '2026-12-30T00:00:00Z',
+              latest: true,
+            },
+          ],
+        },
+      ],
+    });
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText(new RegExp(`^${t.workloadContainerImageLabel}`)) as HTMLInputElement)
+          .value,
+      ).toBe(CODEX_NEW),
+    );
+    expect(screen.getByRole('checkbox', { name: t.workloadImageAutoUpdateLabel })).toBeChecked();
+    await screen.findByLabelText(new RegExp(`^${t.agentTemplateSlugLabel}`));
+    type(t.agentTemplateSlugLabel, 'codex');
+    await choose(t.workloadContainerServerLabel, 'Docker host');
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.createAgentTemplate).toHaveBeenCalledTimes(1));
+    expect(api.createAgentTemplate.mock.calls[0][0]).toMatchObject({
+      image: CODEX_NEW,
+      image_auto_update: true,
+    });
   });
 });
 

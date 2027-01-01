@@ -10,6 +10,7 @@ import {
   type PortalServer,
   type WorkloadContainer,
   type WorkloadContainerRequest,
+  type WorkloadImageChoice,
 } from '../api';
 import { messages } from '../i18n';
 import { formatPortalError } from './shared/format';
@@ -26,6 +27,7 @@ afterEach(cleanup);
 
 const HEX = 'ab12cd34ef56' + '0'.repeat(52);
 const IMAGE = `ghcr.io/acme/web@sha256:${HEX}`;
+const NEW_REF = `op-images.invalid/web-app@sha256:${'c'.repeat(64)}`;
 
 function makeContainer(over: Partial<WorkloadContainer> = {}): WorkloadContainer {
   return {
@@ -93,6 +95,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       servers?: PortalServer[];
       create?: (body: WorkloadContainerRequest) => Promise<WorkloadContainer>;
       gatewayUrl?: string;
+      choices?: WorkloadImageChoice[];
       renderLogs?: (c: WorkloadContainer, onClose: () => void) => ReactNode;
     } = {},
   ) {
@@ -136,6 +139,25 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
         last_24h_cost_eur: 0,
         last_30d_cost_eur: 0,
       })),
+      listWorkloadImageChoices: vi.fn(async () => opts.choices ?? []),
+      previewWorkloadImageSwitch: vi.fn(async () => [
+        {
+          definition_id: 'c1',
+          definition_name: 'Web',
+          server_id: 'srv-d',
+          server_name: 'Docker host',
+          from_image: IMAGE,
+          from_version: '1.0',
+          to_image: NEW_REF,
+          to_version: '2.0',
+          ready_on_server: true,
+          live_sessions: 0,
+          live_instances: 0,
+        },
+      ]),
+      applyWorkloadImageSwitch: vi.fn(async () => []),
+      rollbackWorkloadImageSwitch: vi.fn(),
+      forceWorkloadImageSwitch: vi.fn(),
       connectBinaries: vi.fn(async () => {
         if (opts.gatewayUrl === undefined) throw new Error('unavailable');
         return {
@@ -230,6 +252,7 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
       isolation: 'container',
       idle_timeout_seconds: 600,
       startup_timeout_seconds: 120,
+      image_auto_update: false,
     });
     expect('registry_auth' in body).toBe(false);
     await waitFor(() =>
@@ -946,5 +969,105 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     fireEvent.click(await screen.findByRole('button', { name: t.workloadContainerCreate }));
     expect(await screen.findByText(t.workloadContainerNoDockerServers)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: t.save })).toBeDisabled();
+  });
+
+  it('shows the new version badge only when auto-update is off', async () => {
+    const hint = {
+      name: 'web-app',
+      current_version: '1.0',
+      latest_version: '2.0',
+      latest_reference: NEW_REF,
+      ready_on_server: true,
+    };
+    renderView([
+      makeContainer({
+        id: 'c1',
+        name: 'Manual',
+        slug: 'manual',
+        image_auto_update: false,
+        image_update: hint,
+      }),
+      makeContainer({
+        id: 'c2',
+        name: 'Auto',
+        slug: 'auto',
+        image_auto_update: true,
+        image_update: hint,
+      }),
+    ]);
+    await screen.findByText('Manual');
+    expect(screen.getAllByText(t.workloadImageNewVersionBadge('2.0'))).toHaveLength(1);
+  });
+
+  it('switches from the badge through the preview dialog', async () => {
+    const api = renderView([
+      makeContainer({
+        id: 'c1',
+        image_auto_update: false,
+        image_update: {
+          name: 'web-app',
+          current_version: '1.0',
+          latest_version: '2.0',
+          latest_reference: NEW_REF,
+          ready_on_server: true,
+        },
+      }),
+    ]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchAction }));
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c1'],
+        name: 'web-app',
+        to_version: '2.0',
+      }),
+    );
+  });
+
+  it('saves image_auto_update from the editor', async () => {
+    const api = renderView([makeContainer({ image_auto_update: false })]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(await screen.findByRole('checkbox', { name: t.workloadImageAutoUpdateLabel }));
+    fireEvent.click(screen.getByRole('button', { name: t.save }));
+    await waitFor(() => expect(api.updateWorkloadContainer).toHaveBeenCalled());
+    expect(api.updateWorkloadContainer.mock.calls[0][1]).toMatchObject({ image_auto_update: true });
+  });
+
+  it('offers move to the catalog image for a matching registry image', async () => {
+    const api = renderView([
+      makeContainer({
+        image_move: { name: 'web-app', latest_version: '2.0', latest_reference: NEW_REF },
+      }),
+    ]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(
+      await screen.findByRole('button', { name: t.workloadImageMoveAction('web-app') }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['c1'],
+        name: 'web-app',
+        to_version: '2.0',
+      }),
+    );
+  });
+
+  it('offers rollback of the latest applied switch in the editor', async () => {
+    renderView([
+      makeContainer({
+        latest_applied_switch: {
+          id: 'sw1',
+          mode: 'manual',
+          from_version: '1.0',
+          to_version: '2.0',
+          from_image: IMAGE,
+          to_image: NEW_REF,
+        },
+      }),
+    ]);
+    await clickRowAction(t.workloadContainerEdit);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRollbackAction }));
+    expect(await screen.findByText(t.workloadImageRollbackIntro('1.0', '2.0'))).toBeInTheDocument();
   });
 });

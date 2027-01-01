@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Button, Checkbox, FormControlLabel, FormHelperText } from '@mui/material';
-import type {
-  AgentApproval,
-  AgentServerRef,
-  AgentSyncMode,
-  AgentTemplate,
-  AgentTemplateRequest,
-  PortalServer,
-  WorkloadIsolation,
+import {
+  IMAGE_REGISTRY_HOST,
+  type AgentApproval,
+  type AgentServerRef,
+  type AgentSyncMode,
+  type AgentTemplate,
+  type AgentTemplateRequest,
+  type PortalServer,
+  type WorkloadIsolation,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { ConfirmDialog } from './shared/ConfirmDialog';
@@ -18,6 +19,12 @@ import { Field } from './shared/Field';
 import { SelectField } from './shared/SelectField';
 import { formatPortalError } from './shared/format';
 import { vmVcpus } from './shared/workloadContainerLabels';
+import {
+  WorkloadImageEditorSection,
+  useWorkloadImageChoices,
+  type WorkloadImageEditorApi,
+} from './WorkloadImageEditorSection';
+import { latestChoiceVersion } from './WorkloadImagePicker';
 import {
   WorkloadEnvRows,
   duplicateEnvNames,
@@ -29,7 +36,11 @@ import {
 export type AgentTemplateEditorApi = Pick<
   PortalApi,
   'createAgentTemplate' | 'updateAgentTemplate' | 'listWorkloadServers' | 'myAgentServers'
->;
+> &
+  WorkloadImageEditorApi;
+
+// The catalog image a new template starts on, with auto-update on.
+const DEFAULT_CATALOG_IMAGE = 'agent-codex';
 
 // The create defaults (the backend fills a zero with the same values).
 const DEFAULT_MEMORY_MB = 1024;
@@ -185,6 +196,7 @@ export function AgentTemplateEditor({
   onCreated,
   onDone,
   onCancel,
+  onSwitched,
 }: Readonly<{
   t: Translation;
   api: AgentTemplateEditorApi;
@@ -195,6 +207,8 @@ export function AgentTemplateEditor({
   onCreated: (created: AgentTemplate) => void;
   onDone: () => void;
   onCancel: () => void;
+  // An image switch was recorded from the form: the saved template changed.
+  onSwitched?: () => void;
 }>) {
   const c = template?.container;
   const [savedId, setSavedId] = useState(template?.id ?? '');
@@ -204,6 +218,11 @@ export function AgentTemplateEditor({
   const [description, setDescription] = useState(template?.description ?? '');
   const [serverId, setServerId] = useState(c?.server_id ?? '');
   const [image, setImage] = useState(c?.image ?? '');
+  const [autoUpdate, setAutoUpdate] = useState(c?.image_auto_update ?? false);
+  // A new template's auto-update follows its image (on for a catalog image)
+  // until the toggle is touched.
+  const [autoTouched, setAutoTouched] = useState(false);
+  const choices = useWorkloadImageChoices(api);
   const [args, setArgs] = useState((c?.args ?? []).join('\n'));
   const [env, setEnv] = useState<EnvRow[]>(() => envRowsFromMap(c?.env));
   const [memory, setMemory] = useState(String(c?.memory_mb ?? DEFAULT_MEMORY_MB));
@@ -237,6 +256,24 @@ export function AgentTemplateEditor({
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+
+  // A new template starts on the latest agent-codex of the catalog, when it has one.
+  const prefilled = useRef(false);
+  useEffect(() => {
+    if (template || prefilled.current || choices.length === 0) return;
+    prefilled.current = true;
+    const latest = latestChoiceVersion(choices.find((x) => x.name === DEFAULT_CATALOG_IMAGE));
+    if (!latest || image !== '') return;
+    setImage(latest.reference);
+    setAutoUpdate(true);
+    // Once, when the choices arrive; later edits of the field must not re-run it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [choices, template]);
+
+  function changeImage(next: string) {
+    setImage(next);
+    if (!savedId && !autoTouched) setAutoUpdate(next.startsWith(`${IMAGE_REGISTRY_HOST}/`));
+  }
 
   useEffect(() => {
     let live = true;
@@ -331,6 +368,7 @@ export function AgentTemplateEditor({
       cpu_millis: optionalNumber(cpu),
       startup_timeout_seconds: Number(startup),
       isolation,
+      image_auto_update: autoUpdate,
     };
     const registryAuth = registryAuthField(registryCleared, registryUser, registryToken);
     if (registryAuth !== undefined) out.registry_auth = registryAuth;
@@ -438,9 +476,26 @@ export function AgentTemplateEditor({
         id="agent-image"
         label={t.workloadContainerImageLabel}
         value={image}
-        onChange={(e) => setImage(e.target.value)}
+        onChange={(e) => changeImage(e.target.value)}
         helperText={t.workloadContainerImageHelp}
         required
+      />
+      <WorkloadImageEditorSection
+        t={t}
+        api={api}
+        idPrefix="agent"
+        choices={choices}
+        image={image}
+        onImageChange={changeImage}
+        autoUpdate={autoUpdate}
+        onAutoUpdateChange={(on) => {
+          setAutoTouched(true);
+          setAutoUpdate(on);
+        }}
+        fields={c}
+        definitionId={template?.container_id ?? ''}
+        savedImage={c?.image ?? ''}
+        onSwitched={() => onSwitched?.()}
       />
       <Field
         id="agent-args"
