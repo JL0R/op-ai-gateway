@@ -76,7 +76,11 @@ func installVendorLimits(srv *Server, byAccount map[string][]portal.VendorLimitR
 	return f
 }
 
-var vgReset = time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+// vgReset is the readings' period reset. It lies a month ahead of the real
+// clock: the Codex standing is written only while its reset is after
+// time.Now() (codexPrincipalLimitReading), so a fixed date turns those tests
+// red the moment it passes. Whole seconds, so Unix() round-trips.
+var vgReset = time.Now().UTC().Add(30 * 24 * time.Hour).Truncate(time.Second)
 
 // vendorReading is a reading of kind on account with status.
 func vendorReading(kind portal.VendorLimitKind, account string, status portal.VendorLimitStatus) portal.VendorLimitReading {
