@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"op-ai-gateway/internal/usage"
 	"reflect"
 	"testing"
@@ -150,5 +151,82 @@ func TestConformanceAccountSnapshotRoundTrip(t *testing.T) {
 	})
 	t.Run("recorder", func(t *testing.T) {
 		runAccountSnapshotRoundTrip(t, usage.NewRecorder())
+	})
+}
+
+// runAccountSnapshotFullBatch writes one full snapshot batch (the portal's
+// vendorSnapshotBatch, 500 rows) in a single call, NULL and non-NULL values
+// mixed and an unknown id among them, then overwrites every row with a second
+// batch: each row ends with exactly its own latest snapshot.
+func runAccountSnapshotFullBatch(t *testing.T, st snapshotStore) {
+	const n = 500
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	for i := range n {
+		e := usage.Event{
+			ID: fmt.Sprintf("r%03d", i), UserID: "u1", AccountID: "va_big", Model: "m", ProviderModel: "gpt-5",
+			InputTokens: i + 1, CreatedAt: now.Add(time.Duration(i) * time.Millisecond),
+		}
+		if err := st.Record(e); err != nil {
+			t.Fatalf("record %s: %v", e.ID, err)
+		}
+	}
+	batch := func(deleted time.Time, name string, scale float64) []usage.RowSnapshot {
+		rows := make([]usage.RowSnapshot, 0, n+1)
+		for i := range n {
+			sn := usage.AccountSnapshot{Name: name, OwnerUserID: "u1", DeletedAt: deleted, VendorCostMethod: "none"}
+			if i%2 == 0 {
+				sn.APIEquivUSD = f64(scale * float64(i))
+			}
+			if i%3 == 0 {
+				sn.VendorCost, sn.VendorCostUnit, sn.VendorCostMethod = f64(scale*float64(i)/10), "EUR", "learned"
+				sn.VendorCostFactor = f64(scale)
+			}
+			rows = append(rows, usage.RowSnapshot{EventID: fmt.Sprintf("r%03d", i), Snapshot: sn})
+		}
+		// an id no row has is a no-op, not an error
+		return append(rows, usage.RowSnapshot{EventID: "gone", Snapshot: usage.AccountSnapshot{Name: name, DeletedAt: deleted}})
+	}
+	check := func(want []usage.RowSnapshot) {
+		t.Helper()
+		all, err := st.VendorRowsForSnapshot(ctx, "va_big", false, time.Time{}, "", 2*n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]*usage.AccountSnapshot{}
+		for _, e := range all {
+			got[e.ID] = e.AccountSnapshot
+		}
+		if len(got) != n {
+			t.Fatalf("%d rows read back, want %d", len(got), n)
+		}
+		for _, rs := range want[:n] {
+			g := got[rs.EventID]
+			if g == nil || !reflect.DeepEqual(*g, normalizeSnapshotTime(rs.Snapshot)) {
+				t.Fatalf("%s snapshot = %+v, want %+v", rs.EventID, g, rs.Snapshot)
+			}
+		}
+	}
+	first := batch(now.Add(time.Hour), "Big", 1)
+	if err := st.WriteAccountSnapshots(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	check(first)
+	second := batch(now.Add(2*time.Hour), "Big renamed", 2)
+	if err := st.WriteAccountSnapshots(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	check(second)
+	if err := st.WriteAccountSnapshots(ctx, nil); err != nil {
+		t.Fatalf("empty batch: %v", err)
+	}
+}
+
+func TestConformanceAccountSnapshotFullBatch(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		runAccountSnapshotFullBatch(t, s)
+	})
+	t.Run("recorder", func(t *testing.T) {
+		runAccountSnapshotFullBatch(t, usage.NewRecorder())
 	})
 }

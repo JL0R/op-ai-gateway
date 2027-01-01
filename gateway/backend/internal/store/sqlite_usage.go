@@ -1752,26 +1752,67 @@ func (s *SQLiteStore) VendorRowsForSnapshot(ctx context.Context, accountID strin
 	return scanUsageEvents(rows)
 }
 
+// accountSnapshotRowsPerStatement caps the rows one snapshot UPDATE carries
+// (nine parameters each), well inside both dialects' parameter limits; the
+// portal writes at most this many per call, so each of its batches is one
+// statement.
+const accountSnapshotRowsPerStatement = 500
+
 // WriteAccountSnapshots sets the snapshot columns of every listed event in one
-// transaction, replacing an earlier snapshot.
+// transaction, replacing an earlier snapshot; an unknown id is a no-op. Each
+// batch of up to accountSnapshotRowsPerStatement rows is ONE statement, an
+// UPDATE ... FROM a VALUES list joined on the id (SQLite has it since 3.33),
+// so a large account's delete costs one round trip per batch, not per row.
 func (s *SQLiteStore) WriteAccountSnapshots(ctx context.Context, rows []usage.RowSnapshot) error {
+	if len(rows) == 0 {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("write account snapshots: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt := s.dl.rebind(`update usage_events set account_name = ?, account_owner_user_id = ?, account_deleted_at = ?,
-		snap_api_equiv_usd = ?, snap_vendor_cost = ?, snap_vendor_cost_unit = ?, snap_vendor_cost_method = ?,
-		snap_vendor_cost_factor = ? where id = ?`)
-	for _, r := range rows {
-		sn := r.Snapshot
-		if _, err := tx.ExecContext(ctx, stmt, sn.Name, sn.OwnerUserID, sn.DeletedAt.UTC(),
-			sn.APIEquivUSD, sn.VendorCost, sn.VendorCostUnit, sn.VendorCostMethod, sn.VendorCostFactor, r.EventID); err != nil {
-			return fmt.Errorf("write account snapshot %s: %w", r.EventID, err)
+	for start := 0; start < len(rows); start += accountSnapshotRowsPerStatement {
+		chunk := rows[start:min(start+accountSnapshotRowsPerStatement, len(rows))]
+		if _, err := tx.ExecContext(ctx, s.accountSnapshotUpdate(len(chunk)), accountSnapshotArgs(chunk)...); err != nil {
+			return fmt.Errorf("write account snapshots (%d rows from %s): %w", len(chunk), chunk[0].EventID, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("write account snapshots commit: %w", err)
 	}
 	return nil
+}
+
+// accountSnapshotUpdate is the UPDATE of n rows' snapshot columns. VALUES
+// names its columns column1..column9 on both dialects; every value is cast
+// so Postgres types the list (a NULL float included) like the target column.
+func (s *SQLiteStore) accountSnapshotUpdate(n int) string {
+	row := "(cast(? as text), cast(? as text), cast(? as text), " + s.dl.timestampParam() +
+		", cast(? as double precision), cast(? as double precision), cast(? as text), cast(? as text), cast(? as double precision))"
+	var b strings.Builder
+	b.WriteString(`update usage_events set account_name = v.column2, account_owner_user_id = v.column3,
+		account_deleted_at = v.column4, snap_api_equiv_usd = v.column5, snap_vendor_cost = v.column6,
+		snap_vendor_cost_unit = v.column7, snap_vendor_cost_method = v.column8, snap_vendor_cost_factor = v.column9
+		from (values `)
+	for i := range n {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(row)
+	}
+	b.WriteString(`) as v where usage_events.id = v.column1`)
+	return s.dl.rebind(b.String())
+}
+
+// accountSnapshotArgs flattens rows into accountSnapshotUpdate's parameters,
+// in its column order.
+func accountSnapshotArgs(rows []usage.RowSnapshot) []any {
+	args := make([]any, 0, 9*len(rows))
+	for _, r := range rows {
+		sn := r.Snapshot
+		args = append(args, r.EventID, sn.Name, sn.OwnerUserID, sn.DeletedAt.UTC(),
+			sn.APIEquivUSD, sn.VendorCost, sn.VendorCostUnit, sn.VendorCostMethod, sn.VendorCostFactor)
+	}
+	return args
 }

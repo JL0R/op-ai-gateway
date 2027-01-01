@@ -38,6 +38,11 @@ type dialect interface {
 	// Postgres plans from statistics and would only misestimate the
 	// expression, so it keeps col as it is.
 	unindexedExpr(col string) string
+	// timestampParam is the placeholder of a timestamp value where SQL cannot
+	// infer its type from the target column, as in a VALUES list: Postgres
+	// needs the cast, while SQLite must not cast (its "timestamp" type name has
+	// NUMERIC affinity, and a cast would cut the stored text to a number).
+	timestampParam() string
 }
 
 type sqliteDialect struct{}
@@ -71,6 +76,8 @@ func (sqliteDialect) epochMillisExpr(col string) string {
 // never uses an index for an expression over a column.
 func (sqliteDialect) unindexedExpr(col string) string { return col + " || ''" }
 
+func (sqliteDialect) timestampParam() string { return "?" }
+
 // isUniqueViolation / isForeignKeyViolation classify modernc.org/sqlite errors by
 // message text (moved verbatim from the old isSQLiteConstraintError/…ForeignKeyError).
 func (sqliteDialect) isUniqueViolation(err error) bool {
@@ -100,6 +107,8 @@ func (postgresDialect) epochMillisExpr(col string) string {
 }
 
 func (postgresDialect) unindexedExpr(col string) string { return col }
+
+func (postgresDialect) timestampParam() string { return "cast(? as timestamptz)" }
 
 // rebind rewrites ?-style placeholders to $1,$2,… . The store's SQL never
 // contains a literal '?' outside a placeholder position (verified), so a simple

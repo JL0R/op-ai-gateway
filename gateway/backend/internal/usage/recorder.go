@@ -1066,16 +1066,22 @@ func (r *Recorder) VendorRowsForSnapshot(_ context.Context, accountID string, un
 }
 
 // WriteAccountSnapshots mirrors the SQL stores: each listed event gets its
-// snapshot, replacing an earlier one; an unknown id is a no-op.
+// snapshot, replacing an earlier one; an unknown id is a no-op. One pass over
+// the events looks each up in an index of the batch, so a batch costs
+// O(events + rows), not their product.
 func (r *Recorder) WriteAccountSnapshots(_ context.Context, rows []RowSnapshot) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	byID := make(map[string]AccountSnapshot, len(rows))
+	for _, rs := range rows {
+		byID[rs.EventID] = rs.Snapshot
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, rs := range rows {
-		for i := range r.events {
-			if r.events[i].ID == rs.EventID {
-				snap := rs.Snapshot
-				r.events[i].AccountSnapshot = &snap
-			}
+	for i := range r.events {
+		if snap, ok := byID[r.events[i].ID]; ok {
+			r.events[i].AccountSnapshot = &snap
 		}
 	}
 	return nil
