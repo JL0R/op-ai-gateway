@@ -3583,9 +3583,13 @@ type usageAccountLookup struct {
 	gone bool
 }
 
-// lookupUsageAccount resolves the vendor account id for the Activity list. A
-// missing account is gone; a stranger's account is not (it exists, only its name is
-// withheld); any other lookup error is logged and yields neither a name nor gone
+// lookupUsageAccount resolves the vendor account id for the Activity list. The
+// name is set when the principal may see the account (the owner, a CM of the
+// account while it is shared or full by its effective level, a member that can
+// route to it through a resource group, or system scope --
+// authorizeVendorAccountRead's read rule); it is the same at every tier. A
+// missing account is gone; a stranger's account is not (it exists, only its name
+// is withheld); any other lookup error is logged and yields neither a name nor gone
 // (the Activity list must never fail over a display name, nor call a live account
 // deleted over a transient error).
 func (s *Service) lookupUsageAccount(ctx context.Context, principal auth.Token, id string) usageAccountLookup {
@@ -3604,17 +3608,6 @@ func (s *Service) lookupUsageAccount(ctx context.Context, principal auth.Token, 
 		return usageAccountLookup{}
 	}
 	return usageAccountLookup{name: acc.Name}
-}
-
-// visibleVendorAccountName returns the name of the vendor account id when the
-// principal may see it (the owner, a CM of the account while it is shared or full by
-// its effective level, a member that can route to it through a resource group, or
-// system scope — authorizeVendorAccountRead's read rule), else "". The name is the
-// same at every tier: the member's view of an account carries it too. A missing
-// account and a stranger's account both yield ""; any other lookup error is logged
-// and also yields "" (the Activity list must never fail over a display name).
-func (s *Service) visibleVendorAccountName(ctx context.Context, principal auth.Token, id string) string {
-	return s.lookupUsageAccount(ctx, principal, id).name
 }
 
 // applyUsageScope is the single server-side authority gate for cross-user

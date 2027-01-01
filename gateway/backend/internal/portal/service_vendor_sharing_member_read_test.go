@@ -426,12 +426,12 @@ func TestVendorAccountMemberReadFollowsTheLiveGrant(t *testing.T) {
 	requireHidden := func(label string) {
 		t.Helper()
 		requireAuthzOutcome(t, label, read(), authzNotFound)
-		if got := e.svc.visibleVendorAccountName(e.ctx, e.member, shared.ID); got != "" {
+		if got := e.svc.lookupUsageAccount(e.ctx, e.member, shared.ID).name; got != "" {
 			t.Errorf("%s: the member still sees the name %q", label, got)
 		}
 	}
 	requireReadable("baseline")
-	if got := e.svc.visibleVendorAccountName(e.ctx, e.member, shared.ID); got != shared.Name {
+	if got := e.svc.lookupUsageAccount(e.ctx, e.member, shared.ID).name; got != shared.Name {
 		t.Errorf("baseline: the member sees the name %q, want %q", got, shared.Name)
 	}
 
@@ -516,7 +516,7 @@ func TestVendorAccountMemberReadStoreErrorFailsTheRead(t *testing.T) {
 		if err == nil || errors.Is(err, ErrVendorAccountNotFound) || dto.ID != "" {
 			t.Errorf("%s fails: read = %+v, %v, want the store error and no DTO", name, dto, err)
 		}
-		if got := svc.visibleVendorAccountName(e.ctx, token(grantAdminMember), grantShared); got != "" {
+		if got := svc.lookupUsageAccount(e.ctx, token(grantAdminMember), grantShared).name; got != "" {
 			t.Errorf("%s fails: the name lookup shows %q, want none", name, got)
 		}
 	}

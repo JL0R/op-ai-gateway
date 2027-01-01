@@ -818,7 +818,7 @@ Activity renders it as never measured. Two things make it readable:
   only for a viewer who may **read** the account: its **owner**, a co-manager of it
   while it is shared or full, a member that can route to it through a resource group, or
   an elevated **system admin** — the same read rule as the account itself
-  (`visibleVendorAccountName`, [External Vendor Accounts
+  (`lookupUsageAccount`, [External Vendor Accounts
   §8](external-vendor-accounts.md#8-authorization-by-share-level)), because an account is
   a credential rather than shared infrastructure. For every other viewer
   (a plain admin or a project member looking at someone else's row) the name is

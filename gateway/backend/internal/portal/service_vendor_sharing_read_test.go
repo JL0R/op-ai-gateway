@@ -332,7 +332,7 @@ func TestVendorAccountReadIsPausedWhileSharingIsOff(t *testing.T) {
 		if _, err := e.svc.GetVendorAccount(e.ctx, cm, acc.ID); !errors.Is(err, ErrVendorAccountNotFound) {
 			t.Errorf("CM read at %s, sharing off: err = %v, want ErrVendorAccountNotFound", level, err)
 		}
-		if got := e.svc.visibleVendorAccountName(e.ctx, cm, acc.ID); got != "" {
+		if got := e.svc.lookupUsageAccount(e.ctx, cm, acc.ID).name; got != "" {
 			t.Errorf("CM sees the name %q of a paused %s account, want none", got, level)
 		}
 		dto, err := e.svc.GetVendorAccount(e.ctx, owner, acc.ID)
@@ -373,7 +373,7 @@ func TestVendorAccountReadFailsClosedWithoutALiveSharedLevel(t *testing.T) {
 		if _, err := e.svc.GetVendorAccount(e.ctx, cm, acc.ID); !errors.Is(err, ErrVendorAccountNotFound) {
 			t.Errorf("CM read with a stale link at %q: err = %v, want ErrVendorAccountNotFound", level, err)
 		}
-		if got := e.svc.visibleVendorAccountName(e.ctx, cm, acc.ID); got != "" {
+		if got := e.svc.lookupUsageAccount(e.ctx, cm, acc.ID).name; got != "" {
 			t.Errorf("CM sees the name %q of an account at %q with a stale link", got, level)
 		}
 	}
@@ -582,10 +582,10 @@ func TestListVendorAccountsManagedSetFailsClosedOnTheEffectiveLevel(t *testing.T
 	}
 }
 
-// visibleVendorAccountName is the Activity list's display-name lookup. It follows the
+// lookupUsageAccount is the Activity list's display-name lookup. Its name follows the
 // read gate: the owner, a CM of a shared/full account and system scope see the name;
 // a stranger and a CM of a paused or private account do not.
-func TestVisibleVendorAccountNameCoversCMs(t *testing.T) {
+func TestUsageAccountNameCoversCMs(t *testing.T) {
 	e := newVendorAuthzEnv(t)
 	sys := token("usr_s", "system", "admin")
 	for level, acc := range e.accounts {
@@ -594,17 +594,17 @@ func TestVisibleVendorAccountNameCoversCMs(t *testing.T) {
 			visible["cm"], visible["admin-group owner"] = true, true
 		}
 		for _, p := range vendorAuthzPrincipals() {
-			got := e.svc.visibleVendorAccountName(e.ctx, p.tok, acc.ID)
+			got := e.svc.lookupUsageAccount(e.ctx, p.tok, acc.ID).name
 			want := ""
 			if visible[p.name] {
 				want = acc.Name
 			}
 			if got != want {
-				t.Errorf("visibleVendorAccountName(%s at %s) = %q, want %q", p.name, level, got, want)
+				t.Errorf("lookupUsageAccount(%s at %s).name = %q, want %q", p.name, level, got, want)
 			}
 		}
 	}
-	if got := e.svc.visibleVendorAccountName(e.ctx, sys, "va_missing"); got != "" {
-		t.Errorf("visibleVendorAccountName of an unknown id = %q, want \"\"", got)
+	if got := e.svc.lookupUsageAccount(e.ctx, sys, "va_missing").name; got != "" {
+		t.Errorf("lookupUsageAccount(unknown id).name = %q, want \"\"", got)
 	}
 }
