@@ -854,13 +854,13 @@ func (s *Service) WorkloadImageRollout(ctx context.Context, principal auth.Token
 
 // --- pre-copy -----------------------------------------------------------------
 
-// preCopyRetryAfterFailure is how long after a pre-copy of a version onto a
-// server failed the pre-copy pass leaves that server without a new one.
+// preCopyRetryAfterFailure is how long after a pre-copy job of a version onto
+// a server failed the pre-copy pass leaves that server without a new one.
 const preCopyRetryAfterFailure = time.Hour
 
-// preCopyTarget is one pre-copy: the version digest of the image name onto
-// the workload server serverID.
-type preCopyTarget struct{ name, digest, serverID string }
+// preCopyTarget is one pre-copy: the version digest (labelled version) of
+// the image name onto the workload server serverID.
+type preCopyTarget struct{ name, version, digest, serverID string }
 
 // PreCopyWorkloadImages is one pass of the pre-copy at now (spec §5.1,
 // §5.9): for each image name, L is its latest version ready on a storage
@@ -869,112 +869,161 @@ type preCopyTarget struct{ name, digest, serverID string }
 // copy of L queued as the image-rollout system, reason pre_copy, so a later
 // switch finds it ready; the copy is held as next meanwhile
 // (heldImagesIn). Uploaded images and reference builds alike; a definition
-// on a registry image takes no part. A server is skipped when
+// on a registry image takes no part. The pre-copy delivers a version to a
+// server once (preCopyBlocked); a server is skipped when
 //   - L is ready there or a copy of it is on its way;
-//   - a pre-copy of L onto it failed (the job, or the agent's import of it)
-//     less than preCopyRetryAfterFailure before now;
+//   - a copy of L onto it is done, whatever its reason: a version the agent
+//     then reports failed is not retried automatically, and one it no
+//     longer reports is the drift self-heal's to deliver again, within its
+//     bound (spec §5.10);
+//   - a pre-copy job of L onto it failed less than preCopyRetryAfterFailure
+//     before now;
 //   - the verdict refuses the copy (planImageCopy): the refusal is left to
 //     the monitoring, and the next pass judges again.
 //
-// It takes no image switch lock: a copy changes no definition. Both modules
-// must be on, else the pass does nothing. A failing target is logged and
-// left for the next pass; the errors are joined.
+// Each target server's copy history is read once per pass, each version's
+// plan input once, and the queued copies are started together
+// (startImageCopies). It takes no image switch lock: a copy changes no
+// definition. Both modules must be on, else the pass does nothing. A failing
+// target is logged and left for the next pass; the errors are joined.
 func (s *Service) PreCopyWorkloadImages(ctx context.Context, now time.Time) error {
 	if s.requireWorkloadImageModules(ctx) != nil {
 		return nil
 	}
+	targets, err := s.preCopyTargets(ctx)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	history := map[string][]routing.StorageJob{}
+	states := map[imageServerKey]WorkloadImageServerState{}
+	for _, t := range targets {
+		if _, read := history[t.serverID]; read {
+			continue
+		}
+		jobs, err := s.routes.StorageCopyJobsByTarget(ctx, t.serverID, false, 0)
+		if err != nil {
+			return err
+		}
+		history[t.serverID] = jobs
+		s.addImageServerStates(t.serverID, jobs, states)
+	}
+	inputs := map[[2]string]imagePlanInput{}
+	var created []routing.StorageJob
+	var errs []error
+	for _, t := range targets {
+		if preCopyBlocked(t, history[t.serverID], now) {
+			continue
+		}
+		job, err := s.preCopyImage(ctx, t, states[imageServerKey{IndexDigest: t.digest, ServerID: t.serverID}], inputs)
+		switch {
+		case err != nil:
+			slog.Warn("workload image: pre-copying a version failed", "image", t.name, "version", t.version,
+				"index_digest", t.digest, "server_id", t.serverID, "err", err)
+			errs = append(errs, err)
+		case job != nil:
+			created = append(created, *job)
+		}
+	}
+	s.startImageCopies(ctx, created)
+	return errors.Join(errs...)
+}
+
+// preCopyTargets are the pre-copies PreCopyWorkloadImages considers, one per
+// (image name, latest version, server), sorted by server, name and digest.
+func (s *Service) preCopyTargets(ctx context.Context) ([]preCopyTarget, error) {
 	defs, err := s.routes.WorkloadContainers(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	versions, err := s.allImageVersions(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	targets := map[preCopyTarget]bool{}
-	onServer := map[string]bool{}
+	set := map[preCopyTarget]bool{}
 	for _, c := range defs {
 		name, digest, ok := routing.ParseImageReference(c.Image)
 		if !ok {
 			continue
 		}
 		if latest, newer := newerLatestImage(versions[name], digest); newer {
-			targets[preCopyTarget{name: name, digest: latest, serverID: c.ServerID}] = true
-			onServer[c.ServerID] = true
+			version := latestImageVersion(versions[name]).head.Version
+			set[preCopyTarget{name: name, version: version, digest: latest, serverID: c.ServerID}] = true
 		}
 	}
-	if len(targets) == 0 {
-		return nil
-	}
-	servers, err := s.routes.AIServers(ctx)
-	if err != nil {
-		return err
-	}
-	servers = slices.DeleteFunc(servers, func(srv routing.AIServer) bool { return !onServer[srv.ID] })
-	states, err := s.imageServerStatesFor(ctx, servers)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, t := range slices.SortedFunc(maps.Keys(targets), func(a, b preCopyTarget) int {
+	return slices.SortedFunc(maps.Keys(set), func(a, b preCopyTarget) int {
 		return cmp.Or(strings.Compare(a.serverID, b.serverID), strings.Compare(a.name, b.name), strings.Compare(a.digest, b.digest))
-	}) {
-		if err := s.preCopyImage(ctx, t, states[imageServerKey{IndexDigest: t.digest, ServerID: t.serverID}], now); err != nil {
-			slog.Warn("workload image: pre-copying a version failed", "image", t.name, "server_id", t.serverID, "err", err)
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	}), nil
 }
 
-// preCopyImage queues the pre-copy t at now, unless its version's state st
-// on the server is ready or on its way, a pre-copy of it there failed
-// recently (preCopyFailedRecently), or the verdict refuses it
-// (PreCopyWorkloadImages).
-func (s *Service) preCopyImage(ctx context.Context, t preCopyTarget, st WorkloadImageServerState, now time.Time) error {
-	if st.State == WorkloadImageStateReady || imageStateActive(st.State) {
-		return nil
-	}
-	failed, err := s.preCopyFailedRecently(ctx, t, st, now)
-	if err != nil || failed {
-		return err
-	}
-	_, code, err := s.queueImageCopy(ctx, imageRolloutPrincipal, t.name, t.digest, t.serverID, ImageCopyReasonPreCopy)
-	if err != nil {
-		return err
-	}
-	if code != "" {
-		slog.Debug("workload image: pre-copy refused", "image", t.name, "server_id", t.serverID, "code", code)
-	}
-	return nil
-}
-
-// preCopyFailedRecently reports whether a pre-copy of t's version onto its
-// server ended less than preCopyRetryAfterFailure before now failed: the
-// job failed, or it is the done copy whose import the agent reports failed
-// (st, the version's state there, names it).
-func (s *Service) preCopyFailedRecently(ctx context.Context, t preCopyTarget, st WorkloadImageServerState, now time.Time) (bool, error) {
-	jobs, err := s.routes.StorageCopyJobsByTarget(ctx, t.serverID, false, 0)
-	if err != nil {
-		return false, err
-	}
+// preCopyBlocked reports whether the copy history jobs of t's server (newest
+// first) hold the pre-copy t back at now: a done copy of its version (any
+// reason: the pre-copy delivers once), or a pre-copy of it that failed less
+// than preCopyRetryAfterFailure before now.
+func preCopyBlocked(t preCopyTarget, jobs []routing.StorageJob, now time.Time) bool {
 	for _, j := range jobs {
+		if j.State != routing.StorageJobDone && j.State != routing.StorageJobFailed {
+			continue
+		}
+		if name, digest, ok := imageCopyVersion(j); !ok || name != t.name || digest != t.digest {
+			continue
+		}
+		if j.State == routing.StorageJobDone {
+			return true
+		}
 		if j.FinishedAt == nil || now.Sub(*j.FinishedAt) >= preCopyRetryAfterFailure {
 			continue
 		}
-		importFailed := j.State == routing.StorageJobDone && st.State == WorkloadImageStateFailed && st.JobID == j.ID
-		if j.State != routing.StorageJobFailed && !importFailed {
-			continue
-		}
-		snap, ok := parseStorageSnapshot(j)
-		if !ok || snap.Reason != ImageCopyReasonPreCopy {
-			continue
-		}
-		if name, digest, ok := imageCopyVersion(j); ok && name == t.name && digest == t.digest {
-			return true, nil
+		if snap, ok := parseStorageSnapshot(j); ok && snap.Reason == ImageCopyReasonPreCopy {
+			return true
 		}
 	}
-	return false, nil
+	return false
+}
+
+// preCopyImage inserts the pre-copy t (insertImageCopy) unless its version's
+// state st on the server is ready or on its way, the target is not a
+// workload server the image-rollout system may serve, or the verdict
+// refuses it; job is nil then. inputs caches the plan input of each version
+// for the pass. The caller starts the inserted copies.
+func (s *Service) preCopyImage(ctx context.Context, t preCopyTarget, st WorkloadImageServerState, inputs map[[2]string]imagePlanInput) (*routing.StorageJob, error) {
+	if st.State == WorkloadImageStateReady || imageStateActive(st.State) {
+		return nil, nil
+	}
+	refused := func(code string) (*routing.StorageJob, error) {
+		slog.Debug("workload image: pre-copy refused", "image", t.name, "version", t.version, "index_digest", t.digest,
+			"server_id", t.serverID, "code", code)
+		return nil, nil
+	}
+	dst, err := s.authorizeWorkloadServer(ctx, imageRolloutPrincipal, t.serverID)
+	if errors.Is(err, ErrServerNotFound) {
+		return refused(copyResultServerNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	key := [2]string{t.name, t.digest}
+	in, cached := inputs[key]
+	if !cached {
+		if in, err = s.imagePlanInput(ctx, imageRolloutPrincipal, t.name, t.digest); err != nil {
+			return nil, err
+		}
+		inputs[key] = in
+	}
+	plan, err := s.planImageCopy(ctx, in, dst, st)
+	if err != nil {
+		return nil, err
+	}
+	if plan.code != "" {
+		return refused(plan.code)
+	}
+	job, code, err := s.insertImageCopy(ctx, imageRolloutPrincipal, plan, dst, ImageCopyReasonPreCopy)
+	if err != nil {
+		return nil, err
+	}
+	if code != "" {
+		return refused(code)
+	}
+	return &job, nil
 }
 
 // --- per-server states --------------------------------------------------------
@@ -1074,32 +1123,39 @@ func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AI
 		if err != nil {
 			return nil, err
 		}
-		sampleAt, sampled := s.workloadSampleAt(srv.ID)
-		reported := map[string]WorkloadImageEntry{}
-		if caps := s.workloadCapsOf(srv.ID); caps != nil && caps.Images != nil {
-			for _, e := range caps.Images.Entries {
-				if _, digest, ok := routing.ParseImageReference(e.Image); ok {
-					reported[digest] = e
-				}
-			}
-		}
-		seen := map[string]bool{}
-		for _, j := range jobs { // newest first
-			if j.State == routing.StorageJobCancelled {
-				continue
-			}
-			_, digest, ok := imageCopyVersion(j)
-			if !ok || seen[digest] {
-				continue
-			}
-			seen[digest] = true
-			entry, hasEntry := reported[digest]
-			if st, ok := s.imageJobState(j, entry, hasEntry, sampleAt, sampled); ok {
-				out[imageServerKey{IndexDigest: digest, ServerID: srv.ID}] = st
+		s.addImageServerStates(srv.ID, jobs, out)
+	}
+	return out, nil
+}
+
+// addImageServerStates adds to out the state of every image version on
+// serverID that has one, from its copy jobs (newest first), as
+// imageServerStatesFor describes.
+func (s *Service) addImageServerStates(serverID string, jobs []routing.StorageJob, out map[imageServerKey]WorkloadImageServerState) {
+	sampleAt, sampled := s.workloadSampleAt(serverID)
+	reported := map[string]WorkloadImageEntry{}
+	if caps := s.workloadCapsOf(serverID); caps != nil && caps.Images != nil {
+		for _, e := range caps.Images.Entries {
+			if _, digest, ok := routing.ParseImageReference(e.Image); ok {
+				reported[digest] = e
 			}
 		}
 	}
-	return out, nil
+	seen := map[string]bool{}
+	for _, j := range jobs { // newest first
+		if j.State == routing.StorageJobCancelled {
+			continue
+		}
+		_, digest, ok := imageCopyVersion(j)
+		if !ok || seen[digest] {
+			continue
+		}
+		seen[digest] = true
+		entry, hasEntry := reported[digest]
+		if st, ok := s.imageJobState(j, entry, hasEntry, sampleAt, sampled); ok {
+			out[imageServerKey{IndexDigest: digest, ServerID: serverID}] = st
+		}
+	}
 }
 
 // imageJobState maps one image copy job (and the agent's entry for its

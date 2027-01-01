@@ -863,66 +863,131 @@ func TestPreCopyQueuesForOlderDefinitions(t *testing.T) {
 	if jobs := x.preCopyJobs(t, x.wl1.ID); len(jobs) != 1 {
 		t.Fatalf("pre-copies after delivery = %+v", jobs)
 	}
+	// With 2.17.0 no longer ready on the storage server, only the delivered
+	// copy still holds it on wl1 (the pins no longer see it as the latest).
+	p, err := x.e.routes.StoragePackage(x.e.ctx, "spk_img2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.e.routes.DeleteStoragePackage(x.e.ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	p.State = routing.StoragePackageFailed
+	if err := x.e.routes.CreateStoragePackage(x.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	x.preCopyPass(t, x.e.now.Add(3*time.Minute))
 	held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl1.ID)
 	if err != nil || !slices.Contains(held, AgentHeldImageDTO{Image: testImageRef("9"), Reason: HeldReasonNext}) {
 		t.Fatalf("held = %+v, %v", held, err)
 	}
 }
 
+// queuedPreCopies counts the pre-copies onto serverID not yet ended: a
+// source releases only so many at once, so some stay queued.
+func (x *switchFixture) queuedPreCopies(t *testing.T, serverID string) int {
+	t.Helper()
+	n := 0
+	for _, j := range x.preCopyJobs(t, serverID) {
+		if !routing.IsTerminalStorageJobState(j.State) {
+			n++
+		}
+	}
+	return n
+}
+
+// wantQueuedPreCopies checks queuedPreCopies for each server in want.
+func (x *switchFixture) wantQueuedPreCopies(t *testing.T, label string, want map[string]int) {
+	t.Helper()
+	for srv, n := range want {
+		if got := x.queuedPreCopies(t, srv); got != n {
+			t.Fatalf("%s: pre-copies queued onto %s = %d, want %d", label, srv, got, n)
+		}
+	}
+}
+
 // TestPreCopySkipsRefusedAndRecentFailure: a server whose verdict refuses
-// the copy gets none; neither does one where a pre-copy of the version
-// failed (or its import failed on the agent) less than an hour ago. A
-// failure of another reason, of another version or an hour old does not
-// hold a pre-copy back.
+// the copy gets none; neither does one where a pre-copy job of the version
+// failed less than an hour ago. A failure of another reason, of another
+// version or an hour old does not hold a pre-copy back.
 func TestPreCopySkipsRefusedAndRecentFailure(t *testing.T) {
 	x := newSwitchFixture(t)
 	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64")
 	wl4 := x.addWorkloadServer(t, "srv_wl4", "linux-x86_64")
-	wl5 := x.addWorkloadServer(t, "srv_wl5", "linux-x86_64")
-	for i, srv := range []string{x.wl1.ID, x.wl2.ID, wl3.ID, wl4.ID, wl5.ID} {
+	for i, srv := range []string{x.wl1.ID, x.wl2.ID, wl3.ID, wl4.ID} {
 		x.definition(t, "wlc_"+strconv.Itoa(i), srv, testImageRef("1"))
 	}
 	// wl1: the allowlist refuses the image.
 	x.verdicts[x.wl1.ID] = map[string]bool{testImageName: false}
 	x.noteCaps(x.wl1.ID)
-	// wl2: a pre-copy failed 30 minutes ago.
+	// wl2: a pre-copy job failed 30 minutes ago.
 	x.preCopyJobAt(t, "sjb_fail_wl2", x.wl2.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-30*time.Minute))
-	// wl3: a pre-copy was delivered 10 minutes ago, but its import failed.
-	x.preCopyJobAt(t, "sjb_import_wl3", wl3.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobDone, "", x.e.now.Add(-10*time.Minute))
-	x.entries[wl3.ID] = []WorkloadImageEntry{{Image: testImageRef("9"), State: "failed", Code: "image.import_mismatch"}}
-	x.noteCaps(wl3.ID)
-	// wl4: a rollout of the version and a pre-copy of another version failed
+	// wl3: a rollout of the version and a pre-copy of another version failed
 	// recently, a pre-copy of the version an hour ago.
-	x.preCopyJobAt(t, "sjb_rollout_wl4", wl4.ID, "9", ImageCopyReasonRollout, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
-	x.preCopyJobAt(t, "sjb_other_wl4", wl4.ID, "1", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
-	x.preCopyJobAt(t, "sjb_old_wl4", wl4.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-2*time.Hour))
+	x.preCopyJobAt(t, "sjb_rollout_wl3", wl3.ID, "9", ImageCopyReasonRollout, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
+	x.preCopyJobAt(t, "sjb_other_wl3", wl3.ID, "1", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
+	x.preCopyJobAt(t, "sjb_old_wl3", wl3.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-2*time.Hour))
 	x.preCopyPass(t, x.e.now)
-	// The copies the passes queued: a source releases only so many at once.
-	queued := func(serverID string) int {
-		n := 0
-		for _, j := range x.preCopyJobs(t, serverID) {
-			if !routing.IsTerminalStorageJobState(j.State) {
-				n++
-			}
-		}
-		return n
-	}
-	for _, c := range []struct {
-		srv  string
-		want int
-	}{{x.wl1.ID, 0}, {x.wl2.ID, 0}, {wl3.ID, 0}, {wl4.ID, 1}, {wl5.ID, 1}} {
-		if got := queued(c.srv); got != c.want {
-			t.Fatalf("pre-copies queued onto %s = %d, want %d", c.srv, got, c.want)
-		}
-	}
-	// An hour after the failures, wl2 and wl3 get theirs; the refusal stays.
+	x.wantQueuedPreCopies(t, "now", map[string]int{x.wl1.ID: 0, x.wl2.ID: 0, wl3.ID: 1, wl4.ID: 1})
+	// An hour after the failure, wl2 gets its copy; the refusal stays.
 	x.preCopyPass(t, x.e.now.Add(time.Hour))
-	for _, c := range []struct {
-		srv  string
-		want int
-	}{{x.wl1.ID, 0}, {x.wl2.ID, 1}, {wl3.ID, 1}} {
-		if got := queued(c.srv); got != c.want {
-			t.Fatalf("an hour later, pre-copies queued onto %s = %d, want %d", c.srv, got, c.want)
+	x.wantQueuedPreCopies(t, "an hour later", map[string]int{x.wl1.ID: 0, x.wl2.ID: 1})
+}
+
+// TestPreCopyDeliversOnce: a version a copy (of any reason) delivered is
+// never pre-copied again onto that server (spec §5.10): not when the agent
+// reports its import failed, however long ago, and not when the agent no
+// longer reports it or reports it missing (the drift self-heal's, within
+// its bound).
+func TestPreCopyDeliversOnce(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64")
+	for i, srv := range []string{x.wl1.ID, x.wl2.ID, wl3.ID} {
+		x.definition(t, "wlc_"+strconv.Itoa(i), srv, testImageRef("1"))
+	}
+	// wl1: a switch copy was delivered three hours ago; its import failed.
+	x.preCopyJobAt(t, "sjb_import_wl1", x.wl1.ID, "9", ImageCopyReasonSwitch, routing.StorageJobDone, "", x.e.now.Add(-3*time.Hour))
+	x.entries[x.wl1.ID] = []WorkloadImageEntry{{Image: testImageRef("9"), State: "failed", Code: "image.import_mismatch"}}
+	x.noteCaps(x.wl1.ID)
+	// wl2: a pre-copy was delivered ten minutes ago; the agent's sample since
+	// does not report it.
+	x.preCopyJobAt(t, "sjb_gone_wl2", x.wl2.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobDone, "", x.e.now.Add(-10*time.Minute))
+	x.noteCaps(x.wl2.ID)
+	// wl3: a pre-copy was delivered; the agent reports it missing.
+	x.preCopyJobAt(t, "sjb_missing_wl3", wl3.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobDone, "", x.e.now.Add(-10*time.Minute))
+	x.entries[wl3.ID] = []WorkloadImageEntry{{Image: testImageRef("9"), State: "missing"}}
+	x.noteCaps(wl3.ID)
+	for _, at := range []time.Time{x.e.now, x.e.now.Add(25 * time.Hour)} {
+		x.preCopyPass(t, at)
+		x.wantQueuedPreCopies(t, at.String(), map[string]int{x.wl1.ID: 0, x.wl2.ID: 0, wl3.ID: 0})
+	}
+}
+
+// TestPreCopySkipsActiveCopy: a manual rollout of the version on its way to
+// a server stands in for the pre-copy there.
+func TestPreCopySkipsActiveCopy(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_a", x.wl1.ID, testImageRef("1"))
+	x.definition(t, "wlc_b", x.wl2.ID, testImageRef("1"))
+	x.imageCopyJob(t, "sjb_manual_wl1", x.wl1.ID, imageDigest("9"), routing.StorageJobRunning, "", x.e.now)
+	x.preCopyPass(t, x.e.now)
+	x.wantQueuedPreCopies(t, "with a manual copy", map[string]int{x.wl1.ID: 0, x.wl2.ID: 1})
+}
+
+// TestPreCopyNeedsBothModules: with the workload or the storage module off,
+// the pass queues nothing.
+func TestPreCopyNeedsBothModules(t *testing.T) {
+	for _, off := range []string{"workload", "storage"} {
+		x := newSwitchFixture(t)
+		x.definition(t, "wlc_a", x.wl1.ID, testImageRef("1"))
+		if off == "workload" {
+			setWorkloadModule(t, x.e.svc, false)
+		} else {
+			setStorageModules(t, x.e.svc, false, false)
+		}
+		x.preCopyPass(t, x.e.now)
+		if jobs, _ := x.e.routes.StorageJobsByTargetKind(x.e.ctx, x.wl1.ID, routing.StorageJobCopy, false, 0); len(jobs) != 0 {
+			t.Fatalf("%s module off: copies = %+v", off, jobs)
 		}
 	}
 }
