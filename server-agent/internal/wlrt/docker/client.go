@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,9 +49,12 @@ const NetworkPrefix = "op-wl-"
 
 // Reason classes carried by *Error.
 const (
-	ReasonUnreachable       = "docker_unreachable"
-	ReasonNoAccess          = "docker_no_access"
-	ReasonImagePullFailed   = "image_pull_failed"
+	ReasonUnreachable     = "docker_unreachable"
+	ReasonNoAccess        = "docker_no_access"
+	ReasonImagePullFailed = "image_pull_failed"
+	// ReasonImageLoadFailed: POST /images/load answered 200 but its message
+	// stream carried an error, or was unreadable.
+	ReasonImageLoadFailed   = "image_load_failed"
 	ReasonLimitsUnsupported = "limits_unsupported"
 	ReasonNotFound          = "not_found"
 	ReasonDaemonError       = "docker_error"
@@ -96,7 +100,17 @@ type Client struct {
 	// failure, so a restarted or upgraded daemon is negotiated afresh).
 	mu      sync.Mutex
 	version string
+	// store is the image store the last Info reported (storeClassic or
+	// storeContainerd; "" before Info and after a connection-level
+	// failure). InspectImage reads it to tell whether an image ID is a
+	// config digest.
+	store string
 }
+
+const (
+	storeClassic    = "classic"
+	storeContainerd = "containerd"
+)
 
 // New returns a client that reaches the daemon only through dial (network
 // "unix", addr socket).
@@ -297,7 +311,7 @@ func (c *Client) apiVersion(ctx context.Context) (string, error) {
 // failure: the daemon may come back as another version.
 func (c *Client) forgetVersion() {
 	c.mu.Lock()
-	c.version = ""
+	c.version, c.store = "", ""
 	c.mu.Unlock()
 }
 
@@ -341,7 +355,9 @@ func (c *Client) negotiate(ctx context.Context) (string, error) {
 
 // do sends one request to the negotiated API version and returns the
 // response; transport failures are classified (and drop the negotiated
-// version), ctx errors pass through.
+// version), ctx errors pass through. A body that is an io.Reader is streamed
+// as it is (send) and can be sent once only: a refused version then fails
+// the call with docker_error, and the next call negotiates afresh.
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
 	v, err := c.apiVersion(ctx)
 	if err != nil {
@@ -364,6 +380,9 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr 
 	// longer overlaps fails this very call with docker_api_unsupported.
 	_ = resp.Body.Close()
 	c.forgetVersion()
+	if _, streamed := body.(io.Reader); streamed {
+		return nil, fail(ReasonDaemonError)
+	}
 	nv, err := c.apiVersion(ctx)
 	if err != nil {
 		return nil, err
@@ -390,10 +409,15 @@ func versionRefused(resp *http.Response) (bool, *http.Response) {
 	return strings.Contains(strings.ToLower(string(peek)), "client version"), resp
 }
 
-// send sends one request to path as it is (no version prefix).
+// send sends one request to path as it is (no version prefix). A body that
+// is an io.Reader is streamed as a tar (application/x-tar); any other non-nil
+// body is sent as JSON.
 func (c *Client) send(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
 	var rd io.Reader
-	if body != nil {
+	contentType := "application/json"
+	if r, streamed := body.(io.Reader); streamed {
+		rd, contentType = r, "application/x-tar"
+	} else if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, fail(ReasonDaemonError)
@@ -406,7 +430,7 @@ func (c *Client) send(ctx context.Context, method, path string, q url.Values, hd
 		return nil, fail(ReasonDaemonError)
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	for k, v := range hdr {
 		req.Header[k] = v
@@ -1011,6 +1035,130 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 		mem -= cache
 	}
 	return Stats{CPUTotalNanos: raw.CPU.Usage.Total, MemoryBytes: mem}, nil
+}
+
+// containerdSnapshotter is the DriverStatus value of a daemon that uses the
+// containerd image store.
+const containerdSnapshotter = "io.containerd.snapshotter.v1"
+
+// DaemonInfo is the part of GET /info the image store needs.
+type DaemonInfo struct {
+	// ContainerdStore: the daemon keeps images in the containerd image
+	// store (the default of fresh Docker 29 installs); otherwise the
+	// classic graph-driver store.
+	ContainerdStore bool
+	DockerRootDir   string
+}
+
+// Info reads the daemon's image store and data root (GET /info). The
+// containerd store is recognised by a DriverStatus value of
+// io.containerd.snapshotter.v1. The answer is remembered for InspectImage.
+func (c *Client) Info(ctx context.Context) (DaemonInfo, error) {
+	var raw struct {
+		DockerRootDir string     `json:"DockerRootDir"`
+		DriverStatus  [][]string `json:"DriverStatus"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/info"}, &raw, http.StatusOK); err != nil {
+		return DaemonInfo{}, err
+	}
+	info := DaemonInfo{DockerRootDir: raw.DockerRootDir}
+	for _, pair := range raw.DriverStatus {
+		for _, v := range pair {
+			if v == containerdSnapshotter {
+				info.ContainerdStore = true
+			}
+		}
+	}
+	store := storeClassic
+	if info.ContainerdStore {
+		store = storeContainerd
+	}
+	c.mu.Lock()
+	c.store = store
+	c.mu.Unlock()
+	return info, nil
+}
+
+// maxLoadDetail bounds the daemon text LoadImage logs.
+const maxLoadDetail = 512
+
+// LoadImage streams tar (a docker-archive or an OCI layout) to
+// POST /images/load?quiet=1 and reads the daemon's message stream to its
+// end. The daemon can answer 200 and carry a failure only in that stream
+// ({"errorDetail":…,"error":…}): such a message, or a stream that is not
+// JSON, fails with image_load_failed. The daemon's text is logged (bounded)
+// and never returned. There is no deadline of its own: the caller bounds
+// the load with ctx.
+func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
+	resp, err := c.do(ctx, http.MethodPost, "/images/load", url.Values{"quiet": {"1"}}, nil, tar)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return statusErr(resp, false)
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody))
+	for {
+		var msg struct {
+			Error       string `json:"error"`
+			ErrorDetail *struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
+		err := dec.Decode(&msg)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.Warn("docker: the image load answered an unreadable message stream")
+			return fail(ReasonImageLoadFailed)
+		}
+		if msg.Error != "" || msg.ErrorDetail != nil {
+			detail := msg.Error
+			if detail == "" {
+				detail = msg.ErrorDetail.Message
+			}
+			if len(detail) > maxLoadDetail {
+				detail = detail[:maxLoadDetail]
+			}
+			slog.Warn("docker: the image load failed", "detail", detail)
+			return fail(ReasonImageLoadFailed)
+		}
+	}
+}
+
+// ImageInfo is the part of an image inspect the image store needs.
+type ImageInfo struct {
+	// ID is the image ID: the config digest in the classic store, the
+	// manifest (or index) digest in the containerd store.
+	ID string
+	// ConfigDigest is the image's config digest when the daemon reveals
+	// it: the ID, once Info reported the classic store. It is empty in the
+	// containerd store, whose inspect carries no config digest and which
+	// cannot look an image up by it, and before Info was called.
+	ConfigDigest string
+}
+
+// InspectImage inspects the image ref (a name, name:tag or ID) with
+// GET /images/{ref}/json. An absent image is ReasonNotFound.
+func (c *Client) InspectImage(ctx context.Context, ref string) (ImageInfo, error) {
+	var raw struct {
+		ID string `json:"Id"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/images/" + ref + "/json"}, &raw, http.StatusOK); err != nil {
+		return ImageInfo{}, err
+	}
+	info := ImageInfo{ID: raw.ID}
+	c.mu.Lock()
+	if c.store == storeClassic {
+		info.ConfigDigest = raw.ID
+	}
+	c.mu.Unlock()
+	return info, nil
 }
 
 // RemoveImage removes an image by reference or id.

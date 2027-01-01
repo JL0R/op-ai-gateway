@@ -5,6 +5,7 @@ package ocitest
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -67,12 +68,13 @@ func Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Platform is one platform's manifest, config and layer of a Fixture.
+// Platform is one platform's manifest, config and layers of a Fixture.
 type Platform struct {
 	Name         string // os/arch or os/arch/variant
 	ManifestHex  string
 	ConfigHex    string
-	LayerHex     string
+	LayerHex     string   // the first layer
+	LayerHexes   []string // every layer, in manifest order
 	ManifestData []byte
 }
 
@@ -125,11 +127,79 @@ func Image(t testing.TB, platforms ...string) Fixture {
 			"schemaVersion": 2, "mediaType": mtManifest,
 			"config": desc(mtConfig, configData), "layers": []any{desc(mtLayer, layerData)},
 		})
-		p := Platform{Name: name, ManifestHex: Hex(manifestData), ConfigHex: Hex(configData), LayerHex: Hex(layerData), ManifestData: manifestData}
+		p := Platform{
+			Name: name, ManifestHex: Hex(manifestData), ConfigHex: Hex(configData), LayerHex: Hex(layerData),
+			LayerHexes: []string{Hex(layerData)}, ManifestData: manifestData,
+		}
 		f.Blobs[p.ManifestHex], f.Blobs[p.ConfigHex], f.Blobs[p.LayerHex] = manifestData, configData, layerData
 		f.Platforms = append(f.Platforms, p)
 	}
 	return f
+}
+
+// LoadableImage builds a fixture a Docker daemon can load (Image's cannot:
+// its layer is no tar and its config has no rootfs.diff_ids). Per platform
+// name (os/arch[/variant]) it holds two layers, each a real tar of one file
+// stored gzip-compressed, and a config whose rootfs.diff_ids name the
+// uncompressed tars in manifest order.
+func LoadableImage(t testing.TB, platforms ...string) Fixture {
+	t.Helper()
+	return LoadableImageTitled(t, "fixture", platforms...)
+}
+
+// LoadableImageTitled is LoadableImage whose config label
+// org.opencontainers.image.title and layer contents carry title, so fixtures
+// of different titles share no blob.
+func LoadableImageTitled(t testing.TB, title string, platforms ...string) Fixture {
+	t.Helper()
+	f := Fixture{t: t, Blobs: map[string][]byte{}}
+	for _, name := range platforms {
+		os, arch, variant := split(name)
+		var layers []any
+		var diffIDs, hexes []string
+		for i := range 2 {
+			raw := Tar(t, Entry{Name: fmt.Sprintf("op-fixture-%d.txt", i), Body: []byte(fmt.Sprintf("%s: layer %d of %s\n", title, i, name))})
+			gz := gzipOf(t, raw)
+			f.Blobs[Hex(gz)] = gz
+			layers = append(layers, desc(mtLayer, gz))
+			diffIDs = append(diffIDs, "sha256:"+Hex(raw))
+			hexes = append(hexes, Hex(gz))
+		}
+		cfg := map[string]any{
+			"architecture": arch, "os": os, "created": "2026-01-01T00:00:00Z",
+			"config": map[string]any{"Cmd": []string{"/op-fixture"}, "Labels": map[string]string{"org.opencontainers.image.title": title}},
+			"rootfs": map[string]any{"type": "layers", "diff_ids": diffIDs},
+		}
+		if variant != "" {
+			cfg["variant"] = variant
+		}
+		configData := jsonOf(t, cfg)
+		manifestData := jsonOf(t, map[string]any{
+			"schemaVersion": 2, "mediaType": mtManifest,
+			"config": desc(mtConfig, configData), "layers": layers,
+		})
+		p := Platform{
+			Name: name, ManifestHex: Hex(manifestData), ConfigHex: Hex(configData), LayerHex: hexes[0],
+			LayerHexes: hexes, ManifestData: manifestData,
+		}
+		f.Blobs[p.ManifestHex], f.Blobs[p.ConfigHex] = manifestData, configData
+		f.Platforms = append(f.Platforms, p)
+	}
+	return f
+}
+
+// gzipOf compresses b deterministically (no name, no modification time).
+func gzipOf(t testing.TB, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // WithManifest replaces the manifest of platform i by the result of mutate

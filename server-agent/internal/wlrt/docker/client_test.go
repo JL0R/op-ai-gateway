@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,12 @@ import (
 	"testing"
 	"time"
 )
+
+// TestMain keeps the daemon text LoadImage logs out of the test output.
+func TestMain(m *testing.M) {
+	slog.SetDefault(slog.New(slog.DiscardHandler))
+	os.Exit(m.Run())
+}
 
 // fakeEngine serves h behind an engine that reports API 1.47 (minimum 1.24)
 // on GET /version and /_ping, so the client negotiates 1.41.
@@ -650,5 +657,140 @@ func TestClientInspectReadsTheConfiguredUser(t *testing.T) {
 	info, err := c.Inspect(t.Context(), "a")
 	if err != nil || info.User != "999:998" {
 		t.Fatalf("info %+v, %v", info, err)
+	}
+}
+
+func TestInfoDetectsContainerdStore(t *testing.T) {
+	status := `[["Backing Filesystem","extfs"],["Supports d_type","true"]]`
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1.41/info" {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = io.WriteString(w, `{"Driver":"x","DockerRootDir":"/srv/docker","DriverStatus":`+status+`}`)
+	})
+	info, err := c.Info(t.Context())
+	if err != nil || info.ContainerdStore || info.DockerRootDir != "/srv/docker" {
+		t.Fatalf("classic: %+v %v", info, err)
+	}
+	status = `[["driver-type","io.containerd.snapshotter.v1"]]`
+	info, err = c.Info(t.Context())
+	if err != nil || !info.ContainerdStore {
+		t.Fatalf("containerd: %+v %v", info, err)
+	}
+	status = `null`
+	if info, err = c.Info(t.Context()); err != nil || info.ContainerdStore {
+		t.Fatalf("no DriverStatus: %+v %v", info, err)
+	}
+}
+
+func TestLoadImageStreamsBody(t *testing.T) {
+	archive := bytes.Repeat([]byte("tar-bytes "), 100_000) // larger than any pipe buffer
+	var got []byte
+	var query, ctype string
+	answer := func(w http.ResponseWriter) {
+		_, _ = io.WriteString(w, `{"stream":"Loaded image: op-images.invalid/a:1\n"}`+"\r\n")
+	}
+	c, sock := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1.41/images/load" {
+			w.WriteHeader(404)
+			return
+		}
+		query, ctype = r.URL.RawQuery, r.Header.Get("Content-Type")
+		got, _ = io.ReadAll(r.Body)
+		answer(w)
+	})
+	pr, pw := io.Pipe()
+	go func() {
+		_, err := pw.Write(archive)
+		_ = pw.CloseWithError(err)
+	}()
+	if err := c.LoadImage(t.Context(), pr); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, archive) || query != "quiet=1" || ctype != "application/x-tar" {
+		t.Fatalf("body %d bytes (want %d), query %q, content type %q", len(got), len(archive), query, ctype)
+	}
+
+	// A load can fail behind HTTP 200: the error is only in the stream.
+	for name, body := range map[string]string{
+		"error":        `{"errorDetail":{"message":"invalid image JSON TOPSECRET /var/lib/docker"},"error":"invalid image JSON TOPSECRET /var/lib/docker"}`,
+		"error detail": `{"stream":"x"}` + "\n" + `{"errorDetail":{"message":"TOPSECRET"}}`,
+		"not json":     `TOPSECRET`,
+	} {
+		answer = func(w http.ResponseWriter) { _, _ = io.WriteString(w, body) }
+		err := c.LoadImage(t.Context(), bytes.NewReader(archive))
+		if ReasonOf(err) != ReasonImageLoadFailed {
+			t.Errorf("%s: err = %v", name, err)
+		} else if strings.Contains(err.Error(), "TOPSECRET") || strings.Contains(err.Error(), sock) {
+			t.Errorf("%s: daemon text leaked: %v", name, err)
+		}
+	}
+	answer = func(w http.ResponseWriter) {
+		w.WriteHeader(500)
+		_, _ = io.WriteString(w, `{"message":"TOPSECRET"}`)
+	}
+	if err := c.LoadImage(t.Context(), bytes.NewReader(archive)); ReasonOf(err) != ReasonDaemonError || strings.Contains(err.Error(), "TOPSECRET") {
+		t.Errorf("HTTP 500: err = %v", err)
+	}
+}
+
+func TestLoadImageVersionRefusedIsNotResent(t *testing.T) {
+	loads := 0
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1.41/images/load" {
+			loads++
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"message":"client version 1.41 is too old"}`)
+		}
+	})
+	if err := c.LoadImage(t.Context(), bytes.NewReader([]byte("tar"))); ReasonOf(err) != ReasonDaemonError {
+		t.Fatalf("err = %v", err)
+	}
+	if loads != 1 {
+		t.Errorf("%d loads: a streamed body cannot be sent twice", loads)
+	}
+}
+
+func TestInspectImageNotFound(t *testing.T) {
+	containerd := false
+	c, _ := fakeEngine(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.41/info":
+			ds := `[]`
+			if containerd {
+				ds = `[["driver-type","io.containerd.snapshotter.v1"]]`
+			}
+			_, _ = io.WriteString(w, `{"DriverStatus":`+ds+`}`)
+		case "/v1.41/images/op-images.invalid/agent-codex:1.2.0/json":
+			_, _ = io.WriteString(w, `{"Id":"sha256:aaa","RepoTags":["op-images.invalid/agent-codex:1.2.0"]}`)
+		default:
+			w.WriteHeader(404)
+			_, _ = io.WriteString(w, `{"message":"No such image: TOPSECRET"}`)
+		}
+	})
+	if _, err := c.InspectImage(t.Context(), "sha256:bbb"); ReasonOf(err) != ReasonNotFound || strings.Contains(err.Error(), "TOPSECRET") {
+		t.Fatalf("err = %v", err)
+	}
+	// The store is unknown before Info: no config digest.
+	info, err := c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0")
+	if err != nil || info.ID != "sha256:aaa" || info.ConfigDigest != "" {
+		t.Fatalf("before Info: %+v %v", info, err)
+	}
+	// The classic store's image ID is its config digest.
+	if _, err := c.Info(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ = c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0"); info.ConfigDigest != "sha256:aaa" {
+		t.Errorf("classic: %+v", info)
+	}
+	// The containerd store's ID is a manifest digest; it reports no config digest.
+	containerd = true
+	if _, err := c.Info(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ = c.InspectImage(t.Context(), "op-images.invalid/agent-codex:1.2.0"); info.ID != "sha256:aaa" || info.ConfigDigest != "" {
+		t.Errorf("containerd: %+v", info)
 	}
 }

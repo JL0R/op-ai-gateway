@@ -25,7 +25,7 @@ ADR-198.
 
 ### Task 10 spike: Docker load identity in both image stores (2027-01-01): proceed
 
-Live tests `server-agent/internal/wlrt/images/spike_live_test.go` (skip unless
+Live tests `server-agent/internal/wlrt/images/spike_live_test.go`, since Task 13 `live_test.go` (skip unless
 `OP_TEST_DOCKER_ADDR` is set). Fixture: one linux/arm64 layer (a real tar, gzip as stored),
 config `sha256:2382f374e9e64ee208e087d53345c135571bebc3ef4474422f954ef133df6be3`, layer gzip
 `sha256:269c0196ee43d3898d663a8585f50912c9943daf1cf0054d6e8fa720d0270b72`, layer tar (diff ID)
@@ -67,6 +67,23 @@ both daemons (both report a minimum of 1.40).
     loads with HTTP 200, and `Id` = the **full index** digest.
   - `ocitest.Image` is not loadable into either store (the layer is no tar, the config has no
     `rootfs.diff_ids`); live tests need a real layer.
+
+### Task 13: the image store (`wlrt/images`), live facts (2027-01-01)
+
+`live_test.go` drives `Store.Import` through the real client on Docker Desktop 29.10.1
+(classic) and `docker:29-dind` 29.10.2 (containerd): the IDs are the config digest and the
+platform manifest digest as the spike found; a second Import does not load; Collect removes
+the image. New facts:
+
+- Both stores answer a broken load with HTTP 200 and the error in the message stream
+  (classic: a config blob the archive does not carry; containerd: an OCI layout without
+  `index.json`). The client reads it as `image_load_failed`.
+- The containerd store loads, and tags, without any error: `ocitest.Image` (a layer that is no
+  tar, a config without `rootfs`), an index whose manifest blob is absent or does not match its
+  digest, and a manifest naming an absent config. Its identity check (tag → manifest digest)
+  therefore does not prove the content arrived; the store relies on streaming every verified
+  blob, a cut stream failing the request. Whether a container create then fails was not
+  checked.
 
 ## Next
 
