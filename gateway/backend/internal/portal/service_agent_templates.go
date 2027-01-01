@@ -154,45 +154,43 @@ type AgentTemplateContainerDTO struct {
 // state of the container (the container states, so a server without the
 // workload role or an offline agent shows up), with agent_unsupported and the
 // Reason agents.agent_unsupported when the server's agent does not declare
-// workload_agent. Container and ResourceGroupIDs are set only for a caller who
-// manages the template; the usable list shows neither the image nor the
-// environment.
+// workload_agent. Container, ResourceGroupIDs and InstancesRunning (the number
+// of active sessions) are set only for a caller who manages the template; the
+// usable list shows neither the image nor the environment.
 type AgentTemplateDTO struct {
-	ID                        string   `json:"id"`
-	Slug                      string   `json:"slug"`
-	Name                      string   `json:"name"`
-	Description               string   `json:"description"`
-	ContainerID               string   `json:"container_id"`
-	OwnerUserID               *string  `json:"owner_user_id"`
-	Personal                  bool     `json:"personal"`
-	RepoURL                   string   `json:"repo_url"`
-	RepoRef                   string   `json:"repo_ref"`
-	RepoUserEditable          bool     `json:"repo_user_editable"`
-	RepoHosts                 []string `json:"repo_hosts"`
-	MaxSessions               int      `json:"max_sessions"`
-	IdleTimeoutSeconds        int      `json:"idle_timeout_seconds"`
-	MaxSessionSeconds         int      `json:"max_session_seconds"`
-	Approval                  string   `json:"approval"`
-	BindRunTokenAddress       bool     `json:"bind_run_token_address"`
-	CatalogAllowHTTP          bool     `json:"catalog_allow_http"`
-	ApprovalWaitSeconds       int      `json:"approval_wait_seconds"`
-	TaskPermissionWaitSeconds int      `json:"task_permission_wait_seconds"`
-	InitialMode               string   `json:"initial_mode"`
-	DefaultModel              string   `json:"default_model"`
-	SyncMode                  string   `json:"sync_mode"`
-	SyncIntervalSeconds       int      `json:"sync_interval_seconds"`
-	WorkspaceUID              int      `json:"workspace_uid"`
-	WorkspaceGID              int      `json:"workspace_gid"`
-	StateDir                  string   `json:"state_dir"`
-	State                     string   `json:"state"`
-	Reason                    string   `json:"reason,omitempty"`
-	// InstancesRunning is the number of active sessions of the template, set
-	// in the manager views only.
-	InstancesRunning *int                       `json:"instances_running,omitempty"`
-	Container        *AgentTemplateContainerDTO `json:"container,omitempty"`
-	ResourceGroupIDs []string                   `json:"resource_group_ids"`
-	CreatedAt        time.Time                  `json:"created_at"`
-	UpdatedAt        time.Time                  `json:"updated_at"`
+	ID                        string                     `json:"id"`
+	Slug                      string                     `json:"slug"`
+	Name                      string                     `json:"name"`
+	Description               string                     `json:"description"`
+	ContainerID               string                     `json:"container_id"`
+	OwnerUserID               *string                    `json:"owner_user_id"`
+	Personal                  bool                       `json:"personal"`
+	RepoURL                   string                     `json:"repo_url"`
+	RepoRef                   string                     `json:"repo_ref"`
+	RepoUserEditable          bool                       `json:"repo_user_editable"`
+	RepoHosts                 []string                   `json:"repo_hosts"`
+	MaxSessions               int                        `json:"max_sessions"`
+	IdleTimeoutSeconds        int                        `json:"idle_timeout_seconds"`
+	MaxSessionSeconds         int                        `json:"max_session_seconds"`
+	Approval                  string                     `json:"approval"`
+	BindRunTokenAddress       bool                       `json:"bind_run_token_address"`
+	CatalogAllowHTTP          bool                       `json:"catalog_allow_http"`
+	ApprovalWaitSeconds       int                        `json:"approval_wait_seconds"`
+	TaskPermissionWaitSeconds int                        `json:"task_permission_wait_seconds"`
+	InitialMode               string                     `json:"initial_mode"`
+	DefaultModel              string                     `json:"default_model"`
+	SyncMode                  string                     `json:"sync_mode"`
+	SyncIntervalSeconds       int                        `json:"sync_interval_seconds"`
+	WorkspaceUID              int                        `json:"workspace_uid"`
+	WorkspaceGID              int                        `json:"workspace_gid"`
+	StateDir                  string                     `json:"state_dir"`
+	State                     string                     `json:"state"`
+	Reason                    string                     `json:"reason,omitempty"`
+	InstancesRunning          *int                       `json:"instances_running,omitempty"`
+	Container                 *AgentTemplateContainerDTO `json:"container,omitempty"`
+	ResourceGroupIDs          []string                   `json:"resource_group_ids"`
+	CreatedAt                 time.Time                  `json:"created_at"`
+	UpdatedAt                 time.Time                  `json:"updated_at"`
 }
 
 // Input is the template as an update body: the template fields and the

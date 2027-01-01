@@ -146,17 +146,17 @@ type WorkloadContainerDTO struct {
 	LeaseHolderServerName string `json:"lease_holder_server_name,omitempty"`
 	// Since, Restarts, ExitCode and MemoryBytes are the agent's report; they
 	// are set only while the state itself comes from the agent.
-	Since       *time.Time `json:"since,omitempty"`
-	Restarts    int        `json:"restarts"`
-	ExitCode    *int       `json:"exit_code,omitempty"`
-	MemoryBytes uint64     `json:"memory_bytes"`
 	// InstancesRunning is the number of active instances of an instanced
 	// definition (agent, per-user MCP); absent for a single-instance
-	// container. 0 when none run or the agent has not reported.
-	InstancesRunning *int      `json:"instances_running,omitempty"`
-	ResourceGroupIDs []string  `json:"resource_group_ids"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	// container, 0 when none run or the agent has not reported.
+	Since            *time.Time `json:"since,omitempty"`
+	Restarts         int        `json:"restarts"`
+	ExitCode         *int       `json:"exit_code,omitempty"`
+	MemoryBytes      uint64     `json:"memory_bytes"`
+	InstancesRunning *int       `json:"instances_running,omitempty"`
+	ResourceGroupIDs []string   `json:"resource_group_ids"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
 }
 
 // validRegistryAuth reports whether a registry credential is the pull
