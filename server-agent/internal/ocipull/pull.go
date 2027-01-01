@@ -275,7 +275,7 @@ func (p *Puller) Pull(ctx context.Context, ref, registryAuth string) (Image, err
 	if err != nil {
 		return Image{}, err
 	}
-	cfg, err := parseConfig(raw)
+	cfg, err := ParseConfig(raw)
 	if err != nil {
 		return Image{}, err
 	}
@@ -444,8 +444,10 @@ func checkManifest(m manifestDoc) ([]Layer, error) {
 	return layers, nil
 }
 
-// parseConfig extracts the run configuration of a config blob.
-func parseConfig(raw []byte) (Config, error) {
+// ParseConfig extracts the run configuration of a config blob (a pulled
+// one, or one the image store read from a delivered layout). A blob that is
+// no image config is a *PullError (config_invalid).
+func ParseConfig(raw []byte) (Config, error) {
 	var doc struct {
 		Config struct {
 			Entrypoint   []string            `json:"Entrypoint"`

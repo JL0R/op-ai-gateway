@@ -7,8 +7,10 @@ import (
 	"errors"
 	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/ociimage/ocitest"
+	"op-ai-server-agent/internal/ocipull"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -511,4 +513,129 @@ func TestImportRollbackFailureKeepsVerifiedImage(t *testing.T) {
 	if ts.entry(refOf(r)) != nil || d.has(r.Image.ConfigDigest) || c.count("remove job-1") != 1 {
 		t.Errorf("calls %v: the kept image was not collected", c.changes())
 	}
+}
+
+// TestStoreLocalImage pins what the VM backend's disk source gets: the
+// entry's platform image under the index digest, with the config and the
+// layers read from the layout, and the verified layer blobs by path below
+// the images root. It answers while the import prepares the VM (the entry
+// is still in flight) and after it finished.
+func TestStoreLocalImage(t *testing.T) {
+	f := ocitest.LoadableImage(t, "linux/amd64", "linux/arm64")
+	setup := func(t *testing.T) (testStore, Request) {
+		t.Helper()
+		c := &calls{}
+		vm := &fakeVM{calls: c}
+		ts := newTestStore(t, nil, vm, c)
+		r := ts.stage(t, f, "job-1", "agent-codex", "1.2.0", "linux/arm64")
+		type answer struct {
+			img    ocipull.Image
+			layers map[string]string
+			ok     bool
+		}
+		var during answer
+		vm.onPrepare = func(image string) {
+			during.img, during.layers, during.ok = ts.LocalImage(image)
+		}
+		ts.mustImport(t, r)
+		if !during.ok {
+			t.Fatal("LocalImage found nothing while the import prepared the VM")
+		}
+		after := answer{}
+		after.img, after.layers, after.ok = ts.LocalImage(refOf(r))
+		if !after.ok || !reflect.DeepEqual(after, during) {
+			t.Fatalf("LocalImage after the import = %+v, during = %+v", after, during)
+		}
+		return ts, r
+	}
+
+	t.Run("the platform image from the layout", func(t *testing.T) {
+		ts, r := setup(t)
+		img, layers, ok := ts.LocalImage(refOf(r))
+		if !ok {
+			t.Fatal("LocalImage found nothing")
+		}
+		p := f.Platforms[1]
+		if img.Digest != r.Image.IndexDigest {
+			t.Errorf("Digest = %s, want the index digest", img.Digest)
+		}
+		if !bytes.Equal(img.RawConfig, f.Blobs[p.ConfigHex]) {
+			t.Errorf("RawConfig = %s, want the config blob", img.RawConfig)
+		}
+		if !slices.Equal(img.Config.Cmd, []string{"/op-fixture"}) {
+			t.Errorf("Config = %+v", img.Config)
+		}
+		var digests []string
+		for _, l := range img.Layers {
+			digests = append(digests, l.Digest)
+			h := strings.TrimPrefix(l.Digest, "sha256:")
+			if l.Size != int64(len(f.Blobs[h])) || l.MediaType != ocipull.MediaTypeOCILayerGzip {
+				t.Errorf("layer %+v", l)
+			}
+			path := layers[l.Digest]
+			if !filepath.IsAbs(path) || !strings.HasPrefix(path, ts.opts.Dir+string(filepath.Separator)) {
+				t.Errorf("layer path %q is not below the images root", path)
+			}
+			if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, f.Blobs[h]) {
+				t.Errorf("layer %s at its path: %v", l.Digest, err)
+			}
+		}
+		var want []string
+		for _, h := range p.LayerHexes {
+			want = append(want, "sha256:"+h)
+		}
+		if !slices.Equal(digests, want) || len(layers) != len(want) {
+			t.Errorf("layers %v (paths %v), want %v in manifest order", digests, layers, want)
+		}
+	})
+	t.Run("unknown refs", func(t *testing.T) {
+		ts, r := setup(t)
+		for _, ref := range []string{
+			ociimage.ImageRef("agent-codex", "sha256:"+strings.Repeat("e", 64)),
+			"registry.example/agent-codex@" + r.Image.IndexDigest,
+			"",
+		} {
+			if _, _, ok := ts.LocalImage(ref); ok {
+				t.Errorf("LocalImage(%q) found an image", ref)
+			}
+		}
+	})
+	t.Run("a tampered layer", func(t *testing.T) {
+		ts, r := setup(t)
+		path := filepath.Join(r.Path, "blobs", "sha256", f.Platforms[1].LayerHexes[0])
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("tampered"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+			t.Error("LocalImage gave a layout whose layer fails its digest")
+		}
+	})
+	t.Run("a layer behind a symlink", func(t *testing.T) {
+		ts, r := setup(t)
+		h := f.Platforms[1].LayerHexes[0]
+		path := filepath.Join(r.Path, "blobs", "sha256", h)
+		moved := filepath.Join(r.Path, "moved-layer")
+		if err := os.Rename(path, moved); err != nil {
+			t.Fatal(err)
+		}
+		// Relative, so the root's own rule (no escape) lets it through.
+		if err := os.Symlink(filepath.Join("..", "..", "moved-layer"), path); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+			t.Error("LocalImage gave a layer that is a symlink")
+		}
+	})
+	t.Run("the layout gone", func(t *testing.T) {
+		ts, r := setup(t)
+		if err := os.RemoveAll(r.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+			t.Error("LocalImage gave an image whose layout is gone")
+		}
+	})
 }

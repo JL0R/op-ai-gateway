@@ -2,11 +2,14 @@ package images
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"op-ai-server-agent/internal/ociimage"
+	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/transfer"
 	"op-ai-server-agent/internal/wlrt/docker"
 	"os"
@@ -368,6 +371,93 @@ func indexDigest(root *os.Root, dir string) string {
 		return ""
 	}
 	return top.Manifests[0].Digest
+}
+
+// LocalImage gives the VM backend's disk source the storage-delivered image
+// ref: the platform image of its entry (Digest = the index digest; the
+// config and layers read from the layout) and, by layer digest, the
+// absolute path of each layer blob below the images root. An import in
+// flight counts: Import prepares the VM before the entry is finished.
+//
+// The layout at <Dir>/<name>/<version> is re-verified first (OpenPlatform)
+// and must still be the image the entry names; every layer must be a
+// regular file, never a symlink, so the backend links only verified bytes.
+// ok is false when the store holds no such ref or the layout fails.
+func (s *Store) LocalImage(ref string) (ocipull.Image, map[string]string, bool) {
+	_, indexDigest, ok := ociimage.ParseImageRef(ref)
+	if !ok {
+		return ocipull.Image{}, nil, false
+	}
+	s.mu.Lock()
+	e := s.inflight[ref]
+	if e == nil {
+		e = s.entries[ref]
+	}
+	e = cloneEntry(e)
+	s.mu.Unlock()
+	if e == nil {
+		return ocipull.Image{}, nil, false
+	}
+	r := Request{
+		JobID: e.jobs(), Name: e.Name, Version: e.Version, Path: filepath.Join(s.opts.Dir, e.Name, e.Version),
+		Image: transfer.ImageCopy{
+			IndexDigest: indexDigest, Platform: e.Platform, ManifestDigest: e.ManifestDigest, ConfigDigest: e.ConfigDigest,
+		},
+	}
+	root, rel, pi, err := s.open(context.Background(), r)
+	if err != nil {
+		code := CodeImportFailed
+		if se, ok := errors.AsType[*Error](err); ok {
+			code = se.Code
+		}
+		slog.Warn("images: a delivered image is unavailable to the VM", "image", e.Name, "version", e.Version, "code", code)
+		return ocipull.Image{}, nil, false
+	}
+	defer root.Close()
+	img, layers, err := localImage(root, s.opts.Dir, rel, indexDigest, pi)
+	if err != nil {
+		slog.Warn("images: a delivered image is unavailable to the VM", "image", e.Name, "version", e.Version, "code", CodeImportFailed)
+		return ocipull.Image{}, nil, false
+	}
+	return img, layers, true
+}
+
+// localImage builds LocalImage's answer from the verified platform image pi
+// of the layout rel below root (the images root dir).
+func localImage(root *os.Root, dir, rel, indexDigest string, pi ociimage.PlatformImage) (ocipull.Image, map[string]string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return ocipull.Image{}, nil, err
+	}
+	blobs := filepath.Join(rel, "blobs", "sha256")
+	chex := strings.TrimPrefix(pi.Config.Digest, ocipull.DigestPrefix)
+	raw, err := root.ReadFile(filepath.Join(blobs, chex))
+	if err != nil {
+		return ocipull.Image{}, nil, err
+	}
+	// Read again after OpenPlatform: the bytes handed on are checked here.
+	if sum := sha256.Sum256(raw); hex.EncodeToString(sum[:]) != chex {
+		return ocipull.Image{}, nil, errors.New("images: the config blob changed")
+	}
+	cfg, err := ocipull.ParseConfig(raw)
+	if err != nil {
+		return ocipull.Image{}, nil, err
+	}
+	img := ocipull.Image{Digest: indexDigest, Config: cfg, RawConfig: raw}
+	layers := make(map[string]string, len(pi.Layers))
+	for _, l := range pi.Layers {
+		name := filepath.Join(blobs, strings.TrimPrefix(l.Digest, ocipull.DigestPrefix))
+		fi, err := root.Lstat(name)
+		if err != nil {
+			return ocipull.Image{}, nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return ocipull.Image{}, nil, errors.New("images: a layer blob is no regular file")
+		}
+		img.Layers = append(img.Layers, ocipull.Layer{Digest: l.Digest, MediaType: l.MediaType, Size: l.Size})
+		layers[l.Digest] = filepath.Join(dir, name)
+	}
+	return img, layers, nil
 }
 
 // prepare runs VM.Prepare for ref, bounded by PrepareTimeout. The backend's

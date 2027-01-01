@@ -18,6 +18,10 @@ const (
 	ReasonRootfsPrepareFailed = "rootfs_prepare_failed"
 	ReasonImagePullFailed     = "image_pull_failed"
 	ReasonImageDigestRequired = "image_digest_required"
+	// ReasonImageNotDelivered: a storage-delivered image
+	// (op-images.invalid/...) the image store does not hold, or whose
+	// layout no longer verifies. It is never pulled.
+	ReasonImageNotDelivered = "image_not_delivered"
 	// ReasonNotRunning: the instance's workload does not run (exec, dial,
 	// attach, pause, stats).
 	ReasonNotRunning = "not_running"

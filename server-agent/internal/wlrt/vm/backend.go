@@ -48,11 +48,15 @@ type Options struct {
 	// reason they are unusable.
 	Host func(ctx context.Context) (Tools, string)
 	// Puller is required unless Source is set; New then builds the rootfs
-	// cache and Source = the OCI source on Puller and that cache.
+	// cache and Source = the disk source over the OCI source on Puller and
+	// that cache.
 	Puller *ocipull.Puller
-	// Source resolves images (tests and a later "disk" source); nil → the
-	// OCI source above.
-	Source                 ImageSource
+	// Source resolves images (tests); nil → the disk source above.
+	Source ImageSource
+	// LocalImages gives the disk source the storage-delivered images (the
+	// image store); nil → none is delivered, and such a ref still never
+	// reaches the Puller.
+	LocalImages            LocalImages
 	ScratchMB, RootfsMaxMB int
 	AgentVersion           string
 
@@ -164,7 +168,7 @@ func New(o Options) (*Backend, error) {
 	})
 	b.runs = b.cache.runs
 	if b.src == nil {
-		b.src = newOCISource(o.Puller, b.cache)
+		b.src = newDiskSource(newOCISource(o.Puller, b.cache), o.LocalImages)
 	}
 	return b, nil
 }
@@ -175,7 +179,8 @@ func (b *Backend) Usable() string {
 	return reason
 }
 
-// Prepare resolves image (pull and rootfs preparation). Every error is an
+// Prepare resolves image (pull, or the image store's layout for a
+// storage-delivered image, and rootfs preparation). Every error is an
 // *Error.
 func (b *Backend) Prepare(ctx context.Context, image, auth string) error {
 	_, err := b.src.Resolve(ctx, image, auth)

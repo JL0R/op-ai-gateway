@@ -275,10 +275,16 @@ type fakeVM struct {
 	prepareErr error
 	block      bool
 	removeErr  error
+	// onPrepare, when set, runs inside Prepare (as the VM backend's disk
+	// source asks the store for the image).
+	onPrepare func(image string)
 }
 
 func (v *fakeVM) Prepare(ctx context.Context, image, auth string) error {
 	v.calls.add("vm.prepare " + image + " auth=" + auth)
+	if v.onPrepare != nil {
+		v.onPrepare(image)
+	}
 	if v.block {
 		<-ctx.Done()
 		return ctx.Err()
