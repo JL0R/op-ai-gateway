@@ -91,6 +91,7 @@ var allowedDeps = map[string][]string{
 	},
 	"cmd/op-guest":        {"internal/opguest"},
 	"cmd/op-guest-bundle": {"internal/vmguest"},
+	"cmd/op-image-pack":   {"internal/imagepack"},
 	"internal/agent": {
 		"internal/certinstall",
 		"internal/collector",
@@ -135,6 +136,7 @@ var allowedDeps = map[string][]string{
 	"internal/vmproto":     {},
 	"internal/helper":      {"internal/collector", "internal/sample"},
 	"internal/hostpower":   {"internal/collector"},
+	"internal/imagepack":   {"internal/ociimage", "internal/ocipull"},
 	"internal/workload":    {"internal/sample", "internal/wlrt/docker"},
 	"internal/wlrt":        {"internal/areaclient", "internal/areacrypt", "internal/areasync", "internal/cacheseal", "internal/fsx", "internal/gwapi", "internal/ociimage", "internal/sample", "internal/wlrt/docker", "internal/wlrt/vm"},
 	"internal/wlrt/docker": {},

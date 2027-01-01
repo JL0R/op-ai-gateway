@@ -1,0 +1,17 @@
+{
+  "name": "agent-codex",
+  "config": {
+    "User": "node",
+    "WorkingDir": "/workspace",
+    "Entrypoint": ["/usr/local/bin/entrypoint.sh"],
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "NODE_VERSION=24.24.0",
+      "YARN_VERSION=1.22.22",
+      "CODEX_PATH=/usr/local/bin/codex-vendored"
+    ]
+  },
+  "labels": {
+    "org.opencontainers.image.version": "2.16.1"
+  }
+}
