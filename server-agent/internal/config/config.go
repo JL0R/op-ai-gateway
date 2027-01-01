@@ -994,7 +994,11 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	if cfg.WorkloadVMGuestDir == "" {
 		cfg.WorkloadVMGuestDir = DefaultWorkloadVMGuestDir
 	}
-	if cfg.WorkloadImageDir == "" && (cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU) {
+	// Only a Linux host derives an image root: the install store that takes the
+	// image copies runs there. Windows and macOS hosts with an opt-in would
+	// open a ledger and a consumer that can only report every dir unusable,
+	// so an image root is set explicitly there or not at all.
+	if cfg.WorkloadImageDir == "" && configGOOS == "linux" && (cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU) {
 		cfg.WorkloadImageDir = filepath.Join(filepath.Dir(cfg.RuntimeCachePath), DefaultWorkloadImageDirName)
 		cfg.workloadImageDirDerived = true
 		// An agent that upgrades with a Docker or QEMU opt-in must still
@@ -1040,8 +1044,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	return cfg, nil
 }
 
-// configGOOS is the OS resolveHelperSocket decides for; a variable so tests
-// can exercise the Linux and non-Linux branches on any host.
+// configGOOS is the OS resolveHelperSocket and the default workload_image_dir
+// decide for; a variable so tests can exercise the Linux and non-Linux
+// branches on any host.
 var configGOOS = runtime.GOOS
 
 // defaultHelperSocket is the Linux default for helper_socket. It equals

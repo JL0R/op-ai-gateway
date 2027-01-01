@@ -3553,6 +3553,7 @@ func TestStorageAreasDirOverlapRefused(t *testing.T) {
 // (no copy target for images). The image index lives beside the runtime cache
 // too, and the image root is listed in the disk telemetry.
 func TestWorkloadImageDirDefault(t *testing.T) {
+	setConfigGOOS(t, "linux")
 	for _, optIn := range []string{`"workload_allow_docker":true`, `"workload_allow_qemu":true,"workload_vm_dir":"/var/lib/op-agent/vm"`} {
 		cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json",`+optIn+`}`, nil)
 		if err != nil {
@@ -3591,6 +3592,26 @@ func TestWorkloadImageDirDefault(t *testing.T) {
 	}
 }
 
+// TestWorkloadImageDirNotDerivedOffLinux: a Windows or macOS host with a Docker
+// opt-in derives no image root (no install store runs there); an explicit
+// workload_image_dir is still honoured.
+func TestWorkloadImageDirNotDerivedOffLinux(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin"} {
+		setConfigGOOS(t, goos)
+		cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_allow_docker":true}`, nil)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", goos, err)
+		}
+		if cfg.WorkloadImageDir != "" || cfg.ImagesConfigured() {
+			t.Errorf("%s: WorkloadImageDir = %q, want none derived", goos, cfg.WorkloadImageDir)
+		}
+		cfg, err = loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/srv/images"}`, nil)
+		if err != nil || cfg.WorkloadImageDir != "/srv/images" {
+			t.Errorf("%s: explicit dir: %q, %v", goos, cfg.WorkloadImageDir, err)
+		}
+	}
+}
+
 // TestWorkloadImageDirMustStayApart: the image root is a managed tree of its
 // own (its .staging is swept like an install dir's), so an install dir
 // nested in it, or equal to it, is refused, naming workload_image_dir; and the
@@ -3619,6 +3640,7 @@ func TestWorkloadImageDirMustStayApart(t *testing.T) {
 // conflicting setting and no path. The same dir set explicitly fails
 // startup.
 func TestDerivedWorkloadImageDirConflictDisablesImages(t *testing.T) {
+	setConfigGOOS(t, "linux")
 	cases := []struct{ name, body, key string }{
 		{"vm dir equal", `"workload_allow_qemu":true,"workload_vm_dir":"/var/lib/op-agent/images"`, "workload_vm_dir"},
 		{"install dir nested", `"workload_allow_docker":true,"install_binaries_dir":"/var/lib/op-agent/images/bin"`, "install_binaries_dir"},
