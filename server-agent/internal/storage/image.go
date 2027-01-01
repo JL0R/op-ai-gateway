@@ -154,26 +154,37 @@ func layoutFiles(u *uploadSession, dir string, img ociimage.Image) ([]installFil
 	}
 	files := make([]installFile, 0, len(rels))
 	for _, rel := range rels {
-		if !validImageLayoutRel(rel) {
-			return nil, errors.New("storage: invalid image layout path")
-		}
-		staged := dir + "/" + rel
-		fi, err := u.root.Lstat(staged)
+		f, err := layoutInstallFile(u, dir, rel)
 		if err != nil {
 			return nil, err
 		}
-		if !fi.Mode().IsRegular() {
-			return nil, errNotRegular
-		}
-		sum, isBlob := strings.CutPrefix(rel, imageBlobsDir)
-		if !isBlob {
-			if sum, err = hashFile(u.srv.ctx, u.root, staged, sha256.New()); err != nil {
-				return nil, err
-			}
-		}
-		files = append(files, installFile{rel: rel, staged: staged, size: fi.Size(), sum: sum})
+		files = append(files, f)
 	}
 	return files, nil
+}
+
+// layoutInstallFile is the install file of the layout file rel below dir: a
+// regular file whose SHA-256 is its blob name, or is hashed here for
+// oci-layout and index.json.
+func layoutInstallFile(u *uploadSession, dir, rel string) (installFile, error) {
+	if !validImageLayoutRel(rel) {
+		return installFile{}, errors.New("storage: invalid image layout path")
+	}
+	staged := dir + "/" + rel
+	fi, err := u.root.Lstat(staged)
+	if err != nil {
+		return installFile{}, err
+	}
+	if !fi.Mode().IsRegular() {
+		return installFile{}, errNotRegular
+	}
+	sum, isBlob := strings.CutPrefix(rel, imageBlobsDir)
+	if !isBlob {
+		if sum, err = hashFile(u.srv.ctx, u.root, staged, sha256.New()); err != nil {
+			return installFile{}, err
+		}
+	}
+	return installFile{rel: rel, staged: staged, size: fi.Size(), sum: sum}, nil
 }
 
 // imageResult is the wire form of an image read from an archive.

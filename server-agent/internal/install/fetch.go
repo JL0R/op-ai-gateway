@@ -170,18 +170,7 @@ func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
 		seen[i] = true
 	}
 	var before int64
-	pull := func(idx []int) error {
-		for _, i := range idx {
-			if err := j.pullFile(ctx, ep, i, before); err != nil {
-				return err
-			}
-			before += j.spec.Package.Files[i].Size
-			if j.afterFile != nil {
-				j.afterFile(before)
-			}
-		}
-		return nil
-	}
+	pull := func(idx []int) error { return j.pullFiles(ctx, ep, idx, &before) }
 	if err := pull(head); err != nil {
 		return err
 	}
@@ -207,6 +196,21 @@ func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
 		return err
 	}
 	j.pullSet = set
+	return nil
+}
+
+// pullFiles pulls the package files idx in order; before is the bytes of the
+// files pulled so far, which it advances file by file, telling afterFile.
+func (j *copyJob) pullFiles(ctx context.Context, ep **endpoint, idx []int, before *int64) error {
+	for _, i := range idx {
+		if err := j.pullFile(ctx, ep, i, *before); err != nil {
+			return err
+		}
+		*before += j.spec.Package.Files[i].Size
+		if j.afterFile != nil {
+			j.afterFile(*before)
+		}
+	}
 	return nil
 }
 

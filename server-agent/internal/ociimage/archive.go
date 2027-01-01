@@ -21,6 +21,12 @@ const (
 	attestationManifest     = "attestation-manifest"
 )
 
+// The files of an OCI layout besides its blobs.
+const (
+	layoutIndexFile  = "index.json"
+	layoutMarkerFile = "oci-layout"
+)
+
 // layerTypes are the layer media types an image may carry. zstd is left out on
 // purpose: Docker's classic image store (and any daemon before 25) cannot load
 // a zstd layer, so the copy to such a host would fail late and opaquely; an
@@ -189,45 +195,13 @@ type blobSource struct {
 // loadPlatform resolves one manifest descriptor into a platform image. ok is
 // false when the entry is skipped.
 func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage, ok bool, err error) {
-	if d.Annotations[annotationReferenceType] == attestationManifest {
-		return PlatformImage{}, false, nil
-	}
-	if !isManifest(d.MediaType) {
-		return PlatformImage{}, false, fail(CodeMediaType)
-	}
-	var plat Platform
-	if d.Platform != nil {
-		if plat, ok = NormalizePlatform(*d.Platform); !ok {
-			return PlatformImage{}, false, nil
-		}
-	}
-	mhex, valid := digestHex(d.Digest)
-	if !valid || d.Size < 0 {
-		return PlatformImage{}, false, fail(CodeManifestInvalid)
-	}
-	if d.Size > lim.MaxDocBytes {
-		return PlatformImage{}, false, fail(CodeTooLarge)
-	}
-	if size, found := src.size(mhex); !found {
-		return PlatformImage{}, false, missing(src)
-	} else if size != d.Size {
-		return PlatformImage{}, false, fail(CodeManifestInvalid)
-	}
-	raw, err := src.doc(mhex)
-	if err != nil {
+	plat, mhex, ok, err := describePlatform(d, lim)
+	if err != nil || !ok {
 		return PlatformImage{}, false, err
 	}
-	cfgDesc, layers, err := ParseManifestBlobs(raw, lim)
-	if err != nil {
+	cfgDesc, layers, ok, err := loadManifestBlobs(d, mhex, src, lim)
+	if err != nil || !ok {
 		return PlatformImage{}, false, err
-	}
-	for _, b := range append([]Descriptor{cfgDesc}, layers...) {
-		h, _ := digestHex(b.Digest)
-		if size, found := src.size(h); !found {
-			return PlatformImage{}, false, missing(src)
-		} else if size != b.Size {
-			return PlatformImage{}, false, fail(CodeManifestInvalid)
-		}
 	}
 	chex, _ := digestHex(cfgDesc.Digest)
 	craw, err := src.doc(chex)
@@ -238,14 +212,8 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 	if err := json.Unmarshal(craw, &cfg); err != nil {
 		return PlatformImage{}, false, fail(CodeManifestInvalid)
 	}
-	cfgPlat, cfgOK := NormalizePlatform(cfg.Platform)
-	if d.Platform == nil {
-		if !cfgOK {
-			return PlatformImage{}, false, nil
-		}
-		plat = cfgPlat
-	} else if !cfgOK || cfgPlat != plat {
-		return PlatformImage{}, false, fail(CodeManifestInvalid)
+	if plat, ok, err = configPlatform(d.Platform, plat, cfg.Platform); err != nil || !ok {
+		return PlatformImage{}, false, err
 	}
 	pi = PlatformImage{
 		Platform: plat,
@@ -258,6 +226,87 @@ func loadPlatform(d rawDescriptor, src blobSource, lim Limits) (pi PlatformImage
 	}
 	pi.Layers = layers
 	return pi, true, nil
+}
+
+// describePlatform checks the descriptor d of an image manifest and returns
+// the platform it declares (zero without one) and the hex of its digest. ok
+// is false, with no error, for an entry that is skipped: an attestation, or
+// a platform that is not supported.
+func describePlatform(d rawDescriptor, lim Limits) (plat Platform, mhex string, ok bool, err error) {
+	if d.Annotations[annotationReferenceType] == attestationManifest {
+		return plat, "", false, nil
+	}
+	if !isManifest(d.MediaType) {
+		return plat, "", false, fail(CodeMediaType)
+	}
+	if d.Platform != nil {
+		if plat, ok = NormalizePlatform(*d.Platform); !ok {
+			return plat, "", false, nil
+		}
+	}
+	mhex, valid := digestHex(d.Digest)
+	if !valid || d.Size < 0 {
+		return plat, "", false, fail(CodeManifestInvalid)
+	}
+	if d.Size > lim.MaxDocBytes {
+		return plat, "", false, fail(CodeTooLarge)
+	}
+	return plat, mhex, true, nil
+}
+
+// loadManifestBlobs reads the manifest d (digest hex mhex) from src and
+// checks that the blobs of its config and layers exist with the sizes it
+// names. ok is false, with no error, when a blob is missing in a source that
+// is not strict: the platform is skipped.
+func loadManifestBlobs(d rawDescriptor, mhex string, src blobSource, lim Limits) (cfgDesc Descriptor, layers []Descriptor, ok bool, err error) {
+	if present, err := checkBlobSize(src, mhex, d.Size); err != nil || !present {
+		return Descriptor{}, nil, false, err
+	}
+	raw, err := src.doc(mhex)
+	if err != nil {
+		return Descriptor{}, nil, false, err
+	}
+	cfgDesc, layers, err = ParseManifestBlobs(raw, lim)
+	if err != nil {
+		return Descriptor{}, nil, false, err
+	}
+	for _, b := range append([]Descriptor{cfgDesc}, layers...) {
+		h, _ := digestHex(b.Digest)
+		if present, err := checkBlobSize(src, h, b.Size); err != nil || !present {
+			return Descriptor{}, nil, false, err
+		}
+	}
+	return cfgDesc, layers, true, nil
+}
+
+// checkBlobSize checks that the blob h exists in src with the size want.
+// present is false, with no error, for a missing blob of a source that is
+// not strict: the platform is skipped.
+func checkBlobSize(src blobSource, h string, want int64) (present bool, err error) {
+	size, found := src.size(h)
+	if !found {
+		return false, missing(src)
+	}
+	if size != want {
+		return false, fail(CodeManifestInvalid)
+	}
+	return true, nil
+}
+
+// configPlatform settles the platform of an image from its descriptor's
+// (declared, when the descriptor has one, as plat) and its config's
+// (cfgRaw). Without a declared platform the config's is taken, or the image
+// is skipped (ok false) when the config has none; a declared platform the
+// config does not match is an invalid manifest.
+func configPlatform(declared *Platform, plat Platform, cfgRaw Platform) (Platform, bool, error) {
+	cfgPlat, cfgOK := NormalizePlatform(cfgRaw)
+	if declared == nil {
+		return cfgPlat, cfgOK, nil
+	}
+	if !cfgOK || cfgPlat != plat {
+		return Platform{}, false, fail(CodeManifestInvalid)
+	}
+	return plat, true, nil
 }
 
 func missing(src blobSource) error {
@@ -319,14 +368,9 @@ func normalizeEntryName(name string, dir bool) string {
 // the canonical index blob and every blob of every accepted platform. Blobs of
 // skipped platforms are not kept. On any error nothing is left below dir.
 func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim Limits) (img Image, err error) {
-	created := true
-	if f, oerr := dst.Open(dir); oerr == nil {
-		names, rerr := f.Readdirnames(1)
-		_ = f.Close()
-		if rerr != nil && !errors.Is(rerr, io.EOF) || len(names) > 0 {
-			return Image{}, errDirNotEmpty
-		}
-		created = false
+	created, err := checkArchiveDir(dst, dir)
+	if err != nil {
+		return Image{}, err
 	}
 	blobDir := filepath.Join(dir, "blobs", "sha256")
 	defer func() {
@@ -351,7 +395,27 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 	if err != nil {
 		return Image{}, err
 	}
-	src := blobSource{
+	pc := &platformCollector{lim: lim, blobs: blobs, src: archiveBlobSource(dst, blobDir, blobs, lim)}
+	for _, d := range idx.Manifests {
+		if err := pc.addManifest(d); err != nil {
+			return Image{}, err
+		}
+	}
+	if len(pc.platforms) == 0 {
+		return Image{}, fail(CodeNoPlatform)
+	}
+	platforms := pc.platforms
+	slices.SortFunc(platforms, func(a, b PlatformImage) int { return strings.Compare(a.Platform.String(), b.Platform.String()) })
+	if err := removeUnusedBlobs(dst, blobDir, blobs, platforms); err != nil {
+		return Image{}, err
+	}
+	return writeLayout(ctx, dst, dir, platforms)
+}
+
+// archiveBlobSource is the blob source of the blobs just written below
+// blobDir of dst.
+func archiveBlobSource(dst *os.Root, blobDir string, blobs map[string]int64, lim Limits) blobSource {
+	return blobSource{
 		size: func(h string) (int64, bool) { s, ok := blobs[h]; return s, ok },
 		doc: func(h string) ([]byte, error) {
 			if blobs[h] > lim.MaxDocBytes {
@@ -364,60 +428,87 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 			return b, nil
 		},
 	}
-	var platforms []PlatformImage
-	add := func(d rawDescriptor) error {
-		pi, ok, err := loadPlatform(d, src, lim)
-		if err != nil || !ok {
-			return err
-		}
-		if slices.ContainsFunc(platforms, func(p PlatformImage) bool { return p.Platform == pi.Platform }) {
-			return fail(CodePlatformDuplicate)
-		}
-		platforms = append(platforms, pi)
+}
+
+// checkArchiveDir checks that dir below dst is absent or empty; created is
+// true when it is absent.
+func checkArchiveDir(dst *os.Root, dir string) (created bool, err error) {
+	f, oerr := dst.Open(dir)
+	if oerr != nil {
+		return true, nil
+	}
+	names, rerr := f.Readdirnames(1)
+	_ = f.Close()
+	if rerr != nil && !errors.Is(rerr, io.EOF) || len(names) > 0 {
+		return false, errDirNotEmpty
+	}
+	return false, nil
+}
+
+// platformCollector gathers the platform images an archive's index lists,
+// directly or through a nested index, from the blobs the archive carried.
+type platformCollector struct {
+	lim       Limits
+	blobs     map[string]int64
+	src       blobSource
+	platforms []PlatformImage
+}
+
+// add loads the platform of the manifest descriptor d and keeps it, when
+// the entry is not skipped; a second image of the same platform is refused.
+func (c *platformCollector) add(d rawDescriptor) error {
+	pi, ok, err := loadPlatform(d, c.src, c.lim)
+	if err != nil || !ok {
+		return err
+	}
+	if slices.ContainsFunc(c.platforms, func(p PlatformImage) bool { return p.Platform == pi.Platform }) {
+		return fail(CodePlatformDuplicate)
+	}
+	c.platforms = append(c.platforms, pi)
+	return nil
+}
+
+// addManifest adds the platform of the index entry d, or, for an entry that
+// is itself an index, the platforms of its manifests (one level only).
+func (c *platformCollector) addManifest(d rawDescriptor) error {
+	if !isIndex(d.MediaType) {
+		return c.add(d)
+	}
+	if d.Annotations[annotationReferenceType] == attestationManifest {
 		return nil
 	}
-	for _, d := range idx.Manifests {
-		if !isIndex(d.MediaType) {
-			if err := add(d); err != nil {
-				return Image{}, err
-			}
-			continue
+	h, ok := digestHex(d.Digest)
+	if !ok || d.Size < 0 {
+		return fail(CodeManifestInvalid)
+	}
+	size, found := c.blobs[h]
+	if !found {
+		return fail(CodeBlobMissing)
+	}
+	if size != d.Size {
+		return fail(CodeManifestInvalid)
+	}
+	raw, err := c.src.doc(h)
+	if err != nil {
+		return err
+	}
+	nested, err := parseDoc(raw)
+	if err != nil {
+		return err
+	}
+	for _, nd := range nested.Manifests {
+		if isIndex(nd.MediaType) {
+			return fail(CodeManifestInvalid)
 		}
-		if d.Annotations[annotationReferenceType] == attestationManifest {
-			continue
-		}
-		h, ok := digestHex(d.Digest)
-		if !ok || d.Size < 0 {
-			return Image{}, fail(CodeManifestInvalid)
-		}
-		size, found := blobs[h]
-		if !found {
-			return Image{}, fail(CodeBlobMissing)
-		}
-		if size != d.Size {
-			return Image{}, fail(CodeManifestInvalid)
-		}
-		raw, err := src.doc(h)
-		if err != nil {
-			return Image{}, err
-		}
-		nested, err := parseDoc(raw)
-		if err != nil {
-			return Image{}, err
-		}
-		for _, nd := range nested.Manifests {
-			if isIndex(nd.MediaType) {
-				return Image{}, fail(CodeManifestInvalid)
-			}
-			if err := add(nd); err != nil {
-				return Image{}, err
-			}
+		if err := c.add(nd); err != nil {
+			return err
 		}
 	}
-	if len(platforms) == 0 {
-		return Image{}, fail(CodeNoPlatform)
-	}
-	slices.SortFunc(platforms, func(a, b PlatformImage) int { return strings.Compare(a.Platform.String(), b.Platform.String()) })
+	return nil
+}
+
+// removeUnusedBlobs removes the blobs of blobs that no platform needs.
+func removeUnusedBlobs(dst *os.Root, blobDir string, blobs map[string]int64, platforms []PlatformImage) error {
 	keep := map[string]bool{}
 	for _, p := range platforms {
 		for _, h := range p.blobHexes() {
@@ -427,11 +518,11 @@ func ReadArchive(ctx context.Context, r io.Reader, dst *os.Root, dir string, lim
 	for h := range blobs {
 		if !keep[h] {
 			if err := dst.Remove(filepath.Join(blobDir, h)); err != nil {
-				return Image{}, layoutWrite(err)
+				return layoutWrite(err)
 			}
 		}
 	}
-	return writeLayout(ctx, dst, dir, platforms)
+	return nil
 }
 
 func writeLayout(ctx context.Context, dst *os.Root, dir string, platforms []PlatformImage) (Image, error) {
@@ -445,8 +536,8 @@ func writeLayout(ctx context.Context, dst *os.Root, dir string, platforms []Plat
 		data []byte
 	}{
 		{filepath.Join(dir, "blobs", "sha256", h), raw},
-		{filepath.Join(dir, "index.json"), LayoutIndexJSON(digest, int64(len(raw)))},
-		{filepath.Join(dir, "oci-layout"), []byte(OCILayoutJSON)},
+		{filepath.Join(dir, layoutIndexFile), LayoutIndexJSON(digest, int64(len(raw)))},
+		{filepath.Join(dir, layoutMarkerFile), []byte(OCILayoutJSON)},
 	}
 	for _, f := range files {
 		if err := dst.WriteFile(f.name, f.data, 0o644); err != nil {
@@ -478,69 +569,92 @@ func cleanup(dst *os.Root, dir string, created bool) {
 // renamed), index.json is returned, the other allowed entries are checked and
 // discarded. It returns the size of every blob written.
 func readTar(ctx context.Context, r io.Reader, dst *os.Root, blobDir string, lim Limits) (map[string]int64, []byte, error) {
-	tr := tar.NewReader(ctxReader{ctx, r})
-	seen := map[string]bool{}
-	blobs := map[string]int64{}
-	var indexRaw []byte
-	var total int64
+	in := &tarIngest{
+		tr: tar.NewReader(ctxReader{ctx, r}), dst: dst, blobDir: blobDir, lim: lim,
+		seen: map[string]bool{}, blobs: map[string]int64{},
+	}
 	for {
-		hdr, err := tr.Next()
+		hdr, err := in.tr.Next()
 		if errors.Is(err, io.EOF) {
-			return blobs, indexRaw, nil
+			return in.blobs, in.indexRaw, nil
 		}
 		if err != nil {
 			return nil, nil, fail(CodeArchiveCorrupt)
 		}
-		if hdr.Typeflag == tar.TypeXGlobalHeader {
-			continue
-		}
-		name := normalizeEntryName(hdr.Name, hdr.Typeflag == tar.TypeDir)
-		if hdr.Typeflag == tar.TypeDir && (name == "" || name == ".") {
-			continue
-		}
-		if seen[name] {
-			return nil, nil, fail(CodeUnexpectedEntry)
-		}
-		seen[name] = true
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if name != "blobs" && name != "blobs/sha256" {
-				return nil, nil, fail(CodeUnexpectedEntry)
-			}
-		case tar.TypeReg:
-			if strings.HasSuffix(hdr.Name, "/") {
-				return nil, nil, fail(CodeUnexpectedEntry)
-			}
-			switch {
-			case name == "index.json":
-				if indexRaw, err = readDoc(tr, hdr.Size, lim); err != nil {
-					return nil, nil, err
-				}
-			case name == "oci-layout" || name == "manifest.json" || name == "repositories":
-				if _, err = readDoc(tr, hdr.Size, lim); err != nil {
-					return nil, nil, err
-				}
-			default:
-				h, ok := strings.CutPrefix(name, "blobs/sha256/")
-				if !ok || !isHex(h) {
-					return nil, nil, fail(CodeUnexpectedEntry)
-				}
-				if len(blobs)+1 > lim.MaxBlobs {
-					return nil, nil, fail(CodeTooManyBlobs)
-				}
-				if hdr.Size > lim.MaxTotalBytes-total {
-					return nil, nil, fail(CodeTooLarge)
-				}
-				total += hdr.Size
-				if err := writeBlob(tr, hdr.Size, dst, blobDir, h); err != nil {
-					return nil, nil, err
-				}
-				blobs[h] = hdr.Size
-			}
-		default:
-			return nil, nil, fail(CodeUnexpectedEntry)
+		if err := in.entry(hdr); err != nil {
+			return nil, nil, err
 		}
 	}
+}
+
+// tarIngest is the state of readTar's single pass over an archive.
+type tarIngest struct {
+	tr       *tar.Reader
+	dst      *os.Root
+	blobDir  string
+	lim      Limits
+	seen     map[string]bool
+	blobs    map[string]int64
+	indexRaw []byte
+	total    int64
+}
+
+// entry handles the tar entry hdr, whose content is the reader's current.
+func (in *tarIngest) entry(hdr *tar.Header) error {
+	if hdr.Typeflag == tar.TypeXGlobalHeader {
+		return nil
+	}
+	name := normalizeEntryName(hdr.Name, hdr.Typeflag == tar.TypeDir)
+	if hdr.Typeflag == tar.TypeDir && (name == "" || name == ".") {
+		return nil
+	}
+	if in.seen[name] {
+		return fail(CodeUnexpectedEntry)
+	}
+	in.seen[name] = true
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		if name != "blobs" && name != "blobs/sha256" {
+			return fail(CodeUnexpectedEntry)
+		}
+		return nil
+	case tar.TypeReg:
+		return in.regular(hdr, name)
+	}
+	return fail(CodeUnexpectedEntry)
+}
+
+// regular handles a regular file entry: the index, a document that is
+// checked and discarded, or a blob.
+func (in *tarIngest) regular(hdr *tar.Header, name string) error {
+	if strings.HasSuffix(hdr.Name, "/") {
+		return fail(CodeUnexpectedEntry)
+	}
+	switch {
+	case name == layoutIndexFile:
+		var err error
+		in.indexRaw, err = readDoc(in.tr, hdr.Size, in.lim)
+		return err
+	case name == layoutMarkerFile || name == "manifest.json" || name == "repositories":
+		_, err := readDoc(in.tr, hdr.Size, in.lim)
+		return err
+	}
+	h, ok := strings.CutPrefix(name, "blobs/sha256/")
+	if !ok || !isHex(h) {
+		return fail(CodeUnexpectedEntry)
+	}
+	if len(in.blobs)+1 > in.lim.MaxBlobs {
+		return fail(CodeTooManyBlobs)
+	}
+	if hdr.Size > in.lim.MaxTotalBytes-in.total {
+		return fail(CodeTooLarge)
+	}
+	in.total += hdr.Size
+	if err := writeBlob(in.tr, hdr.Size, in.dst, in.blobDir, h); err != nil {
+		return err
+	}
+	in.blobs[h] = hdr.Size
+	return nil
 }
 
 func readDoc(tr *tar.Reader, size int64, lim Limits) ([]byte, error) {

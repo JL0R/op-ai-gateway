@@ -69,19 +69,33 @@ func (s *Store) Reverify(ctx context.Context) {
 		}
 		kind = s.StoreKind()
 	}
-	type check struct {
-		ref, id, store string
-		docker, vm     bool
-		name, version  string
-		manifest       string
+	for _, c := range s.reverifyChecks() {
+		state, ok := s.verifiedState(ctx, c, kind)
+		if ok {
+			s.noteVerified(c, state)
+		}
 	}
-	var checks []check
+}
+
+// reverifyCheck is what Reverify reads of one entry: the Docker image it
+// holds (id in store) and whether the VM prepared it.
+type reverifyCheck struct {
+	ref, id, store string
+	docker, vm     bool
+	name, version  string
+	manifest       string
+}
+
+// reverifyChecks lists the checks of the entries that are present or
+// missing and have a Docker or a prepared VM image, sorted by reference.
+func (s *Store) reverifyChecks() []reverifyCheck {
+	var checks []reverifyCheck
 	s.mu.Lock()
 	for ref, e := range s.entries {
 		dockerEntry := s.opts.Docker != nil && e.Docker != nil
 		vmEntry := s.opts.VM != nil && e.VMPrepared
 		if (dockerEntry || vmEntry) && (e.State == StatePresent || e.State == StateMissing) {
-			c := check{ref: ref, docker: dockerEntry, vm: vmEntry, name: e.Name, version: e.Version, manifest: e.ManifestDigest}
+			c := reverifyCheck{ref: ref, docker: dockerEntry, vm: vmEntry, name: e.Name, version: e.Version, manifest: e.ManifestDigest}
 			if e.Docker != nil {
 				c.id, c.store = e.Docker.ImageID, e.Docker.Store
 			}
@@ -89,36 +103,48 @@ func (s *Store) Reverify(ctx context.Context) {
 		}
 	}
 	s.mu.Unlock()
-	slices.SortFunc(checks, func(a, b check) int { return strings.Compare(a.ref, b.ref) })
-	for _, c := range checks {
-		state := StatePresent
-		if c.docker {
-			state = StateMissing
-			if kind == "" || c.store == kind {
-				got, err := s.opts.Docker.InspectImage(ctx, c.id)
-				switch {
-				case err == nil && got.ID == c.id:
-					state = StatePresent
-				case err != nil && docker.ReasonOf(err) != docker.ReasonNotFound:
-					continue // unreachable or unknown: no verdict
-				}
+	slices.SortFunc(checks, func(a, b reverifyCheck) int { return strings.Compare(a.ref, b.ref) })
+	return checks
+}
+
+// verifiedState is the state the check c finds for its entry: present, or
+// missing when its Docker image is gone (or lives in another store than
+// kind, the daemon's) or the layout the VM prepares from is gone. ok is
+// false when the daemon is unreachable or the answer unknown: no verdict.
+func (s *Store) verifiedState(ctx context.Context, c reverifyCheck, kind string) (state string, ok bool) {
+	state = StatePresent
+	if c.docker {
+		state = StateMissing
+		if kind == "" || c.store == kind {
+			got, err := s.opts.Docker.InspectImage(ctx, c.id)
+			switch {
+			case err == nil && got.ID == c.id:
+				state = StatePresent
+			case err != nil && docker.ReasonOf(err) != docker.ReasonNotFound:
+				return "", false
 			}
 		}
-		if c.vm && state == StatePresent && !s.layoutPresent(c.name, c.version, c.manifest) {
-			state = StateMissing
-		}
-		s.mu.Lock()
-		e := s.entries[c.ref]
-		var changed *Entry
-		if e != nil && (e.Docker == nil || e.Docker.ImageID == c.id) && e.State != state &&
-			(e.State == StatePresent || e.State == StateMissing) {
-			e.State = state
-			changed = cloneEntry(e)
-		}
-		s.mu.Unlock()
-		if changed != nil {
-			s.logEntry(changed, state, "")
-		}
+	}
+	if c.vm && state == StatePresent && !s.layoutPresent(c.name, c.version, c.manifest) {
+		state = StateMissing
+	}
+	return state, true
+}
+
+// noteVerified sets the state of the entry of c to state when it still holds
+// the checked image and is present or missing, and logs the change.
+func (s *Store) noteVerified(c reverifyCheck, state string) {
+	s.mu.Lock()
+	e := s.entries[c.ref]
+	var changed *Entry
+	if e != nil && (e.Docker == nil || e.Docker.ImageID == c.id) && e.State != state &&
+		(e.State == StatePresent || e.State == StateMissing) {
+		e.State = state
+		changed = cloneEntry(e)
+	}
+	s.mu.Unlock()
+	if changed != nil {
+		s.logEntry(changed, state, "")
 	}
 }
 

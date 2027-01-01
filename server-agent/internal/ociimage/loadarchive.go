@@ -65,10 +65,10 @@ func WriteOCIArchive(w io.Writer, src *os.Root, dir string, pi PlatformImage, ta
 		return err
 	}
 	tw := tar.NewWriter(w)
-	if err := writeArchiveFile(tw, "oci-layout", []byte(OCILayoutJSON)); err != nil {
+	if err := writeArchiveFile(tw, layoutMarkerFile, []byte(OCILayoutJSON)); err != nil {
 		return err
 	}
-	if err := writeArchiveFile(tw, "index.json", index); err != nil {
+	if err := writeArchiveFile(tw, layoutIndexFile, index); err != nil {
 		return err
 	}
 	if err := writeArchiveBlobs(tw, src, dir, append([]Descriptor{pi.Manifest}, archiveBlobsOf(pi)...)); err != nil {

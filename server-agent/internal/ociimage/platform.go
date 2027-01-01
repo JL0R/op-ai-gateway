@@ -2,7 +2,6 @@ package ociimage
 
 import (
 	"context"
-	"op-ai-server-agent/internal/ocipull"
 	"op-ai-server-agent/internal/pkgfmt"
 	"os"
 	"path/filepath"
@@ -50,54 +49,12 @@ func ParseImageRef(ref string) (name, indexDigest string, ok bool) {
 // whose blobs are absent gives image.blob_missing.
 func OpenPlatform(ctx context.Context, src *os.Root, dir, platform string, lim Limits) (PlatformImage, error) {
 	blobDir := filepath.Join(dir, "blobs", "sha256")
-	rawTop, err := readSmall(src, filepath.Join(dir, "index.json"), lim)
+	id, ihex, err := readTopIndex(src, dir, lim)
 	if err != nil {
 		return PlatformImage{}, err
 	}
-	top, err := parseDoc(rawTop)
-	if err != nil {
-		return PlatformImage{}, err
-	}
-	if len(top.Manifests) != 1 || top.Manifests[0].MediaType != ocipull.MediaTypeOCIIndex {
-		return PlatformImage{}, fail(CodeManifestInvalid)
-	}
-	id := top.Manifests[0]
-	ihex, ok := digestHex(id.Digest)
-	if !ok {
-		return PlatformImage{}, fail(CodeManifestInvalid)
-	}
-	bs := blobSource{
-		strict: true,
-		size: func(h string) (int64, bool) {
-			info, err := src.Stat(filepath.Join(blobDir, h))
-			if err != nil || !info.Mode().IsRegular() {
-				return 0, false
-			}
-			return info.Size(), true
-		},
-		doc: func(h string) ([]byte, error) {
-			b, err := readSmall(src, filepath.Join(blobDir, h), lim)
-			if err != nil {
-				return nil, err
-			}
-			if sha256Hex(b) != h {
-				return nil, fail(CodeDigestMismatch)
-			}
-			return b, nil
-		},
-	}
-	size, found := bs.size(ihex)
-	if !found {
-		return PlatformImage{}, fail(CodeBlobMissing)
-	}
-	if size != id.Size {
-		return PlatformImage{}, fail(CodeManifestInvalid)
-	}
-	rawIdx, err := bs.doc(ihex)
-	if err != nil {
-		return PlatformImage{}, err
-	}
-	idx, err := parseDoc(rawIdx)
+	bs := platformBlobSource(src, blobDir, lim)
+	_, idx, err := readIndexBlob(bs, id, ihex)
 	if err != nil {
 		return PlatformImage{}, err
 	}
@@ -126,4 +83,29 @@ func OpenPlatform(ctx context.Context, src *os.Root, dir, platform string, lim L
 		}
 	}
 	return pi, nil
+}
+
+// platformBlobSource is the strict blob source of a layout below blobDir
+// that may lack the blobs of other platforms: a blob is looked up on disk.
+func platformBlobSource(src *os.Root, blobDir string, lim Limits) blobSource {
+	return blobSource{
+		strict: true,
+		size: func(h string) (int64, bool) {
+			info, err := src.Stat(filepath.Join(blobDir, h))
+			if err != nil || !info.Mode().IsRegular() {
+				return 0, false
+			}
+			return info.Size(), true
+		},
+		doc: func(h string) ([]byte, error) {
+			b, err := readSmall(src, filepath.Join(blobDir, h), lim)
+			if err != nil {
+				return nil, err
+			}
+			if sha256Hex(b) != h {
+				return nil, fail(CodeDigestMismatch)
+			}
+			return b, nil
+		},
+	}
 }

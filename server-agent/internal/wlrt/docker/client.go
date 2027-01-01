@@ -1084,6 +1084,12 @@ func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
 		logLoadFailure(resp.StatusCode, "http_error")
 		return statusErr(resp, false)
 	}
+	return readLoadStream(ctx, resp)
+}
+
+// readLoadStream reads the message stream of an image load answer to its
+// end (see LoadImage).
+func readLoadStream(ctx context.Context, resp *http.Response) error {
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody))
 	for {
 		var msg struct {
@@ -1095,20 +1101,27 @@ func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
 			return nil
 		}
 		if err != nil {
-			if ctx.Err() != nil {
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					logLoadFailure(resp.StatusCode, "timeout")
-				}
-				return ctx.Err()
-			}
-			logLoadFailure(resp.StatusCode, "stream_unreadable")
-			return fail(ReasonImageLoadFailed)
+			return loadStreamUnreadable(ctx, resp.StatusCode)
 		}
 		if msg.Error != "" || (len(msg.ErrorDetail) > 0 && string(msg.ErrorDetail) != "null") {
 			logLoadFailure(resp.StatusCode, "stream_error")
 			return fail(ReasonImageLoadFailed)
 		}
 	}
+}
+
+// loadStreamUnreadable is the error of a load stream that could not be read
+// (status is the HTTP status): the context's own error when it ended, else
+// image_load_failed.
+func loadStreamUnreadable(ctx context.Context, status int) error {
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			logLoadFailure(status, "timeout")
+		}
+		return ctx.Err()
+	}
+	logLoadFailure(status, "stream_unreadable")
+	return fail(ReasonImageLoadFailed)
 }
 
 // logLoadFailure writes the one log line of a failed load: the HTTP status

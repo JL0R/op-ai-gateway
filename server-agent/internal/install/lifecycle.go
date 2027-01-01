@@ -416,36 +416,14 @@ func (in *Installer) admitNative(st *jobState, j *copyJob, spec transfer.CopyJob
 // alone never makes an image job done.
 func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob) *jobState {
 	fail := func(err error) *jobState { return in.finishAdmit(st, failedReport(st.id, err)) }
-	if check := in.opts.ImageCheck; check != nil {
-		if err := check(spec); err != nil {
-			return fail(codedError(err, CodeImageNotAllowed))
-		}
-	}
-	dir, rel, err := in.finalPath(nil, placeOf(spec.Package))
+	dir, rel, err := in.imageAdmitTarget(spec)
 	if err != nil {
 		return fail(err)
 	}
-	if in.opts.OnInstalled == nil {
-		return fail(&Error{Code: CodeKindNotConfigured, Err: errors.New("no image store to hand image copies to")})
-	}
-	if in.opts.Ledger == nil {
-		return fail(&Error{Code: CodeLedgerUnavailable, Err: errors.New("an image copy needs the install ledger")})
-	}
 	abs := filepath.Join(dir, filepath.FromSlash(rel))
 	if rec, ok := in.opts.Ledger.Committed(spec.JobID); ok && rec.Kind == pkgfmt.KindImage && rec.Path == abs && rec.Target == "" {
-		j.imageRec = &rec
-		j.progress.BytesTotal = recordBytes(rec)
-		// The import still needs Docker's unpacked estimate, which the first
-		// run holds through its hand-over (runJob). A refusal removes the
-		// image: no later run would hand it over. Not when the store already
-		// holds the image (the restart came after the import): the hand-over
-		// only adopts it, Docker's unpacked layers already occupy the space,
-		// and a reservation that now fails would destroy a delivered image.
-		if held := in.opts.ImageHeld; held == nil || !held(spec.JobID) {
-			if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
-				in.removeImageLogged(spec.JobID)
-				return fail(err)
-			}
+		if err := in.admitCommittedImage(st, j, spec, rec, dir); err != nil {
+			return fail(err)
 		}
 	} else {
 		if err := in.replaceGoneImage(spec.JobID, abs); err != nil {
@@ -461,6 +439,49 @@ func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob)
 	// No dependencies: depsOK holds from the start.
 	st.job, st.dir, st.finalRel, st.depsOK = j, dir, rel, true
 	return st
+}
+
+// imageAdmitTarget is the first part of admitImage: the image check, the
+// final path's directory and relative path, and the image store and ledger
+// an image copy needs.
+func (in *Installer) imageAdmitTarget(spec transfer.CopyJob) (dir, rel string, err error) {
+	if check := in.opts.ImageCheck; check != nil {
+		if err := check(spec); err != nil {
+			return "", "", codedError(err, CodeImageNotAllowed)
+		}
+	}
+	dir, rel, err = in.finalPath(nil, placeOf(spec.Package))
+	if err != nil {
+		return "", "", err
+	}
+	if in.opts.OnInstalled == nil {
+		return "", "", &Error{Code: CodeKindNotConfigured, Err: errors.New("no image store to hand image copies to")}
+	}
+	if in.opts.Ledger == nil {
+		return "", "", &Error{Code: CodeLedgerUnavailable, Err: errors.New("an image copy needs the install ledger")}
+	}
+	return dir, rel, nil
+}
+
+// admitCommittedImage admits an image copy whose committed record rec of
+// this very job is at its path (see admitImage): no pull, only the unpacked
+// estimate for the import is reserved.
+func (in *Installer) admitCommittedImage(st *jobState, j *copyJob, spec transfer.CopyJob, rec Record, dir string) error {
+	j.imageRec = &rec
+	j.progress.BytesTotal = recordBytes(rec)
+	// The import still needs Docker's unpacked estimate, which the first
+	// run holds through its hand-over (runJob). A refusal removes the
+	// image: no later run would hand it over. Not when the store already
+	// holds the image (the restart came after the import): the hand-over
+	// only adopts it, Docker's unpacked layers already occupy the space,
+	// and a reservation that now fails would destroy a delivered image.
+	if held := in.opts.ImageHeld; held == nil || !held(spec.JobID) {
+		if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
+			in.removeImageLogged(spec.JobID)
+			return err
+		}
+	}
+	return nil
 }
 
 // replaceGoneImage removes the committed native image record at abs of a

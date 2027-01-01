@@ -434,41 +434,16 @@ func collectDir(ctx context.Context, dir string) ([]entry, func(), error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if name == "." {
-			return nil
+		if skip, err := skipRootfsName(name, de); skip {
+			return err
 		}
-		if volatile(name) {
-			if de.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		info, err := root.Lstat(name)
+		e, keep, err := dirEntryOf(root, name)
 		if err != nil {
 			return err
 		}
-		e := entry{name: name, mode: tarMode(info.Mode())}
-		e.uid, e.gid, e.inode = fileOwner(info)
-		m := info.Mode()
-		switch {
-		case m.IsRegular():
-			e.typ, e.size = tar.TypeReg, info.Size()
-			e.open = func() (io.ReadCloser, error) { return root.Open(name) }
-		case m.IsDir():
-			e.typ, e.inode = tar.TypeDir, ""
-		case m&fs.ModeSymlink != 0:
-			e.typ = tar.TypeSymlink
-			if e.link, err = root.Readlink(name); err != nil {
-				return err
-			}
-		case m&fs.ModeNamedPipe != 0:
-			e.typ = tar.TypeFifo
-		case m&(fs.ModeDevice|fs.ModeCharDevice|fs.ModeSocket) != 0:
-			return nil // devices and sockets do not belong in an image layer
-		default:
-			return errRootfs
+		if keep {
+			out = append(out, e)
 		}
-		out = append(out, e)
 		return nil
 	})
 	if err != nil {
@@ -476,6 +451,54 @@ func collectDir(ctx context.Context, dir string) ([]entry, func(), error) {
 		return nil, nil, err
 	}
 	return out, func() { _ = root.Close() }, nil
+}
+
+// skipRootfsName reports whether the walk of a rootfs leaves the file name
+// out: the root itself, or a volatile file, whose directory is skipped with
+// fs.SkipDir as err.
+func skipRootfsName(name string, de fs.DirEntry) (skip bool, err error) {
+	if name == "." {
+		return true, nil
+	}
+	if !volatile(name) {
+		return false, nil
+	}
+	if de.IsDir() {
+		return true, fs.SkipDir
+	}
+	return true, nil
+}
+
+// dirEntryOf is the entry of the file name in root, read without following
+// a symlink. keep is false for a device or socket, which does not belong in
+// an image layer; a file of another kind is errRootfs.
+func dirEntryOf(root *os.Root, name string) (e entry, keep bool, err error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return entry{}, false, err
+	}
+	e = entry{name: name, mode: tarMode(info.Mode())}
+	e.uid, e.gid, e.inode = fileOwner(info)
+	m := info.Mode()
+	switch {
+	case m.IsRegular():
+		e.typ, e.size = tar.TypeReg, info.Size()
+		e.open = func() (io.ReadCloser, error) { return root.Open(name) }
+	case m.IsDir():
+		e.typ, e.inode = tar.TypeDir, ""
+	case m&fs.ModeSymlink != 0:
+		e.typ = tar.TypeSymlink
+		if e.link, err = root.Readlink(name); err != nil {
+			return entry{}, false, err
+		}
+	case m&fs.ModeNamedPipe != 0:
+		e.typ = tar.TypeFifo
+	case m&(fs.ModeDevice|fs.ModeCharDevice|fs.ModeSocket) != 0:
+		return entry{}, false, nil // devices and sockets do not belong in an image layer
+	default:
+		return entry{}, false, errRootfs
+	}
+	return e, true, nil
 }
 
 // cleanTarName normalises a tar entry name to a relative slash path. It
@@ -516,12 +539,7 @@ func collectTar(ctx context.Context, name string) ([]entry, func(), error) {
 }
 
 func readTarEntries(ctx context.Context, tr *tar.Reader, spool *os.File) ([]entry, error) {
-	var (
-		out       []entry
-		offset    int64
-		nextInode int
-	)
-	byName := map[string]int{}
+	c := &tarCollector{spool: spool, byName: map[string]int{}}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -533,54 +551,84 @@ func readTarEntries(ctx context.Context, tr *tar.Reader, spool *os.File) ([]entr
 		if err != nil {
 			return nil, err
 		}
-		name, ok := cleanTarName(h.Name)
-		if !ok {
-			return nil, errRootfs
-		}
-		if name == "" {
-			continue // the root directory itself
-		}
-		e := entry{name: name, mode: h.Mode & 0o7777, uid: h.Uid, gid: h.Gid}
-		switch h.Typeflag {
-		case tar.TypeReg, tar.TypeGNUSparse:
-			n, err := io.Copy(spool, tr)
-			if err != nil {
-				return nil, err
-			}
-			e.typ, e.size = tar.TypeReg, n
-			e.open = sectionOpener(spool, offset, n)
-			offset += n
-		case tar.TypeDir:
-			e.typ = tar.TypeDir
-		case tar.TypeSymlink:
-			e.typ, e.link = tar.TypeSymlink, h.Linkname
-		case tar.TypeFifo:
-			e.typ = tar.TypeFifo
-		case tar.TypeLink:
-			target, ok := cleanTarName(h.Linkname)
-			i, found := byName[target]
-			if !ok || !found || out[i].typ == tar.TypeDir {
-				return nil, errRootfs
-			}
-			if out[i].inode == "" {
-				nextInode++
-				out[i].inode = fmt.Sprintf("tar:%d", nextInode)
-			}
-			e = out[i]
-			e.name = name
-		case tar.TypeChar, tar.TypeBlock:
-			continue // devices do not belong in an image layer
-		default:
-			return nil, errRootfs
-		}
-		if i, dup := byName[name]; dup {
-			out[i] = e
-		} else {
-			byName[name] = len(out)
-			out = append(out, e)
+		if err := c.add(h, tr); err != nil {
+			return nil, err
 		}
 	}
-	return slices.DeleteFunc(out, func(e entry) bool { return volatile(e.name) }), nil
+	return slices.DeleteFunc(c.out, func(e entry) bool { return volatile(e.name) }), nil
+}
+
+// tarCollector gathers the entries of a rootfs tar; the content of regular
+// files is spooled to spool.
+type tarCollector struct {
+	spool     *os.File
+	out       []entry
+	byName    map[string]int
+	offset    int64
+	nextInode int
+}
+
+// add takes the tar entry h, whose content tr reads. A later entry of the
+// same name replaces an earlier one.
+func (c *tarCollector) add(h *tar.Header, tr *tar.Reader) error {
+	name, ok := cleanTarName(h.Name)
+	if !ok {
+		return errRootfs
+	}
+	if name == "" {
+		return nil // the root directory itself
+	}
+	e := entry{name: name, mode: h.Mode & 0o7777, uid: h.Uid, gid: h.Gid}
+	switch h.Typeflag {
+	case tar.TypeReg, tar.TypeGNUSparse:
+		n, err := io.Copy(c.spool, tr)
+		if err != nil {
+			return err
+		}
+		e.typ, e.size = tar.TypeReg, n
+		e.open = sectionOpener(c.spool, c.offset, n)
+		c.offset += n
+	case tar.TypeDir:
+		e.typ = tar.TypeDir
+	case tar.TypeSymlink:
+		e.typ, e.link = tar.TypeSymlink, h.Linkname
+	case tar.TypeFifo:
+		e.typ = tar.TypeFifo
+	case tar.TypeLink:
+		linked, err := c.hardLink(h.Linkname)
+		if err != nil {
+			return err
+		}
+		e = linked
+		e.name = name
+	case tar.TypeChar, tar.TypeBlock:
+		return nil // devices do not belong in an image layer
+	default:
+		return errRootfs
+	}
+	if i, dup := c.byName[name]; dup {
+		c.out[i] = e
+	} else {
+		c.byName[name] = len(c.out)
+		c.out = append(c.out, e)
+	}
+	return nil
+}
+
+// hardLink is the entry a hard link to linkname shares: its target's, which
+// must be an earlier entry that is no directory, and now has an inode
+// identity.
+func (c *tarCollector) hardLink(linkname string) (entry, error) {
+	target, ok := cleanTarName(linkname)
+	i, found := c.byName[target]
+	if !ok || !found || c.out[i].typ == tar.TypeDir {
+		return entry{}, errRootfs
+	}
+	if c.out[i].inode == "" {
+		c.nextInode++
+		c.out[i].inode = fmt.Sprintf("tar:%d", c.nextInode)
+	}
+	return c.out[i], nil
 }
 
 func sectionOpener(f *os.File, off, n int64) func() (io.ReadCloser, error) {

@@ -730,8 +730,37 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 // holds the layout files and the blobs of the index, the manifest and the
 // config.
 func validateImageSpec(spec transfer.CopyJob) error {
+	if err := validateImageCopyFields(spec); err != nil {
+		return err
+	}
 	p, img := spec.Package, spec.Image
-	bad := func(msg string) error { return &Error{Code: CodeInvalidJob, Err: errors.New(msg)} }
+	bad := invalidImageJob
+	rels := make(map[string]bool, len(p.Files))
+	for _, f := range p.Files {
+		if !imageLayoutRel(f.RelPath) {
+			return bad("image file outside the OCI layout")
+		}
+		if h, ok := strings.CutPrefix(f.RelPath, imageBlobDir); ok && f.SHA256 != h {
+			return bad("image blob whose checksum is not its name")
+		}
+		rels[f.RelPath] = true
+	}
+	for _, rel := range []string{imageLayoutFile, imageIndexFile, blobRel(img.IndexDigest), blobRel(img.ManifestDigest), blobRel(img.ConfigDigest)} {
+		if rel == "" || !rels[rel] {
+			return bad("image copy without its layout, index, manifest or config")
+		}
+	}
+	return nil
+}
+
+// invalidImageJob is the invalid_job error of an image copy with msg.
+func invalidImageJob(msg string) error { return &Error{Code: CodeInvalidJob, Err: errors.New(msg)} }
+
+// validateImageCopyFields checks the image fields of an image copy and the
+// package fields it may not have (validateImageSpec), not its files.
+func validateImageCopyFields(spec transfer.CopyJob) error {
+	p, img := spec.Package, spec.Image
+	bad := invalidImageJob
 	switch {
 	case img == nil:
 		return bad("image copy without its image fields")
@@ -749,21 +778,6 @@ func validateImageSpec(spec transfer.CopyJob) error {
 		// Bounded by the image limit, so the reservation (twice the bytes
 		// on top of the pulled ones) never overflows.
 		return bad("image size out of range")
-	}
-	rels := make(map[string]bool, len(p.Files))
-	for _, f := range p.Files {
-		if !imageLayoutRel(f.RelPath) {
-			return bad("image file outside the OCI layout")
-		}
-		if h, ok := strings.CutPrefix(f.RelPath, imageBlobDir); ok && f.SHA256 != h {
-			return bad("image blob whose checksum is not its name")
-		}
-		rels[f.RelPath] = true
-	}
-	for _, rel := range []string{imageLayoutFile, imageIndexFile, blobRel(img.IndexDigest), blobRel(img.ManifestDigest), blobRel(img.ConfigDigest)} {
-		if rel == "" || !rels[rel] {
-			return bad("image copy without its layout, index, manifest or config")
-		}
 	}
 	return nil
 }

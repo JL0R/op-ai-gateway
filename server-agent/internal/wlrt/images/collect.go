@@ -56,43 +56,8 @@ func (s *Store) collect(ctx context.Context, ref string) {
 	if e == nil {
 		return
 	}
-	if e.Docker != nil && s.opts.Docker != nil {
-		if err := s.dropDocker(ctx, ref, *e.Docker); err != nil {
-			s.logKept(e, "docker", "docker:"+docker.ReasonOf(err))
-			return
-		}
-		s.update(ref, func(e *Entry) { e.Docker = nil })
-		s.clearKept(ref, "docker")
-	}
-	if e.VMPrepared && s.opts.VM != nil {
-		if err := s.opts.VM.RemoveImage(ctx, ref); err != nil {
-			s.logKept(e, "vm", "vm")
-			return
-		}
-		s.update(ref, func(e *Entry) { e.VMPrepared = false })
-		s.clearKept(ref, "vm")
-	}
-	if s.opts.Remove != nil {
-		removedAll := true
-		for _, job := range e.JobIDs {
-			if err := s.opts.Remove(job); err != nil {
-				var c interface{ ErrorCode() string }
-				code := "remove"
-				if errors.As(err, &c) {
-					code = c.ErrorCode()
-				}
-				s.logKept(&Entry{Ref: ref, Name: e.Name, Version: e.Version, JobIDs: []string{job}}, "job:"+job, code)
-				removedAll = false
-				continue
-			}
-			s.update(ref, func(e *Entry) {
-				e.JobIDs = slices.DeleteFunc(e.JobIDs, func(j string) bool { return j == job })
-			})
-			s.clearKept(ref, "job:"+job)
-		}
-		if !removedAll {
-			return
-		}
+	if !s.collectDocker(ctx, ref, e) || !s.collectVM(ctx, ref, e) || !s.collectJobs(ref, e) {
+		return
 	}
 	s.mu.Lock()
 	delete(s.entries, ref)
@@ -101,6 +66,62 @@ func (s *Store) collect(ctx context.Context, ref string) {
 	s.persistLocked()
 	s.mu.Unlock()
 	s.logEntry(e, "collected", "")
+}
+
+// collectDocker removes the Docker image of e when it has one; ok is false
+// when that failed and the entry is kept.
+func (s *Store) collectDocker(ctx context.Context, ref string, e *Entry) (ok bool) {
+	if e.Docker == nil || s.opts.Docker == nil {
+		return true
+	}
+	if err := s.dropDocker(ctx, ref, *e.Docker); err != nil {
+		s.logKept(e, "docker", "docker:"+docker.ReasonOf(err))
+		return false
+	}
+	s.update(ref, func(e *Entry) { e.Docker = nil })
+	s.clearKept(ref, "docker")
+	return true
+}
+
+// collectVM removes the prepared VM image of e when it has one; ok is false
+// when that failed and the entry is kept.
+func (s *Store) collectVM(ctx context.Context, ref string, e *Entry) (ok bool) {
+	if !e.VMPrepared || s.opts.VM == nil {
+		return true
+	}
+	if err := s.opts.VM.RemoveImage(ctx, ref); err != nil {
+		s.logKept(e, "vm", "vm")
+		return false
+	}
+	s.update(ref, func(e *Entry) { e.VMPrepared = false })
+	s.clearKept(ref, "vm")
+	return true
+}
+
+// collectJobs removes the install jobs of e (Options.Remove); ok is false
+// when one failed and the entry is kept with the jobs left.
+func (s *Store) collectJobs(ref string, e *Entry) (ok bool) {
+	if s.opts.Remove == nil {
+		return true
+	}
+	removedAll := true
+	for _, job := range e.JobIDs {
+		if err := s.opts.Remove(job); err != nil {
+			var c interface{ ErrorCode() string }
+			code := "remove"
+			if errors.As(err, &c) {
+				code = c.ErrorCode()
+			}
+			s.logKept(&Entry{Ref: ref, Name: e.Name, Version: e.Version, JobIDs: []string{job}}, "job:"+job, code)
+			removedAll = false
+			continue
+		}
+		s.update(ref, func(e *Entry) {
+			e.JobIDs = slices.DeleteFunc(e.JobIDs, func(j string) bool { return j == job })
+		})
+		s.clearKept(ref, "job:"+job)
+	}
+	return removedAll
 }
 
 // logKept logs that a collection kept e (e.Ref) at step (docker, vm or

@@ -210,7 +210,9 @@ func New(ctx context.Context, o Options) (*Store, error) {
 // error. It never calls Options.Remove.
 func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error {
 	if phase == nil {
-		phase = func(string) {}
+		phase = func(string) {
+			// No caller reports the phases.
+		}
 	}
 	ref := ociimage.ImageRef(r.Name, r.Image.IndexDigest)
 	if _, _, ok := ociimage.ParseImageRef(ref); !ok || r.JobID == "" || r.Version == "" {
@@ -227,35 +229,60 @@ func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error
 	}
 	defer s.release(ref)
 
+	p := s.planImport(ctx, ref, r)
+	if p.same && !p.needDocker && !p.needVM {
+		s.adopt(ref, r.JobID)
+		return nil
+	}
+	return s.runImport(ctx, r, p, phase)
+}
+
+// importPlan is what an Import does: the entry it builds, the Docker image
+// of an earlier manifest it replaces (nil for none), whether the reference
+// already holds this manifest (same) and which backends still need the
+// image.
+type importPlan struct {
+	entry              *Entry
+	replaced           *DockerEntry
+	same               bool
+	needDocker, needVM bool
+}
+
+// planImport reads the earlier entry of ref (and forgets its failure) and
+// plans the import of r: the backends that lack the image, and the entry it
+// builds from what the earlier one holds.
+func (s *Store) planImport(ctx context.Context, ref string, r Request) importPlan {
 	s.mu.Lock()
 	delete(s.failed, ref)
 	prev := cloneEntry(s.entries[ref])
 	s.clearKeptLocked(ref, "")
 	s.mu.Unlock()
-	same := prev != nil && prev.ManifestDigest == r.Image.ManifestDigest
-	needDocker := s.opts.Docker != nil && !(same && s.dockerHolds(ctx, prev))
-	needVM := s.opts.VM != nil && !(same && prev.VMPrepared)
-	if same && !needDocker && !needVM {
-		s.adopt(ref, r.JobID)
-		return nil
-	}
-
-	e := &Entry{
+	p := importPlan{same: prev != nil && prev.ManifestDigest == r.Image.ManifestDigest}
+	p.needDocker = s.opts.Docker != nil && !(p.same && s.dockerHolds(ctx, prev))
+	p.needVM = s.opts.VM != nil && !(p.same && prev.VMPrepared)
+	p.entry = &Entry{
 		Ref: ref, Name: r.Name, Version: r.Version, JobIDs: []string{r.JobID}, Platform: r.Image.Platform,
 		ManifestDigest: r.Image.ManifestDigest, ConfigDigest: r.Image.ConfigDigest,
 	}
-	var replaced *DockerEntry
 	if prev != nil {
-		e.JobIDs = withJob(prev.JobIDs, r.JobID)
-		if same {
-			if !needDocker {
-				e.Docker = prev.Docker
+		p.entry.JobIDs = withJob(prev.JobIDs, r.JobID)
+		if p.same {
+			if !p.needDocker {
+				p.entry.Docker = prev.Docker
 			}
-			e.VMPrepared = prev.VMPrepared
+			p.entry.VMPrepared = prev.VMPrepared
 		} else {
-			replaced = prev.Docker
+			p.replaced = prev.Docker
 		}
 	}
+	return p
+}
+
+// runImport runs the import p of r: Docker loads the layout when it needs
+// the image, the VM prepares it when it does, then the entry is finished and
+// the Docker image of an earlier manifest removed (see Import).
+func (s *Store) runImport(ctx context.Context, r Request, p importPlan, phase func(string)) error {
+	e := p.entry
 	s.setInflight(e, StateImporting)
 	phase(StateImporting)
 
@@ -266,7 +293,7 @@ func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error
 	defer root.Close()
 
 	var loaded *DockerEntry
-	if needDocker {
+	if p.needDocker {
 		out, err := s.importDocker(ctx, root, rel, r, pi)
 		if err != nil {
 			return s.fail(ctx, e, out.loaded, err)
@@ -274,10 +301,10 @@ func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error
 		e.Docker = &out.entry
 		loaded = e.Docker
 	}
-	if needVM {
+	if p.needVM {
 		s.setInflight(e, StatePreparing)
 		phase(StatePreparing)
-		if err := s.prepare(ctx, ref); err != nil {
+		if err := s.prepare(ctx, e.Ref); err != nil {
 			return s.fail(ctx, e, loaded, err)
 		}
 		e.VMPrepared = true
@@ -285,10 +312,10 @@ func (s *Store) Import(ctx context.Context, r Request, phase func(string)) error
 	if err := s.finish(ctx, e, loaded); err != nil {
 		return err
 	}
-	if replaced != nil && s.opts.Docker != nil && (e.Docker == nil || replaced.ImageID != e.Docker.ImageID) {
+	if p.replaced != nil && s.opts.Docker != nil && (e.Docker == nil || p.replaced.ImageID != e.Docker.ImageID) {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer cancel()
-		if err := s.dropDocker(cctx, "", *replaced); err != nil {
+		if err := s.dropDocker(cctx, "", *p.replaced); err != nil {
 			s.logEntry(e, "kept", "replaced:"+docker.ReasonOf(err))
 		}
 	}
