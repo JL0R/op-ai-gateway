@@ -148,6 +148,27 @@ type Event struct {
 	// scanner (Record/scanUsageEvents/scanUsageRows). A store-returned Event
 	// always carries CostEUR==0 until the portal layer sets it.
 	CostEUR float64 `json:"cost_eur"`
+	// AccountSnapshot is what deleting the vendor account froze onto this row
+	// (migration 172, ADR-198); nil = never snapshotted (the account is live, or
+	// the row predates the delete flow). Never sent to a client as-is.
+	AccountSnapshot *AccountSnapshot `json:"-"`
+}
+
+// AccountSnapshot is what a vendor account delete froze onto one row (ADR-198).
+type AccountSnapshot struct {
+	Name, OwnerUserID string
+	DeletedAt         time.Time
+	APIEquivUSD       *float64 // nil = the model was unpriced
+	VendorCost        *float64 // in VendorCostUnit, before EUR conversion; nil = no cost
+	VendorCostUnit    string   // "USD" or the plan currency; "" when VendorCost is nil
+	VendorCostMethod  string   // api_price | learned | fallback_learned | manual | stated | none
+	VendorCostFactor  *float64 // the subscription factor, tooltip only
+}
+
+// RowSnapshot pairs an event id with its snapshot for WriteAccountSnapshots.
+type RowSnapshot struct {
+	EventID  string
+	Snapshot AccountSnapshot
 }
 
 // EventHostRoleHead and EventHostRoleMember are the roles of an event's hosts
@@ -272,6 +293,14 @@ type Store interface {
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
+	// VendorRowsForSnapshot lists the vendor spend rows (IsVendorSpendRow) of
+	// accountID, only those with no snapshot yet when unsnapshottedOnly,
+	// ordered by (created_at, id), strictly after the cursor (zero cursor =
+	// from the start), at most limit.
+	VendorRowsForSnapshot(ctx context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]Event, error)
+	// WriteAccountSnapshots sets the snapshot columns of each listed event,
+	// overwriting any earlier snapshot, in one transaction.
+	WriteAccountSnapshots(ctx context.Context, rows []RowSnapshot) error
 	// CompareTokenSums sums the token-metered rows (billing_unit empty) of the
 	// filtered set, restricted to q.IDs when non-nil, per (groupBy value,
 	// long-context flag), each row's prompt split by CompareSplit. A chained
@@ -901,6 +930,18 @@ type vendorBucketID struct {
 	hasWindow           bool
 	minutes             int
 	stated              bool // the row carries a vendor-stated cost
+	snapshotted         bool // the row carries a delete snapshot
+	snapUnit            string
+	snapEstimated       bool
+}
+
+// snapshotEstimated reports whether a snapshot's cost method is an estimate.
+func snapshotEstimated(method string) bool {
+	switch method {
+	case "learned", "fallback_learned", "manual":
+		return true
+	}
+	return false
 }
 
 // vendorGroupKey is e's group value for VendorTokenSums: "" without a
@@ -930,6 +971,9 @@ func newVendorBucketID(key string, e Event) vendorBucketID {
 	if e.VendorWindowResetAt != nil {
 		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
 	}
+	if sn := e.AccountSnapshot; sn != nil {
+		id.snapshotted, id.snapUnit, id.snapEstimated = true, sn.VendorCostUnit, snapshotEstimated(sn.VendorCostMethod)
+	}
 	return id
 }
 
@@ -943,6 +987,7 @@ func (id vendorBucketID) bucket(created time.Time) *VendorTokenBucket {
 	return &VendorTokenBucket{
 		Key: id.key, AccountID: id.account, ProviderModel: id.model, LongContext: id.long,
 		WindowResetAt: window, WindowMinutes: id.minutes, FirstAt: created, LastAt: created,
+		Snapshotted: id.snapshotted, SnapCostUnit: id.snapUnit, SnapEstimated: id.snapEstimated,
 	}
 }
 
@@ -963,6 +1008,17 @@ func (b *VendorTokenBucket) add(e Event) {
 		b.StatedCostUSD += *e.VendorCostUSD
 		b.StatedCostRows++
 	}
+	if sn := e.AccountSnapshot; sn != nil {
+		if sn.APIEquivUSD != nil {
+			b.SnapAPIEquivUSD += *sn.APIEquivUSD
+		} else {
+			b.SnapUnpricedRows++
+		}
+		if sn.VendorCost != nil {
+			b.SnapCost += *sn.VendorCost
+			b.SnapCostRows++
+		}
+	}
 }
 
 // VendorAccountEvents mirrors the SQL stores: the account's token-metered rows
@@ -979,6 +1035,56 @@ func (r *Recorder) VendorAccountEvents(_ context.Context, accountID string, from
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out, nil
+}
+
+// VendorRowsForSnapshot mirrors the SQL stores: the account's spend rows
+// (without a snapshot when unsnapshottedOnly), (created_at, id) ascending,
+// strictly after the cursor.
+func (r *Recorder) VendorRowsForSnapshot(_ context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]Event, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	var out []Event
+	for _, e := range r.events {
+		if e.AccountID != accountID || !IsVendorSpendRow(e) || (unsnapshottedOnly && e.AccountSnapshot != nil) {
+			continue
+		}
+		if !afterCreated.IsZero() && (e.CreatedAt.Before(afterCreated) || (e.CreatedAt.Equal(afterCreated) && e.ID <= afterID)) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if limit >= 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// WriteAccountSnapshots mirrors the SQL stores: each listed event gets its
+// snapshot, replacing an earlier one; an unknown id is a no-op. One pass over
+// the events looks each up in an index of the batch, so a batch costs
+// O(events + rows), not their product.
+func (r *Recorder) WriteAccountSnapshots(_ context.Context, rows []RowSnapshot) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	byID := make(map[string]AccountSnapshot, len(rows))
+	for _, rs := range rows {
+		byID[rs.EventID] = rs.Snapshot
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.events {
+		if snap, ok := byID[r.events[i].ID]; ok {
+			r.events[i].AccountSnapshot = &snap
+		}
+	}
+	return nil
 }
 
 // MemberPartEnergy sums the parts drawn on hosts for events served by any

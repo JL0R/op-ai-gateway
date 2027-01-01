@@ -288,3 +288,91 @@ func requireStatedNonTokenBuckets(t *testing.T, got []usage.VendorTokenBucket) {
 		t.Fatalf("stated total = %v, want 0.51594 (each stated row once)", total)
 	}
 }
+
+// TestConformanceVendorTokenSumsSnapshot: rows that carry a delete snapshot
+// bucket apart from unsnapshotted ones (and by snapshot cost unit and
+// estimated flag) and add their snapshot sums; unsnapshotted buckets keep
+// zero snapshot sums.
+func TestConformanceVendorTokenSumsSnapshot(t *testing.T) {
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		ctx := context.Background()
+		now := time.Now().UTC().Truncate(time.Second)
+		for _, e := range []usage.Event{
+			{ID: "s1", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 10, CreatedAt: now},
+			{ID: "s2", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 20, CreatedAt: now},
+			{ID: "s3", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 30, CreatedAt: now},
+			{ID: "s4", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 40, CreatedAt: now},
+			{ID: "s5", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 50, CreatedAt: now},
+		} {
+			if err := s.Record(e); err != nil {
+				t.Fatalf("record %s: %v", e.ID, err)
+			}
+		}
+		deleted := now.Add(time.Hour)
+		snap := func(id string, equiv, cost *float64, unit, method string) usage.RowSnapshot {
+			return usage.RowSnapshot{EventID: id, Snapshot: usage.AccountSnapshot{
+				Name: "Acme", OwnerUserID: "u1", DeletedAt: deleted,
+				APIEquivUSD: equiv, VendorCost: cost, VendorCostUnit: unit, VendorCostMethod: method,
+			}}
+		}
+		if err := s.WriteAccountSnapshots(ctx, []usage.RowSnapshot{
+			snap("s1", f64(1.5), f64(1.5), "USD", "api_price"),
+			snap("s2", f64(2.5), f64(2.5), "USD", "api_price"),
+			snap("s3", nil, nil, "", "none"),
+			snap("s4", f64(3), f64(2), "EUR", "learned"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, groupBy := range []string{"", usage.VendorGroupDay} {
+			got, err := s.VendorTokenSums(ctx, usage.Query{UserID: "u1"}, groupBy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 4 {
+				t.Fatalf("groupBy %q: buckets = %+v, want 4", groupBy, got)
+			}
+			var usd, eur, live, unpriced *usage.VendorTokenBucket
+			var equiv float64
+			var unpricedRows int64
+			for i := range got {
+				b := &got[i]
+				if b.Snapshotted {
+					equiv += b.SnapAPIEquivUSD
+					unpricedRows += b.SnapUnpricedRows
+				}
+				switch {
+				case !b.Snapshotted:
+					live = b
+				case b.SnapEstimated:
+					eur = b
+				case b.SnapCostUnit == "":
+					unpriced = b
+				default:
+					usd = b
+				}
+			}
+			if usd == nil || eur == nil || live == nil || unpriced == nil {
+				t.Fatalf("groupBy %q: buckets = %+v", groupBy, got)
+			}
+			if usd.Requests != 2 || math.Abs(usd.SnapAPIEquivUSD-4) > 1e-9 || usd.SnapUnpricedRows != 0 ||
+				math.Abs(usd.SnapCost-4) > 1e-9 || usd.SnapCostRows != 2 || usd.SnapCostUnit != "USD" {
+				t.Errorf("groupBy %q: usd bucket = %+v", groupBy, *usd)
+			}
+			if unpriced.Requests != 1 || unpriced.SnapUnpricedRows != 1 || unpriced.SnapCostRows != 0 || unpriced.SnapAPIEquivUSD != 0 || unpriced.SnapCost != 0 {
+				t.Errorf("groupBy %q: unpriced bucket = %+v", groupBy, *unpriced)
+			}
+			// s4 (EUR, learned) is snapshotted too: 4 + 3 list-price equivalent, 1 unpriced row.
+			if math.Abs(equiv-7) > 1e-9 || unpricedRows != 1 {
+				t.Errorf("groupBy %q: snapshotted sums = %v / %d, want 7 / 1", groupBy, equiv, unpricedRows)
+			}
+			if eur.Requests != 1 || eur.SnapCostUnit != "EUR" || eur.SnapCostRows != 1 || math.Abs(eur.SnapCost-2) > 1e-9 ||
+				math.Abs(eur.SnapAPIEquivUSD-3) > 1e-9 || eur.SnapUnpricedRows != 0 {
+				t.Errorf("groupBy %q: eur bucket = %+v", groupBy, *eur)
+			}
+			if live.Requests != 1 || live.InputTokens != 50 || live.SnapCostUnit != "" || live.SnapEstimated ||
+				live.SnapAPIEquivUSD != 0 || live.SnapUnpricedRows != 0 || live.SnapCost != 0 || live.SnapCostRows != 0 {
+				t.Errorf("groupBy %q: live bucket = %+v", groupBy, *live)
+			}
+		}
+	})
+}

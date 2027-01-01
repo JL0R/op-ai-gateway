@@ -234,7 +234,7 @@ piece, and routing eligibility does **not** (§4.6):
   one owner). The portal has no user-delete operation today (a user is disabled, not
   deleted), so this is a property of the schema that a direct database delete or a
   future feature would trigger, and the owner's own account delete does the same on
-  purpose. An ownership-transfer operation is a named follow-up
+  purpose. Such a delete must call the usage snapshot first (§5.6, [ADR-198](../09-architecture-decisions.md#adr-198--a-vendor-account-delete-freezes-its-read-time-cost-and-name-onto-its-usage-rows)). An ownership-transfer operation is a named follow-up
   ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 
 ## 2. The two auth types
@@ -2554,9 +2554,11 @@ A vendor row has no energy, so its `cost_eur` stays `0` and nothing about it cha
 (`cost_eur` and `CostBudget` are energy-only, [Telemetry §8.4.5](telemetry-usage-observability.md#845-cost-and-currency);
 vendor cost has limits of its own, §5.7).
 What a vendor request costs in vendor terms is a **separate, read-time** figure, computed in
-`portal/service_vendor_cost.go` and never stored, with **one exception**: the cost a
+`portal/service_vendor_cost.go` and never stored, with **two exceptions**: the cost a
 GitHub Copilot answer states for itself is stored per request
-(`usage_events.vendor_cost_usd`) and is that row's vendor cost, method `stated` (§5.8).
+(`usage_events.vendor_cost_usd`) and is that row's vendor cost, method `stated` (§5.8);
+and deleting the account freezes its rows' figures and its name onto the rows (the
+delete snapshot, below; [ADR-198](../09-architecture-decisions.md#adr-198--a-vendor-account-delete-freezes-its-read-time-cost-and-name-onto-its-usage-rows)).
 
 **The price table (`internal/pricing`).** An immutable `Table` is a base list plus the
 admin's overrides. The base is the **admin price list** (below) when one is stored, else the
@@ -2655,8 +2657,9 @@ empty `billing_unit`) are priced, at the effective provider model.
   when the system setting `currency_usd_per_eur` is positive and left in USD otherwise. A
   **subscription** account whose owner entered a price gets its **share of the plan fee**
   (methods `learned`, `fallback_learned` or `manual`, see "The subscription share"
-  below), converted the same way. A subscription account with no price, or a deleted
-  account, gets the API-equivalent only, method `none`.
+  below), converted the same way. A subscription account with no price gets the
+  API-equivalent only, method `none`, and so does a row of a deleted account that has no
+  delete snapshot (deleted before migration 172, or never snapshotted).
 - A subscription row also carries `vendor_cost_factor` (the factor it was priced with) and,
   for a learned factor, `vendor_cost_evidence_usd` (the API-equivalent spend that factor
   was learned from), for the tooltip. That spend is the whole account's, so it is set only
@@ -2834,13 +2837,53 @@ toggle and these control lines; the dashboard's vendor card carries a one-line
 current-month cost for an account the viewer may operate, read through the same endpoint
 and polled with the card.
 
+**The delete snapshot.** While an account exists every figure above is read-time and the
+snapshot columns of its rows are ignored. `DeleteVendorAccount` first prices every spend row of
+the account with the same pricer the read path uses and writes the result onto the row
+(`usage_events` migration 172: `account_name`, `account_owner_user_id`, `account_deleted_at`,
+`snap_api_equiv_usd`, `snap_vendor_cost` before EUR conversion in `snap_vendor_cost_unit`,
+`snap_vendor_cost_method`, `snap_vendor_cost_factor`; `account_deleted_at` non-NULL marks a
+snapshotted row), then deletes the account
+([ADR-198](../09-architecture-decisions.md#adr-198--a-vendor-account-delete-freezes-its-read-time-cost-and-name-onto-its-usage-rows)):
+
+- A failed read of a pricing input (price history, usage snapshot, credit readings, windows,
+  calibration rows, price table or settings) or a failed write fails the delete (`500`) and
+  deletes nothing. A delete retried after a failed route delete overwrites the earlier snapshots.
+- Rows are written in batches of 500, one `UPDATE … FROM (VALUES …)` statement per batch. Once
+  the caller is authorized, the snapshot pass, the account delete and the sweep right after it
+  run detached from the request on one 10 minute deadline (`vendorSnapshotDeadline`), and the
+  `DELETE` handler keeps its response writable that long plus a minute. The delete's duration
+  scales with the account's row count: a client or proxy that gives up earlier sees an error
+  while the delete still completes server-side.
+- After a successful delete one synchronous sweep runs, then late sweeps at 10 minutes, 1 hour,
+  6 hours and 24 hours (`vendorDeleteLateSweepDelays`) snapshot the rows recorded since (requests
+  in flight at the delete), over unsnapshotted rows only, with the pricer built before the
+  delete, one at a time and each on its own 10 minute deadline. The backoff exists because the
+  120 s vendor request timeout bounds only non-streaming calls; a stream has no total bound. The
+  gaps, whose rows stay on the old fallback: a gateway restart before the last late sweep, a
+  stream still running 24 hours after the delete, a late row in a subscription slot not memoized
+  before the delete (it may get method `none`) and a sweep after a failed read (the error is
+  sticky for the shared pricer).
+- Once the account is gone, rows and the `usage/stats`, `usage/groups` and `usage/timeseries`
+  buckets of snapshotted rows show the frozen API-equivalent and cost (converted with the
+  current `currency_usd_per_eur`); `estimated` follows the frozen method, and a stated-cost
+  bucket never counts as unpriced. Accounts deleted before migration 172 stay on the old
+  fallback (API-equivalent only, method `none`).
+- The account's name stays on its usage rows (`account_name`, `account_deleted`,
+  `account_deleted_at`); the name is shown only to the stored former owner and to system
+  admins, the portal renders it muted with a "deleted" hint.
+- No code path hard-deletes a user today. A future user hard-delete (`vendor_accounts.owner_user_id`
+  cascades) must call the snapshot for each owned account first.
+
 ### 5.7 Limits
 
 Vendor cost can be capped per period, with a **tolerance band** above each cap: past the cap
 requests still pass with a warning, and only past cap plus tolerance are they refused
 ([ADR-127](../09-architecture-decisions.md#adr-127--vendor-cost-limits-are-read-time-vendor-cost-with-a-tolerance-band-enforced-after-resolve-with-a-same-group-only-fallback)).
 The band exists because a subscription share is an estimate (§5.6). The limits are separate
-from the principal limiter's energy `CostBudget`, which is unchanged.
+from the principal limiter's energy `CostBudget`, which is unchanged. The admin vendor budget
+(kind 2) keeps counting a deleted account's snapshotted spend (the delete snapshot, §5.6), so a
+delete does not free budget; the per-account limits go with the account.
 
 **Three kinds.**
 
@@ -2850,7 +2893,7 @@ from the principal limiter's energy `CostBudget`, which is unchanged.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-170-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-171-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -4038,7 +4081,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (�
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-170-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-171-migrations)):
 
 ```json
 { "all": false,

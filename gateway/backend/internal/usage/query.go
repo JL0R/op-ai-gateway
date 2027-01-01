@@ -228,6 +228,23 @@ type VendorTokenBucket struct {
 	// row twice.
 	StatedCostUSD  float64
 	StatedCostRows int64
+
+	// Snapshotted is part of the bucket identity: all rows carry a delete
+	// snapshot (Event.AccountSnapshot), or none.
+	Snapshotted bool
+	// With Snapshotted, SnapCostUnit and SnapEstimated are part of the
+	// identity too (SnapEstimated = method in learned|fallback_learned|manual);
+	// without it they are "" and false.
+	SnapCostUnit  string
+	SnapEstimated bool
+	// SnapAPIEquivUSD sums the rows' snapshotted list-price equivalent and
+	// SnapUnpricedRows counts the snapshotted rows without one. SnapCost sums
+	// the snapshotted vendor cost in SnapCostUnit (before EUR conversion) and
+	// SnapCostRows counts the rows that carry one.
+	SnapAPIEquivUSD  float64
+	SnapUnpricedRows int64
+	SnapCost         float64
+	SnapCostRows     int64
 }
 
 // Row is a read DTO: the full Event plus the resolved owner name, which is
@@ -239,10 +256,19 @@ type Row struct {
 	// (Event.AccountID), resolved at read time by the portal layer — never
 	// persisted, never selected by a store. It is filled only for a viewer who
 	// may see that account (its owner, or a system admin) and stays empty for
-	// everyone else, for a non-vendor row, and for an account that has since
-	// been deleted; Event.AccountID itself is always on the row.
+	// everyone else and for a non-vendor row; Event.AccountID itself is always
+	// on the row. For an account that has since been deleted it is the name
+	// frozen in the row's delete snapshot, shown only to the former owner and
+	// to a system admin, and empty for a row without a snapshot.
 	AccountName string `json:"account_name,omitempty"`
-	HasCapture  bool   `json:"has_capture"`
+	// AccountDeleted is true when the account that served the row no longer
+	// exists and the row carries a delete snapshot (#595); AccountDeletedAt is
+	// when it was deleted, for the tooltip. Both are resolved at read time,
+	// never persisted, and shown to every viewer of the row, whatever the name
+	// visibility. A lookup error other than not-found never sets them.
+	AccountDeleted   bool       `json:"account_deleted,omitempty"`
+	AccountDeletedAt *time.Time `json:"account_deleted_at,omitempty"`
+	HasCapture       bool       `json:"has_capture"`
 	// CaptureLocked is true when a capture exists but is secret and the viewer
 	// is an admin who is not the owner: the Activity list shows a lock (SP-2e),
 	// never the content. Mutually exclusive with HasCapture per row.

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import type { Translation } from './types';
+import { formatDate } from './format';
 import { vendorLabel } from './vendorLabel';
 
 // The usage-row fields that decide the Server cell. UsageEvent satisfies this;
@@ -15,6 +16,9 @@ export type ServerLabelRow = {
   // account), so "account_id present, account_name empty" is a normal state.
   account_id?: string;
   account_name?: string;
+  // Set on a row of a deleted, snapshotted account (RFC 3339 UTC deletion time).
+  account_deleted?: boolean;
+  account_deleted_at?: string;
 };
 
 export type ServerLabel = {
@@ -22,6 +26,8 @@ export type ServerLabel = {
   // The full account id, set only when `text` shows the shortened id (no resolved
   // name), so the cell can expose the whole id as a tooltip.
   title?: string;
+  // The account no longer exists; the cell shows it muted with a deleted hint.
+  deleted?: boolean;
 };
 
 // The provider kind a vendor-account row carries (internal/routing: vendor_openai,
@@ -62,9 +68,19 @@ export function serverLabel(t: Translation, row: ServerLabelRow): ServerLabel {
 
   const vendorText = vendorLabel(t, vendor);
   const name = row.account_name?.trim();
-  if (name) return { text: `${vendorText} · ${name}` };
-
+  const deleted = row.account_deleted === true;
   const shortId = shortAccountId(row.account_id);
-  if (!shortId) return { text: vendorText };
-  return { text: `${vendorText} · ${shortId}`, title: row.account_id };
+  const suffix = name || shortId;
+  const text = suffix ? `${vendorText} · ${suffix}` : vendorText;
+  const idTitle = !name && shortId ? row.account_id : undefined;
+
+  if (!deleted) return idTitle ? { text, title: idTitle } : { text };
+
+  // A missing or unreadable deletion time gets the date-less wording rather
+  // than "figures are as of ."
+  const date = formatDate(row.account_deleted_at, '');
+  const tooltip = date
+    ? t.vendorAccountDeletedTooltip.replace('{date}', date)
+    : t.vendorAccountDeletedTooltipNoDate;
+  return { text, deleted: true, title: idTitle ? `${idTitle}\n${tooltip}` : tooltip };
 }

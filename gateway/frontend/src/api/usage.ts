@@ -53,10 +53,14 @@ export type UsageEvent = {
   // served the request. A vendor row has an EMPTY server_name and host and a
   // `vendor_*` provider; account_id identifies the account and is always present
   // on such a row. account_name is resolved by the backend only for the account's
-  // owner or an elevated system admin, and is absent for everyone else (and for a
-  // deleted account) -- so render "account_id present, account_name empty" too.
+  // owner or an elevated system admin, and is absent for everyone else -- so render
+  // "account_id present, account_name empty" too. A deleted account with a delete
+  // snapshot keeps its row: account_deleted is true and account_deleted_at is the
+  // RFC 3339 UTC time of the delete (the "figures as of" date).
   account_id?: string;
   account_name?: string;
+  account_deleted?: boolean;
+  account_deleted_at?: string;
   // The vendor account group that served the request (failover groups); absent
   // when it was served by a plain account or a server.
   vendor_group_id?: string;

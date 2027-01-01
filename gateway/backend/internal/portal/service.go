@@ -1250,6 +1250,10 @@ type Service struct {
 	// through runtimeSpecProcessLive (service_runtime.go), where nil means no.
 	processLive func(serverID, specID string) bool
 	clock       func() time.Time
+	// afterFunc schedules f after d (the late sweeps of a vendor account
+	// delete); nil = time.AfterFunc. Tests stub it (stubLateSweeps) to record
+	// the callbacks and run them by hand.
+	afterFunc func(d time.Duration, f func())
 	// monotonicMarks makes retention's installed marks use the monotonic
 	// clock (markNow): set when no clock was injected.
 	monotonicMarks  bool
@@ -3514,56 +3518,96 @@ func (n *usagePartNamer) of(serverID string) (string, bool) {
 // and the name is a transient display field: never persisted, never selected
 // by a store.
 //
-// Visibility follows authorizeVendorAccountRead's read rule, because an account is a
-// personal credential unless it has been shared: the name is set only when the
-// principal owns the account, manages it as a CM while it is shared or full, can
-// route to it as a member (provisioned into a resource group that contains it while
-// it is shared or full), or is a system admin. For anyone else (a plain admin or a
-// project member looking at someone else's row) it stays empty — the row's AccountID
-// is still on the wire, only the name is withheld.
+// While the account exists the name follows authorizeVendorAccountRead's read
+// rule, because an account is a personal credential unless it has been shared:
+// it is set only when the principal owns the account, manages it as a CM while it
+// is shared or full, can route to it as a member (provisioned into a resource
+// group that contains it while it is shared or full), or is a system admin. For
+// anyone else (a plain admin or a project member looking at someone else's row)
+// it stays empty — the row's AccountID is still on the wire, only the name is
+// withheld.
 //
-// Everything else is fail-soft and leaves the name empty rather than failing
-// the list: a nil routing store, an account that no longer exists (usage_events.
-// account_id has no foreign key, so a hard-deleted account leaves dangling
-// ids by design) and any lookup error. It is deliberately NOT gated on the
-// vendor_accounts_enabled master flag, so historical rows keep their name
-// after an operator switches the feature off.
+// Once the account is gone (the routing store reports it not found) a row that
+// carries a delete snapshot (#595) is marked AccountDeleted with AccountDeletedAt
+// set, so the UI can show that the account no longer exists. The snapshot's
+// stored name is then shown only to the former owner (Snapshot.OwnerUserID) and
+// to a system admin: the live read rule cannot be evaluated any more, so a CM or a
+// resource-group member sees the flag without the name. A gone account whose row
+// has no snapshot (deleted before the snapshot existed, or never snapshotted)
+// stays as before: empty name, flag false.
+//
+// Everything else is fail-soft and leaves the name empty (and the flag false)
+// rather than failing the list: a nil routing store, an account that is gone
+// without a snapshot (usage_events.account_id has no foreign key, so a
+// hard-deleted account leaves dangling ids by design) and any lookup error other
+// than not-found — a transient error never marks a row deleted. It is
+// deliberately NOT gated on the vendor_accounts_enabled master flag, so
+// historical rows keep their name after an operator switches the feature off.
 func (s *Service) attachUsageAccountNames(ctx context.Context, principal auth.Token, rows []usage.Row) {
 	if s.routes == nil {
 		return
 	}
-	nameByID := make(map[string]string)
+	lookups := make(map[string]usageAccountLookup)
 	for i := range rows {
 		id := rows[i].AccountID
 		if id == "" {
 			continue
 		}
-		name, cached := nameByID[id]
+		lookup, cached := lookups[id]
 		if !cached {
-			name = s.visibleVendorAccountName(ctx, principal, id)
-			nameByID[id] = name
+			lookup = s.lookupUsageAccount(ctx, principal, id)
+			lookups[id] = lookup
 		}
-		rows[i].AccountName = name
+		if !lookup.gone {
+			rows[i].AccountName = lookup.name
+			continue
+		}
+		snap := rows[i].AccountSnapshot
+		if snap == nil {
+			continue
+		}
+		deletedAt := snap.DeletedAt.UTC()
+		rows[i].AccountDeleted = true
+		rows[i].AccountDeletedAt = &deletedAt
+		if isSystem(principal) || (principal.UserID != "" && principal.UserID == snap.OwnerUserID) {
+			rows[i].AccountName = snap.Name
+		}
 	}
 }
 
-// visibleVendorAccountName returns the name of the vendor account id when the
-// principal may see it (the owner, a CM of the account while it is shared or full by
-// its effective level, a member that can route to it through a resource group, or
-// system scope — authorizeVendorAccountRead's read rule), else "". The name is the
-// same at every tier: the member's view of an account carries it too. A missing
-// account and a stranger's account are both ErrVendorAccountNotFound and both yield
-// ""; any other lookup error is logged and also yields "" (the Activity list must
-// never fail over a display name).
-func (s *Service) visibleVendorAccountName(ctx context.Context, principal auth.Token, id string) string {
-	acc, _, err := s.authorizeVendorAccountRead(ctx, principal, id)
+// usageAccountLookup is one distinct account id's resolution for the Activity
+// list: the display name the principal may see, or gone when the routing store
+// reports the account not found.
+type usageAccountLookup struct {
+	name string
+	gone bool
+}
+
+// lookupUsageAccount resolves the vendor account id for the Activity list. The
+// name is set when the principal may see the account (the owner, a CM of the
+// account while it is shared or full by its effective level, a member that can
+// route to it through a resource group, or system scope --
+// authorizeVendorAccountRead's read rule); it is the same at every tier. A
+// missing account is gone; a stranger's account is not (it exists, only its name
+// is withheld); any other lookup error is logged and yields neither a name nor gone
+// (the Activity list must never fail over a display name, nor call a live account
+// deleted over a transient error).
+func (s *Service) lookupUsageAccount(ctx context.Context, principal auth.Token, id string) usageAccountLookup {
+	acc, err := s.loadVendorAccount(ctx, id)
 	if err != nil {
+		if errors.Is(err, ErrVendorAccountNotFound) {
+			return usageAccountLookup{gone: true}
+		}
+		log.Printf("portal: usage account-name lookup failed for %q: %v", id, err)
+		return usageAccountLookup{}
+	}
+	if _, _, err := s.authorizeLoadedVendorAccountRead(ctx, principal, acc); err != nil {
 		if !errors.Is(err, ErrVendorAccountNotFound) {
 			log.Printf("portal: usage account-name lookup failed for %q: %v", id, err)
 		}
-		return ""
+		return usageAccountLookup{}
 	}
-	return acc.Name
+	return usageAccountLookup{name: acc.Name}
 }
 
 // applyUsageScope is the single server-side authority gate for cross-user

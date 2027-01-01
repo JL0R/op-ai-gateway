@@ -593,3 +593,28 @@ func TestVendorAccountEndpointsKeylessDiskStoreRefusesReplacementKey(t *testing.
 		t.Fatalf("row after refused PATCH = %#v, %v, want no key stored", row, err)
 	}
 }
+
+// TestVendorAccountDeleteLiftsWriteDeadline: a vendor account delete snapshots
+// every usage row of the account first (ADR-198), which can outlast the
+// server's WriteTimeout, so the handler moves the write deadline out to the
+// delete's own bound plus a margin.
+func TestVendorAccountDeleteLiftsWriteDeadline(t *testing.T) {
+	srv, _ := newShareLevelTestServer(t)
+	acc := vaCreate(t, srv, vaOwnerSecret, "to delete")
+	req := httptest.NewRequest(http.MethodDelete, "/api/portal/vendor-accounts/"+acc.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+vaOwnerSecret)
+	w := &searchDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete = %d %s", w.Code, w.Body.String())
+	}
+	if len(w.write) != 1 {
+		t.Fatalf("write deadlines = %v, want exactly one", w.write)
+	}
+	lo := before.Add(portal.VendorAccountDeleteDeadline)
+	hi := time.Now().Add(portal.VendorAccountDeleteDeadline + vendorAccountDeleteWriteMargin)
+	if got := w.write[0]; got.Before(lo) || got.After(hi) {
+		t.Fatalf("write deadline = %v, want between %v and %v", got, lo, hi)
+	}
+}

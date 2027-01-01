@@ -48,9 +48,12 @@ func newVendorAccountTestServiceWithCipher(t *testing.T, now time.Time, cipher *
 }
 
 // setVendorAccountsEnabled gives svc a fresh in-memory settings store (the
-// shared test constructor wires none) holding the master flag.
+// shared test constructor wires none) holding the master flag. It also stubs
+// the late snapshot sweeps of a vendor account delete (stubLateSweeps), so no
+// test that deletes an account leaves a real timer behind.
 func setVendorAccountsEnabled(t *testing.T, svc *Service, enabled bool) {
 	t.Helper()
+	stubLateSweeps(svc)
 	settings := NewMemorySystemSettings()
 	if err := settings.SetSystemSetting(context.Background(), vendorAccountsEnabledKey, strconv.FormatBool(enabled), time.Time{}); err != nil {
 		t.Fatalf("SetSystemSetting: %v", err)

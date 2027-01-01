@@ -632,6 +632,14 @@ func (s *Service) authorizeVendorAccountRead(ctx context.Context, principal auth
 	if err != nil {
 		return routing.VendorAccount{}, vendorViewerNone, err
 	}
+	return s.authorizeLoadedVendorAccountRead(ctx, principal, acc)
+}
+
+// authorizeLoadedVendorAccountRead is authorizeVendorAccountRead's read rule for an
+// account the caller has already loaded, so a caller that must tell "the account is
+// gone" from "the account exists but is not yours" can load it itself and still apply
+// the one rule.
+func (s *Service) authorizeLoadedVendorAccountRead(ctx context.Context, principal auth.Token, acc routing.VendorAccount) (routing.VendorAccount, vendorAccountViewer, error) {
 	if isVendorAccountOwner(principal, acc) || isSystem(principal) {
 		return acc, vendorViewerManagement, nil
 	}
@@ -1611,9 +1619,15 @@ func (s *Service) UpdateVendorAccount(ctx context.Context, principal auth.Token,
 // account, like a MEMBER of a shared one (it reads the account through a resource
 // group, isMemberOfSharedVendorAccount), is ErrVendorAccountForbidden (they can see
 // it, so "not found" would be a lie) and everyone else -- system scope included --
-// ErrVendorAccountNotFound (404-no-leak). The bool reports that a row was removed
-// (always true on a nil error): there is no best-effort side effect to flag, unlike
-// DeleteServer.
+// ErrVendorAccountNotFound (404-no-leak). Before the delete, every spend row of the
+// account gets its snapshot (cost, API-equivalent and name as the read path shows
+// them now, ADR-198); a failed snapshot fails the delete and removes nothing. After
+// it, best-effort sweeps (one now, and one after each of vendorDeleteLateSweepDelays)
+// snapshot the rows of requests that were still in flight; their failures are logged
+// only. Once the caller is authorized, the work runs detached from ctx, bounded by
+// VendorAccountDeleteDeadline, so a caller that gives up early gets an error while
+// the delete still completes.
+// The bool reports that a row was removed (always true on a nil error).
 // ErrVendorAccountsDisabled while the module flag is off. Deleting is not a sharing
 // endpoint, so the sharing flag does not REFUSE it; but the credential gate reads the
 // effective share level, so while vendor_account_sharing_enabled is off a CM and a
@@ -1629,12 +1643,25 @@ func (s *Service) DeleteVendorAccount(ctx context.Context, principal auth.Token,
 	if err := s.authorizeVendorAccountCredential(ctx, principal, acc); err != nil {
 		return false, err
 	}
+	// From here the work scales with the account's rows, so it runs detached
+	// from the request on its own deadline: a client or proxy that gives up
+	// does not stop it half-way (ADR-198).
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vendorSnapshotDeadline)
+	defer cancel()
+	// Freeze the rows' cost and the account's name first (ADR-198), every row
+	// so a retried delete overwrites an earlier attempt's snapshot; without a
+	// snapshot nothing is deleted.
+	sweeper := s.newVendorDeleteSweeper(ctx, acc)
+	if err := sweeper.sweep(ctx, false); err != nil {
+		return false, err
+	}
 	if err := s.routes.DeleteVendorAccount(ctx, acc.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return false, ErrVendorAccountNotFound
 		}
 		return false, err
 	}
+	sweeper.afterDelete(ctx)
 	s.vendorUsagePulls.forget(acc.ID)
 	s.vendorGroupPulls.forget(acc.ID)
 	s.vendorAutoPulls.forget(acc.ID)

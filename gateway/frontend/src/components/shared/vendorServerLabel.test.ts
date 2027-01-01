@@ -116,5 +116,59 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(serverLabel(t, row({ provider: 'llama_cpp' }))).toEqual({ text: '' });
       expect(serverLabel(t, row({ provider: '' }))).toEqual({ text: '' });
     });
+
+    it('marks a deleted account with its name and the dated tooltip', () => {
+      const at = '2026-12-31T10:00:00Z';
+      const tooltip = t.vendorAccountDeletedTooltip.replace(
+        '{date}',
+        new Date(at).toLocaleString(),
+      );
+      expect(
+        serverLabel(
+          t,
+          row({
+            account_id: FULL_ID,
+            account_name: 'Team key',
+            account_deleted: true,
+            account_deleted_at: at,
+          }),
+        ),
+      ).toEqual({ text: `${t.vendorOpenAI} · Team key`, deleted: true, title: tooltip });
+    });
+
+    it('uses the date-less tooltip when the deletion time is missing or invalid', () => {
+      for (const account_deleted_at of [undefined, '', 'not-a-date']) {
+        expect(
+          serverLabel(
+            t,
+            row({
+              account_id: FULL_ID,
+              account_name: 'Team key',
+              account_deleted: true,
+              account_deleted_at,
+            }),
+          ),
+        ).toEqual({
+          text: `${t.vendorOpenAI} · Team key`,
+          deleted: true,
+          title: t.vendorAccountDeletedTooltipNoDate,
+        });
+      }
+    });
+
+    it('prefixes the tooltip with the full id when the deleted account name is withheld', () => {
+      const label = serverLabel(
+        t,
+        row({
+          account_id: FULL_ID,
+          account_deleted: true,
+          account_deleted_at: '2026-12-31T10:00:00Z',
+        }),
+      );
+      expect(label.text).toBe(`${t.vendorOpenAI} · va_01234567…`);
+      expect(label.deleted).toBe(true);
+      expect(label.title?.startsWith(`${FULL_ID}\n`)).toBe(true);
+      expect(label.title).toContain(t.vendorAccountDeletedTooltip.split('{date}')[0]);
+    });
   });
 }

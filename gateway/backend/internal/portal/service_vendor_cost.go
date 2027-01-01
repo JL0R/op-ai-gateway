@@ -97,37 +97,75 @@ type rowCost struct {
 func (vp *vendorPricer) priceRow(row *usage.Row) {
 	info := vp.account(row.AccountID)
 	row.VendorCostMethod = string(vendorCostNone)
-	var price pricing.Price
-	priced := false
-	if row.BillingUnit == usage.BillingUnitTokens {
-		price, priced = vp.price(info, vendorModel(row.Event))
-	}
-	if priced {
-		equiv := price.CostUSD(vendorTokens(row.Event))
-		row.APIEquivUSD = &equiv
-	}
-	if !info.found {
+	if snap := row.AccountSnapshot; !info.found && snap != nil {
+		vp.snapshotRow(row, snap)
 		return
 	}
-	var rc rowCost
-	var ok bool
-	switch {
-	case isStatedCostRow(info, row.Event):
-		rc, ok = rowCost{amount: *row.VendorCostUSD, currency: vendorCostUnitUSD, method: vendorCostStated}, true
-	case priced:
-		rc, ok = vp.rowCost(info, row, *row.APIEquivUSD)
+	rp := vp.rowPrice(info, row)
+	if rp.equiv != nil {
+		row.APIEquivUSD = rp.equiv
 	}
-	if !ok {
+	if !info.found || !rp.costed {
 		return
 	}
-	cost, unit := toEURIfPossible(rc.amount, rc.currency, vp.usdPerEUR())
+	cost, unit := toEURIfPossible(rp.cost.amount, rp.cost.currency, vp.usdPerEUR())
 	if !finite(cost) {
 		// a bad price never yields an unmarshalable figure
 		return
 	}
 	row.VendorCost, row.VendorCostUnit = &cost, unit
-	row.VendorCostMethod = string(rc.method)
-	attachCostEvidence(row, rc.share, vp.evidenceVisible(info.acc))
+	row.VendorCostMethod = string(rp.cost.method)
+	attachCostEvidence(row, rp.cost.share, vp.evidenceVisible(info.acc))
+}
+
+// snapshotRow shows a row of a deleted account at the figures its delete
+// snapshot froze (ADR-198): the API-equivalent, and the cost converted at the
+// current currency factor like a live one. The evidence is gone with the
+// account; only the factor stays.
+func (vp *vendorPricer) snapshotRow(row *usage.Row, snap *usage.AccountSnapshot) {
+	row.APIEquivUSD = snap.APIEquivUSD
+	if snap.VendorCost == nil {
+		return
+	}
+	cost, unit := toEURIfPossible(*snap.VendorCost, snap.VendorCostUnit, vp.usdPerEUR())
+	if !finite(cost) {
+		return
+	}
+	row.VendorCost, row.VendorCostUnit = &cost, unit
+	row.VendorCostMethod = snap.VendorCostMethod
+	row.VendorCostFactor = snap.VendorCostFactor
+}
+
+// rowPrice is what one vendor row is priced at before the currency
+// conversion: its API-equivalent (nil for an unpriced model or a row without
+// tokens) and, when costed, its cost.
+type rowPrice struct {
+	equiv  *float64
+	cost   rowCost
+	costed bool
+}
+
+// rowPrice prices row the way the read path does, short of the currency
+// conversion: priceRow shows it, rowSnapshot freezes it. A row of an account
+// that is not found is never costed.
+func (vp *vendorPricer) rowPrice(info vendorAccountInfo, row *usage.Row) rowPrice {
+	var rp rowPrice
+	if row.BillingUnit == usage.BillingUnitTokens {
+		if price, ok := vp.price(info, vendorModel(row.Event)); ok {
+			equiv := price.CostUSD(vendorTokens(row.Event))
+			rp.equiv = &equiv
+		}
+	}
+	if !info.found {
+		return rp
+	}
+	switch {
+	case isStatedCostRow(info, row.Event):
+		rp.cost, rp.costed = rowCost{amount: *row.VendorCostUSD, currency: vendorCostUnitUSD, method: vendorCostStated}, true
+	case rp.equiv != nil:
+		rp.cost, rp.costed = vp.rowCost(info, row, *rp.equiv)
+	}
+	return rp
 }
 
 // isStatedCostRow reports whether e's cost is the one its vendor stated: a
@@ -204,17 +242,23 @@ func (s *Service) vendorEvidenceVisible(ctx context.Context, principal auth.Toke
 // withSpend allows it. Nothing is set for a method without a factor or a
 // non-finite figure.
 func attachCostEvidence(row *usage.Row, wc windowCost, withSpend bool) {
-	switch wc.Method {
-	case vendorCostLearned, vendorCostFallbackLearn:
-		if usd := wc.Calibration.SumUSD; withSpend && finite(usd) {
-			row.VendorCostEvidenceUSD = &usd
-		}
-	case vendorCostManual:
-	default:
-		return
+	learned := wc.Method == vendorCostLearned || wc.Method == vendorCostFallbackLearn
+	if usd := wc.Calibration.SumUSD; learned && withSpend && finite(usd) {
+		row.VendorCostEvidenceUSD = &usd
 	}
-	if f := wc.Factor; finite(f) {
+	if f, ok := shareFactor(wc); ok {
 		row.VendorCostFactor = &f
+	}
+}
+
+// shareFactor is the factor a subscription share was priced with, for a
+// method that has one (learned, fallback_learned, manual) and when finite.
+func shareFactor(wc windowCost) (float64, bool) {
+	switch wc.Method {
+	case vendorCostLearned, vendorCostFallbackLearn, vendorCostManual:
+		return wc.Factor, finite(wc.Factor)
+	default:
+		return 0, false
 	}
 }
 
@@ -249,6 +293,19 @@ type vendorPricer struct {
 	// memoizes, per account id, whether the viewer may see a factor's evidence.
 	viewer   auth.Token
 	evidence map[string]bool
+	// readErr is the first failed read of a pricing input (price table,
+	// price history, usage snapshot, credit readings, window index,
+	// calibration rows). Pricing stays fail-soft and only logs it; the delete
+	// snapshot checks it so it never freezes figures priced without their
+	// inputs.
+	readErr error
+}
+
+// noteReadErr keeps the first failed read of a pricing input (nil is none).
+func (vp *vendorPricer) noteReadErr(err error) {
+	if vp.readErr == nil {
+		vp.readErr = err
+	}
 }
 
 func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
@@ -261,7 +318,9 @@ func (s *Service) newVendorPricer(ctx context.Context) *vendorPricer {
 // priceTable is the call's price table, read once.
 func (vp *vendorPricer) priceTable() *pricing.Table {
 	if vp.table == nil {
-		vp.table = vp.s.priceTable(vp.ctx)
+		var err error
+		vp.table, err = vp.s.readPriceTable(vp.ctx)
+		vp.noteReadErr(err)
 	}
 	return vp.table
 }
@@ -361,6 +420,10 @@ func (sq *splitQueue) add(pb pricedBucket) {
 // left to splitSubscriptionBuckets.
 func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBucket, split *splitQueue) {
 	info := vp.account(b.AccountID)
+	if !info.found && b.Snapshotted {
+		vp.addSnapshotBucket(sums, b)
+		return
+	}
 	price, ok := vp.price(info, b.ProviderModel)
 	if b.StatedCostRows > 0 && isStatedCostRow(info, usage.Event{VendorCostUSD: &b.StatedCostUSD}) {
 		// The vendor's stated sum is the cost (a bucket is all stated rows, see
@@ -384,6 +447,22 @@ func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBuc
 		vp.addCost(sums, equiv, vendorCostUnitUSD, false)
 	case info.acc.AuthType == routing.VendorAuthSubscription:
 		vp.priceSubscriptionBucket(sums, info, pricedBucket{bucket: b, price: price}, equiv, split)
+	}
+}
+
+// addSnapshotBucket adds the delete-snapshot sums of a bucket of a deleted
+// account: the frozen API-equivalent and unpriced count (not for a
+// stated-cost bucket), and the frozen cost
+// in its own currency (converted by addCost like a live one).
+func (vp *vendorPricer) addSnapshotBucket(sums *vendorCostSums, b usage.VendorTokenBucket) {
+	sums.APIEquivUSD += b.SnapAPIEquivUSD
+	if b.StatedCostRows == 0 {
+		// a stated-cost bucket never counts an unpriced request (its cost is
+		// the vendor's own), exactly like its live twin
+		sums.Unpriced += int(b.SnapUnpricedRows)
+	}
+	if b.SnapCostRows > 0 {
+		vp.addCost(sums, b.SnapCost, b.SnapCostUnit, b.SnapEstimated)
 	}
 }
 
@@ -415,13 +494,15 @@ func bucketTokens(b usage.VendorTokenBucket) pricing.Tokens {
 	return pricing.Tokens{Input: b.InputTokens, Output: b.OutputTokens, CacheRead: b.CachedTokens, CacheWrite: b.CacheWriteTokens}
 }
 
-// bucketIdentity is what VendorTokenSums groups a bucket by.
+// bucketIdentity is what VendorTokenSums groups a bucket by, the delete
+// snapshot parts included: one logical bucket of a live account whose rows
+// partly carry a snapshot (a failed, retried delete) comes back as several.
 func bucketIdentity(b usage.VendorTokenBucket) string {
 	reset := int64(-1)
 	if b.WindowResetAt != nil {
 		reset = b.WindowResetAt.UnixNano()
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d\x00%t", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes, b.StatedCostRows > 0)
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%d\x00%d\x00%t\x00%t\x00%s\x00%t", b.Key, b.AccountID, b.ProviderModel, b.LongContext, reset, b.WindowMinutes, b.StatedCostRows > 0, b.Snapshotted, b.SnapCostUnit, b.SnapEstimated)
 }
 
 // splitSubscriptionBuckets prices buckets of one subscription account whose
