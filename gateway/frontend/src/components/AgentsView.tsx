@@ -42,6 +42,7 @@ type Mode = 'list' | 'create' | { edit: AgentTemplate };
 function stateBadge(state: WorkloadContainerState): BadgeStatus {
   switch (state) {
     case 'running':
+    case 'ready':
       return 'active';
     case 'stopped':
       return 'standby';
@@ -137,6 +138,12 @@ export function AgentsView({
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>
             </Tooltip>
+            {r.instances_running !== undefined &&
+              (r.state === 'ready' || r.instances_running > 0) && (
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                  {t.workloadContainerInstancesRunning(r.instances_running)}
+                </Typography>
+              )}
             {r.state === 'agent_unsupported' && (
               <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
                 {t.agentTemplateUnsupported}

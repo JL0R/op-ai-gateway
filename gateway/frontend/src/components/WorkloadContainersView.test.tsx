@@ -552,6 +552,26 @@ describe.each(['de', 'en'] as const)('WorkloadContainersView [%s]', (locale) => 
     expect(screen.getByText(t.workloadContainerReasonRootfsPrepareFailed)).toBeInTheDocument();
   });
 
+  it('shows ready and the instance count of an instanced definition', async () => {
+    renderView([
+      makeContainer({ state: 'ready', instances_running: 3 }),
+      makeContainer({ id: 'c2', slug: 'b', name: 'B', state: 'ready', instances_running: 0 }),
+      makeContainer({ id: 'c3', slug: 'c', name: 'C', state: 'stopped' }),
+      makeContainer({
+        id: 'c4',
+        slug: 'd',
+        name: 'D',
+        state: 'stopped',
+        reason: 'force_stopped',
+        instances_running: 0,
+      }),
+    ]);
+    expect(await screen.findAllByText(t.workloadContainerStateReady)).toHaveLength(2);
+    expect(screen.getByText(t.workloadContainerInstancesRunning(3))).toBeInTheDocument();
+    expect(screen.getByText(t.workloadContainerInstancesRunning(0))).toBeInTheDocument();
+    expect(screen.getAllByText(/instanc|Instanz/i)).toHaveLength(2);
+  });
+
   it('labels the start_failed reason of a VM operation', async () => {
     renderView([makeContainer({ state: 'backoff', reason: 'start_failed' })]);
     expect(await screen.findByText(t.workloadContainerReasonStartFailed)).toBeInTheDocument();

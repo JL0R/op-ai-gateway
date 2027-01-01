@@ -70,6 +70,7 @@ export function trimTrailingSlashes(url: string): string {
 function stateBadge(state: WorkloadContainerState): BadgeStatus {
   switch (state) {
     case 'running':
+    case 'ready':
       return 'active';
     case 'stopped':
       return 'standby';
@@ -272,6 +273,12 @@ export function WorkloadContainersView({
                 />
               </Tooltip>
             )}
+            {r.instances_running !== undefined &&
+              (r.state === 'ready' || r.instances_running > 0) && (
+                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                  {t.workloadContainerInstancesRunning(r.instances_running)}
+                </Typography>
+              )}
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}

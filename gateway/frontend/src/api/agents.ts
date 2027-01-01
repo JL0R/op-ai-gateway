@@ -61,6 +61,8 @@ export type AgentTemplate = {
   state_dir: string;
   state: WorkloadContainerState;
   reason?: string;
+  // Active sessions of the template; sent in manager views only.
+  instances_running?: number;
   container?: AgentTemplateContainer;
   resource_group_ids: string[];
   created_at: string;

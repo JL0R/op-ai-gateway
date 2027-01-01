@@ -30,6 +30,7 @@ export const workloadContainerStateKeys: Record<
     label: 'workloadContainerStateNotPermitted',
     hint: 'workloadContainerStateHintNotPermitted',
   },
+  ready: { label: 'workloadContainerStateReady', hint: 'workloadContainerStateHintReady' },
   server_missing_role: {
     label: 'workloadContainerStateServerMissingRole',
     hint: 'workloadContainerStateHintServerMissingRole',

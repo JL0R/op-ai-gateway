@@ -1172,6 +1172,10 @@ const de = {
   workloadContainerStateAgentUnsupported: 'Agent zu alt',
   workloadContainerStateDockerNotUsable: 'Docker nicht nutzbar',
   workloadContainerStateUnknown: 'Unbekannt',
+  workloadContainerStateReady: 'Bereit',
+  workloadContainerStateHintReady:
+    'Die Definition startet pro Nutzer bzw. Session eine eigene Instanz; sie selbst läuft nie.',
+  workloadContainerInstancesRunning: (n: number) => (n === 1 ? '1 Instanz' : `${n} Instanzen`),
   workloadContainerStateHintStopped: 'Der Container läuft nicht.',
   workloadContainerStateHintPulling: 'Der Agent lädt das Image.',
   workloadContainerStateHintStarting: 'Der Container startet und ist noch nicht bereit.',
@@ -8212,6 +8216,10 @@ const en: PortalMessages = {
   workloadContainerStateAgentUnsupported: 'Agent too old',
   workloadContainerStateDockerNotUsable: 'Docker not usable',
   workloadContainerStateUnknown: 'Unknown',
+  workloadContainerStateReady: 'Ready',
+  workloadContainerStateHintReady:
+    'The definition starts one instance per user or session; it never runs itself.',
+  workloadContainerInstancesRunning: (n: number) => (n === 1 ? '1 instance' : `${n} instances`),
   workloadContainerStateHintStopped: 'The container is not running.',
   workloadContainerStateHintPulling: 'The agent is pulling the image.',
   workloadContainerStateHintStarting: 'The container is starting and is not ready yet.',
