@@ -52,11 +52,16 @@ const ImageReasonNotReadyOnServer = "image.not_ready_on_server"
 const maxImageSwitchDefinitions = 64
 
 // ImageSwitchRequest switches 1 to 64 definitions to version ToVersion of
-// the image Name; an empty ToVersion means the latest.
+// the image Name; an empty ToVersion means the latest. ImageAutoUpdate, when
+// set, also sets the auto-update of every definition the apply does not
+// refuse, together with its switch (one already on the target included), so
+// a move onto the catalog can put a definition on the automatic chain in one
+// step; nil keeps each definition's setting. The preview ignores it.
 type ImageSwitchRequest struct {
-	DefinitionIDs []string `json:"definition_ids"`
-	Name          string   `json:"name"`
-	ToVersion     string   `json:"to_version"`
+	DefinitionIDs   []string `json:"definition_ids"`
+	Name            string   `json:"name"`
+	ToVersion       string   `json:"to_version"`
+	ImageAutoUpdate *bool    `json:"image_auto_update,omitempty"`
 }
 
 // ImageSwitchPreviewDTO is one definition of a switch preview: its server,
@@ -197,6 +202,8 @@ type imageSwitchPlan struct {
 	target   imageSwitchTarget
 	versions map[string][]*workloadImageVersion
 	rows     []imageSwitchRow
+	// autoUpdate is the request's ImageAutoUpdate.
+	autoUpdate *bool
 }
 
 // normalizeImageSwitchRequest validates and deduplicates req, keeping the
@@ -284,7 +291,7 @@ func (s *Service) planImageSwitch(ctx context.Context, principal auth.Token, req
 	if err != nil {
 		return imageSwitchPlan{}, err
 	}
-	plan := imageSwitchPlan{rows: make([]imageSwitchRow, len(ids))}
+	plan := imageSwitchPlan{rows: make([]imageSwitchRow, len(ids)), autoUpdate: req.ImageAutoUpdate}
 	for i, id := range ids {
 		if plan.rows[i].c, err = s.authorizeImageDefinitionIn(ctx, principal, id, templates); err != nil {
 			return imageSwitchPlan{}, err
@@ -426,8 +433,9 @@ func (s *Service) PreviewWorkloadImageSwitch(ctx context.Context, principal auth
 // initiated by the caller, manual, or move when the catalog does not know
 // its image. A target ready on the server is applied at once; any other
 // switch is queued, and its copy starts (as the image-rollout system, reason
-// switch) once the lock is released (queueImageSwitchCopies). A definition
-// the preview refuses gets nothing.
+// switch) once the lock is released (queueImageSwitchCopies). With the
+// request's ImageAutoUpdate set, each definition's auto-update is set first,
+// under the same lock. A definition the preview refuses gets nothing.
 func (s *Service) ApplyWorkloadImageSwitch(ctx context.Context, principal auth.Token, req ImageSwitchRequest) ([]WorkloadImageSwitchDTO, error) {
 	plan, err := s.planImageSwitch(ctx, principal, req)
 	if err != nil {
@@ -485,6 +493,12 @@ func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token
 	}
 	if err != nil || c.ServerID != row.c.ServerID {
 		return routing.WorkloadImageSwitch{}, false, err
+	}
+	if plan.autoUpdate != nil && c.ImageAutoUpdate != *plan.autoUpdate {
+		c.ImageAutoUpdate, c.UpdatedAt = *plan.autoUpdate, s.clock().UTC()
+		if err := s.routes.UpdateWorkloadContainer(ctx, c); err != nil {
+			return routing.WorkloadImageSwitch{}, false, err
+		}
 	}
 	if err := s.endOpenImageSwitches(ctx, c.ID, "", routing.WorkloadImageSwitchSuperseded, now); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err

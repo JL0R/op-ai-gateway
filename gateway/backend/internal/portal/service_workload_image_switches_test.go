@@ -1173,3 +1173,31 @@ func TestImageEditorMoveWithAPendingImage(t *testing.T) {
 		})
 	}
 }
+
+// TestImageSwitchSetsAutoUpdate: a switch request with image_auto_update set
+// also sets the auto-update of each definition it switches, a move off a
+// registry image included, and of one already on the target; without it
+// each definition keeps its setting (final review D-I3).
+func TestImageSwitchSetsAutoUpdate(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.readyOn(t, x.wl1.ID, "9")
+	x.definition(t, "wlc_reg", x.wl1.ID, testContainerImage)
+	x.definition(t, "wlc_on", x.wl1.ID, testImageRef("9"))
+	x.definition(t, "wlc_keep", x.wl1.ID, testContainerImage)
+	on := true
+	out, err := x.e.svc.ApplyWorkloadImageSwitch(x.e.ctx, x.owner, ImageSwitchRequest{
+		DefinitionIDs: []string{"wlc_reg", "wlc_on"}, Name: testImageName, ImageAutoUpdate: &on,
+	})
+	if err != nil || len(out) != 1 || out[0].Mode != routing.WorkloadImageSwitchMove || out[0].State != routing.WorkloadImageSwitchApplied {
+		t.Fatalf("switches = %+v, %v", out, err)
+	}
+	for _, id := range []string{"wlc_reg", "wlc_on"} {
+		if c := x.container(t, id); !c.ImageAutoUpdate {
+			t.Fatalf("%s: auto-update off after the switch", id)
+		}
+	}
+	x.apply(t, x.owner, "", "wlc_keep")
+	if c := x.container(t, "wlc_keep"); c.ImageAutoUpdate || c.Image != testImageRef("9") {
+		t.Fatalf("without the field: %+v", c)
+	}
+}
