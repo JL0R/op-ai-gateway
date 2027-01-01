@@ -1320,6 +1320,9 @@ the storage's byte for byte.
   through `inst.RemoveImage`. This is the record a restart between commit and hand-over leaves
   behind once the gateway drops the job. It runs on the startup goroutine, never on one that
   `BinariesInUse` waits on.
+- **Re-verification:** the sample wiring calls `store.Reverify(ctx)`, bounded by the sample
+  interval, before `ImageStatus()`, so an image pruned by hand reads `missing` in the next sample
+  (Review Focus 6). Add `TestSampleReverifiesImages`.
 - **The shared space tracker** in `main.go` also covers the image root, so storage, install and
   image copies reserve from one tracker.
 - **The VM adapter** maps the VM backend's `not_found` on `RemoveImage` to nil, so a VM image that
@@ -1385,6 +1388,12 @@ the storage's byte for byte.
 - **Phase 2 rule of `heldImagesFor`:** for each image name that a definition on the server pins
   through `ParseImageReference`, `next` is the latest catalogued version when it is newer than
   that definition's version. Task 22 adds switch targets and rollback versions.
+  - **Every image copy the gateway has sent to the server** and not yet given up on is also held
+    as `next`: an image copy job of that server that is not `failed` or `cancelled`, whose target
+    version is not the pinned version of a definition on that server. The agent collects every
+    store entry the document does not name (Task 14). Without this rule, a freshly delivered image
+    would be removed before anything uses it, for example a rollout of a version that no
+    definition pins yet, or a Phase 4 pre-copy.
 - **Parsing the sample** drops an invalid entry on its own, as the containers do:
   - at most 256 entries;
   - `image` must parse with `ParseImageReference`;
@@ -1399,6 +1408,8 @@ the storage's byte for byte.
     - every entry's `spec_hash` is equal in both.
   - `TestHeldImagesNextIsLatestNewerThanPin`: a definition on v1 with v2 latest → `[{ref v2, next}]`;
     a definition on v2 → none.
+  - `TestHeldImagesCoverInFlightAndDeliveredCopies`: a done image copy of v3 to the server, which
+    no definition pins, → `{ref v3, next}` is held; a failed copy of v4 → not held.
   - `TestParseWorkloadCapsImages`: valid entries and verdicts are kept; an invalid ref, an unknown
     state and a bad verdict name are dropped, each alone.
   - `TestValidTransferPhaseImage`: `importing` and `preparing` are valid.
