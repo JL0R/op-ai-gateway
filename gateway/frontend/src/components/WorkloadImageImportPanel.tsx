@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -14,7 +14,11 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import type { ReferenceImageImport, ReferenceImageServerImport } from '../api';
+import type {
+  ReferenceImageImport,
+  ReferenceImageServerImport,
+  WorkloadImageImports,
+} from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { formatChatRunErrorCode, formatDate, formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
@@ -27,10 +31,11 @@ export type WorkloadImageImportApi = Pick<
   'getWorkloadImageImports' | 'importWorkloadImagesNow'
 >;
 
-const NO_STORAGE_SERVER = 'image.no_storage_server';
+export const NO_STORAGE_SERVER = 'image.no_storage_server';
 
 // While an import runs the state is re-read on this interval.
 const POLL_MS = 5000;
+const WAIT_POLL_MS = 30000;
 
 // The first 12 hex digits of an index digest (sha256:<hex>); '' when none.
 function shortDigest(digest: string | undefined): string {
@@ -69,8 +74,58 @@ function ServerState({
   }
 }
 
+function anyWaiting(images: ReferenceImageImport[], autoImport: boolean): boolean {
+  return images.some((img) =>
+    img.servers.some((s) => s.state === 'backoff' || (autoImport && s.state === 'pending')),
+  );
+}
+
 function anyRunning(images: ReferenceImageImport[]): boolean {
   return images.some((img) => img.servers.some((s) => s.state === 'importing'));
+}
+
+// The import state of the reference images, re-read while an upload runs
+// (5 s) or while a backoff or pending image waits for its next attempt (30 s).
+// A failing read is toasted once, not on every poll, and stops the polling
+// until the next manual reload.
+export function useReferenceImports(
+  t: Translation,
+  api: WorkloadImageImportApi,
+  reloadKey?: number,
+) {
+  const { showError } = useToast();
+  const { data, error, reload } = useResource(
+    () => api.getWorkloadImageImports(),
+    [api, t, reloadKey],
+    t,
+  );
+  const shown = useRef('');
+  useEffect(() => {
+    // A successful read forgets the last toast, so a later failure shows again.
+    shown.current = '';
+  }, [data]);
+  useEffect(() => {
+    if (error && error !== shown.current) {
+      shown.current = error;
+      showError(error);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [error]);
+  const images = data?.images ?? [];
+  let pollMs = 0;
+  if (anyRunning(images)) {
+    pollMs = POLL_MS;
+  } else if (anyWaiting(images, data?.auto_import ?? false)) {
+    pollMs = WAIT_POLL_MS;
+  }
+  const failing = error !== '';
+  useEffect(() => {
+    if (pollMs === 0 || failing) return;
+    const id = setInterval(() => void reload(), pollMs);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pollMs, failing]);
+  return { data, reload };
 }
 
 // The reference image import of the Workload images view: the build the gateway
@@ -80,26 +135,16 @@ function anyRunning(images: ReferenceImageImport[]): boolean {
 export function WorkloadImageImportPanel({
   t,
   api,
-  reloadKey,
-}: Readonly<{ t: Translation; api: WorkloadImageImportApi; reloadKey?: number }>) {
+  data,
+  reload,
+}: Readonly<{
+  t: Translation;
+  api: WorkloadImageImportApi;
+  data: WorkloadImageImports | null;
+  reload: () => unknown;
+}>) {
   const { showError, showSuccess } = useToast();
-  const { data, error, reload } = useResource(
-    () => api.getWorkloadImageImports(),
-    [api, t, reloadKey],
-    t,
-  );
-  useEffect(() => {
-    if (error) showError(error);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [error]);
   const [busy, setBusy] = useState(false);
-  const running = anyRunning(data?.images ?? []);
-  useEffect(() => {
-    if (!running) return;
-    const id = setInterval(() => void reload(), POLL_MS);
-    return () => clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running]);
 
   async function importNow() {
     setBusy(true);
@@ -169,9 +214,11 @@ export function WorkloadImageImportPanel({
           </Typography>
         </Box>
       ) : (
-        <Typography variant="body2" sx={{ mb: 2 }}>
-          {t.workloadImageImportNoBuild}
-        </Typography>
+        !data.problem && (
+          <Typography variant="body2" sx={{ mb: 2 }}>
+            {t.workloadImageImportNoBuild}
+          </Typography>
+        )
       )}
       {hasBuild && (
         <Table size="small">

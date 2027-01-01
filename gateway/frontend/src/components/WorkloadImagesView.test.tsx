@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkloadImage, WorkloadImageDetail, WorkloadImageImports } from '../api';
 import { messages } from '../i18n';
+import { formatChatRunErrorCode } from './shared/format';
 import { ToastProvider } from './shared/ToastProvider';
 import { viewRegistry, type ViewGateCtx } from './views';
 import { WorkloadImagesView, shortIndexDigest, type WorkloadImagesApi } from './WorkloadImagesView';
@@ -291,6 +292,34 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     await screen.findByText('web-app');
     await waitFor(() => expect(api.getWorkloadImageImports).toHaveBeenCalled());
     expect(screen.queryByText(t.workloadImageImportTitle)).not.toBeInTheDocument();
+  });
+
+  it('shows the problem without the no-build text', async () => {
+    renderView(LIST, {
+      auto_import: true,
+      can_import: true,
+      problem: 'image.storage_images_unsupported',
+    });
+    expect(await screen.findByText(t.errorImageStorageImagesUnsupported)).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadImageImportNoBuild)).not.toBeInTheDocument();
+  });
+
+  it('gives every code an import can fail with a readable text', () => {
+    for (const code of [
+      'storage.package_exists',
+      'storage.agent_unreachable',
+      'storage.manage_forbidden',
+      'system.smtp_key_required',
+      'server.not_found',
+      'job.failed',
+      'job.cancelled',
+      'import.stream_failed',
+      'import.entry_invalid',
+      'import.start_failed',
+      'import.digest_mismatch',
+    ]) {
+      expect(formatChatRunErrorCode(code, t), code).not.toBe(code);
+    }
   });
 
   it('import now calls the endpoint', async () => {

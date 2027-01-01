@@ -1153,6 +1153,8 @@ const de = {
     'Kein Storage-Server nimmt die Referenz-Images: Markiere einen als Image-Storage-Server.',
   errorImageStorageImagesUnsupported:
     'Der ServerAgent des Image-Storage-Servers kann keine Images speichern. Aktualisiere ihn.',
+  errorSystemSmtpKeyRequired:
+    'Für den E-Mail-Versand fehlt der Schlüssel zur Verschlüsselung der Zugangsdaten.',
   errorImportStreamFailed: 'Das Image ließ sich nicht an den Storage-Server übertragen.',
   errorImportEntryInvalid: 'Der Eintrag des Referenz-Builds ist ungültig oder nicht lesbar.',
   errorImportStartFailed: 'Der Import konnte nicht gestartet werden.',
@@ -8453,6 +8455,7 @@ const en: PortalMessages = {
     'No storage server takes the reference images: mark one as the image storage server.',
   errorImageStorageImagesUnsupported:
     "The image storage server's ServerAgent cannot store images. Upgrade it.",
+  errorSystemSmtpKeyRequired: 'The key that encrypts the mail credentials is missing.',
   errorImportStreamFailed: 'The image could not be transferred to the storage server.',
   errorImportEntryInvalid: 'The reference build entry is invalid or unreadable.',
   errorImportStartFailed: 'The import could not be started.',

@@ -3,7 +3,8 @@
 
 import { useEffect, useState } from 'react';
 import { Alert, Checkbox, Table, TableBody, TableCell, TableHead, TableRow } from '@mui/material';
-import type { PortalServer } from '../api';
+import type { PortalServer, WorkloadImageImports } from '../api';
+import { NO_STORAGE_SERVER } from './WorkloadImageImportPanel';
 import type { PortalApi, Translation } from './shared/types';
 import { formatPortalError } from './shared/format';
 import { Panel } from './shared/Panel';
@@ -16,15 +17,6 @@ export type WorkloadImageStorageApi = Pick<
   'listStorageServers' | 'setStorageServerWorkloadImages'
 >;
 
-// The storage servers the reference images go to by default, by the backend's
-// rule (imageStorageServers): the servers marked as image storage servers, or,
-// with none marked, the only storage server there is.
-export function defaultImageStorageServers(servers: PortalServer[]): PortalServer[] {
-  const marked = servers.filter((s) => s.storage_workload_images);
-  if (marked.length > 0) return marked;
-  return servers.length === 1 ? servers : [];
-}
-
 // The image storage servers of the Workload images view: each storage server
 // the caller sees with its "workload images" toggle, the servers used by
 // default, and the notice to choose one when the gateway has no default.
@@ -32,7 +24,16 @@ export function WorkloadImageStoragePanel({
   t,
   api,
   onChanged,
-}: Readonly<{ t: Translation; api: WorkloadImageStorageApi; onChanged?: () => void }>) {
+  imports,
+}: Readonly<{
+  t: Translation;
+  api: WorkloadImageStorageApi;
+  onChanged?: () => void;
+  // The import state: its servers are the ones the gateway imports onto (the
+  // backend's rule: marked, or the only storage server, with storage_images),
+  // its problem says when there is no default. null while unknown.
+  imports: WorkloadImageImports | null;
+}>) {
   const { showError } = useToast();
   const { data, error, reload } = useResource(
     async () => (await api.listStorageServers()).data,
@@ -45,7 +46,7 @@ export function WorkloadImageStoragePanel({
   }, [error]);
   const [busy, setBusy] = useState<string | null>(null);
   const servers = data ?? [];
-  const defaults = new Set(defaultImageStorageServers(servers).map((s) => s.id));
+  const defaults = new Set((imports?.servers ?? []).map((s) => s.server_id));
 
   async function toggle(server: PortalServer, enabled: boolean) {
     setBusy(server.id);
@@ -69,7 +70,7 @@ export function WorkloadImageStoragePanel({
       title={t.workloadImageStorageTitle}
       subtitle={t.workloadImageStorageIntro}
     >
-      {data !== null && defaults.size === 0 && (
+      {imports?.problem === NO_STORAGE_SERVER && (
         <Alert severity="info" sx={{ mb: 2 }}>
           {t.workloadImageStorageChoose}
         </Alert>

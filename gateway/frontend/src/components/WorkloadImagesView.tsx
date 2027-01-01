@@ -35,7 +35,11 @@ import { Panel } from './shared/Panel';
 import { StatusChip } from './shared/StatusChip';
 import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
-import { WorkloadImageImportPanel, type WorkloadImageImportApi } from './WorkloadImageImportPanel';
+import {
+  useReferenceImports,
+  WorkloadImageImportPanel,
+  type WorkloadImageImportApi,
+} from './WorkloadImageImportPanel';
 import {
   WorkloadImageRolloutDialog,
   type WorkloadImageRolloutApi,
@@ -468,8 +472,9 @@ export function WorkloadImagesView({
   }, [error]);
   const [selected, setSelected] = useState<string | null>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
-  // Bumped when a storage server's mark changes, so the import state is re-read.
-  const [importsKey, setImportsKey] = useState(0);
+  // The import state feeds both the storage panel (default servers, the
+  // choose-a-server notice) and the import section.
+  const imports = useReferenceImports(t, api);
 
   const columns: ListColumn<WorkloadImage>[] = [
     {
@@ -556,10 +561,15 @@ export function WorkloadImagesView({
         />
       </Panel>
       <Box sx={{ mt: 3 }}>
-        <WorkloadImageStoragePanel t={t} api={api} onChanged={() => setImportsKey((k) => k + 1)} />
+        <WorkloadImageStoragePanel
+          t={t}
+          api={api}
+          imports={imports.data}
+          onChanged={() => void imports.reload()}
+        />
       </Box>
       <Box sx={{ mt: 3 }}>
-        <WorkloadImageImportPanel t={t} api={api} reloadKey={importsKey} />
+        <WorkloadImageImportPanel t={t} api={api} data={imports.data} reload={imports.reload} />
       </Box>
       {selected && (
         <Box sx={{ mt: 3 }}>

@@ -3,7 +3,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PortalServer } from '../api';
+import type { PortalServer, WorkloadImageImports } from '../api';
 import { messages } from '../i18n';
 import { ToastProvider } from './shared/ToastProvider';
 import {
@@ -20,7 +20,7 @@ function server(id: string, name: string, marked = false): PortalServer {
 describe.each(['de', 'en'] as const)('WorkloadImageStoragePanel [%s]', (locale) => {
   const t = messages[locale];
 
-  function renderPanel(servers: PortalServer[]) {
+  function renderPanel(servers: PortalServer[], imports: WorkloadImageImports | null) {
     const api = {
       listStorageServers: vi.fn(async () => ({ data: servers })),
       setStorageServerWorkloadImages: vi.fn(async () => undefined),
@@ -28,14 +28,19 @@ describe.each(['de', 'en'] as const)('WorkloadImageStoragePanel [%s]', (locale) 
     const onChanged = vi.fn();
     render(
       <ToastProvider>
-        <WorkloadImageStoragePanel t={t} api={api} onChanged={onChanged} />
+        <WorkloadImageStoragePanel t={t} api={api} onChanged={onChanged} imports={imports} />
       </ToastProvider>,
     );
     return { api, onChanged };
   }
 
+  const NONE: WorkloadImageImports = { auto_import: true, problem: 'image.no_storage_server' };
+
   it('toggles workload images on a storage server', async () => {
-    const { api, onChanged } = renderPanel([server('s1', 'Store One'), server('s2', 'Store Two')]);
+    const { api, onChanged } = renderPanel(
+      [server('s1', 'Store One'), server('s2', 'Store Two')],
+      NONE,
+    );
     const box = await screen.findByRole('checkbox', {
       name: t.workloadImageStorageToggleLabel('Store One'),
     });
@@ -47,21 +52,32 @@ describe.each(['de', 'en'] as const)('WorkloadImageStoragePanel [%s]', (locale) 
     await waitFor(() => expect(onChanged).toHaveBeenCalled());
   });
 
-  it('marks the only storage server as default', async () => {
-    renderPanel([server('s1', 'Store One')]);
-    expect(await screen.findByText(t.workloadImageStorageDefault)).toBeInTheDocument();
-    expect(screen.queryByText(t.workloadImageStorageChoose)).not.toBeInTheDocument();
-  });
-
-  it('marks the marked servers as default, not the unmarked one', async () => {
-    renderPanel([server('s1', 'Store One'), server('s2', 'Store Two', true)]);
+  it('marks the servers the import state names as default', async () => {
+    renderPanel([server('s1', 'Store One'), server('s2', 'Store Two', true)], {
+      auto_import: true,
+      servers: [{ server_id: 's2', server_name: 'Store Two' }],
+    });
     expect(await screen.findAllByText(t.workloadImageStorageDefault)).toHaveLength(1);
     expect(screen.queryByText(t.workloadImageStorageChoose)).not.toBeInTheDocument();
   });
 
   it('shows the choose-a-server notice with two servers', async () => {
-    renderPanel([server('s1', 'Store One'), server('s2', 'Store Two')]);
+    renderPanel([server('s1', 'Store One'), server('s2', 'Store Two')], NONE);
     expect(await screen.findByText(t.workloadImageStorageChoose)).toBeInTheDocument();
     expect(screen.queryByText(t.workloadImageStorageDefault)).not.toBeInTheDocument();
+  });
+
+  it('follows the backend when the caller manages only one of two storage servers', async () => {
+    // The list holds only the managed server; the backend counts both.
+    renderPanel([server('s1', 'Store One')], NONE);
+    expect(await screen.findByText(t.workloadImageStorageChoose)).toBeInTheDocument();
+    expect(screen.queryByText(t.workloadImageStorageDefault)).not.toBeInTheDocument();
+  });
+
+  it('shows neither default nor notice while the import state has no answer', async () => {
+    renderPanel([server('s1', 'Store One')], { auto_import: true });
+    await screen.findByText('Store One');
+    expect(screen.queryByText(t.workloadImageStorageDefault)).not.toBeInTheDocument();
+    expect(screen.queryByText(t.workloadImageStorageChoose)).not.toBeInTheDocument();
   });
 });

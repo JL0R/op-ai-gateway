@@ -195,6 +195,7 @@ export const errorLabelByCode: Partial<Record<string, MessageKey>> = {
   'workload_image.reference_build_invalid': 'errorWorkloadImageReferenceBuildInvalid',
   'image.no_storage_server': 'errorImageNoStorageServer',
   'image.storage_images_unsupported': 'errorImageStorageImagesUnsupported',
+  'system.smtp_key_required': 'errorSystemSmtpKeyRequired',
   'import.stream_failed': 'errorImportStreamFailed',
   'import.entry_invalid': 'errorImportEntryInvalid',
   'import.start_failed': 'errorImportStartFailed',
