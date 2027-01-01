@@ -410,6 +410,13 @@ func TestPortalStorageServerWorkloadImagesToggle(t *testing.T) {
 			t.Fatalf("%s %s = %d %s", c.method, c.body, rec.Code, rec.Body.String())
 		}
 	}
+	// A storage reader who may not manage the server is refused by the
+	// manage right this route enforces (final review B-M3).
+	viewer := newStorageEndpointEnvOn(t, env.rolesEndpointEnv).viewer
+	if rec := doJSON(t, env.srv, viewer, http.MethodPut, path, `{"enabled":false}`); rec.Code != http.StatusForbidden ||
+		errorCode(t, rec) != "storage.manage_forbidden" {
+		t.Fatalf("reader disable = %d %s", rec.Code, rec.Body.String())
+	}
 	if srv, _ := env.srv.Routes.AIServerByID(ctx, env.storageServer); !srv.StorageWorkloadImages {
 		t.Fatal("a refused request changed the mark")
 	}
