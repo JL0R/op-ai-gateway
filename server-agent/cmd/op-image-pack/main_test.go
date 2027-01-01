@@ -4,6 +4,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"encoding/json"
 	"op-ai-server-agent/internal/imagepack"
@@ -212,6 +213,9 @@ func TestUsageErrors(t *testing.T) {
 		"pack no rootfs":  {"pack", "-descriptor", "d", "-out", "o", "-entry", "e"},
 		"pack bad rootfs": {"pack", "-descriptor", "d", "-rootfs", "x", "-out", "o", "-entry", "e"},
 		"manifest no out": {"manifest", "-entries", "e", "-built-at", "t"},
+		"archive no tag":  {"docker-archive", "-layout", "l", "-platform", "linux/amd64", "-out", "o"},
+		"archive no out":  {"docker-archive", "-layout", "l", "-platform", "linux/amd64", "-tag", "t:x"},
+		"archive extra":   {"docker-archive", "-layout", "l", "-platform", "linux/amd64", "-tag", "t:x", "-out", "o", "x"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stderr bytes.Buffer
@@ -219,5 +223,44 @@ func TestUsageErrors(t *testing.T) {
 				t.Fatalf("exit %d, want 2", code)
 			}
 		})
+	}
+}
+
+func TestDockerArchiveSubcommand(t *testing.T) {
+	rootfs := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rootfs, "hello"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	layout := filepath.Join(t.TempDir(), "agent-test")
+	var stderr bytes.Buffer
+	if code := run([]string{"pack", "-descriptor", writeDescriptor(t), "-rootfs", "linux/amd64=" + rootfs, "-out", layout, "-entry", filepath.Join(t.TempDir(), "e.json")}, &stderr); code != 0 {
+		t.Fatalf("pack exit %d: %s", code, stderr.String())
+	}
+	outDir := t.TempDir()
+	out := filepath.Join(outDir, "packed.tar")
+	code := run([]string{"docker-archive", "-layout", layout, "-platform", "linux/amd64", "-tag", "op-agent-test:packed", "-out", out}, &stderr)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	h, err := tar.NewReader(f).Next()
+	if err != nil || h.Name != "manifest.json" {
+		t.Fatalf("first member = %v, %v; want manifest.json", h, err)
+	}
+	if names, _ := os.ReadDir(outDir); len(names) != 1 {
+		t.Errorf("out dir holds %d files, want only the archive (no temp file left)", len(names))
+	}
+
+	// A platform the layout lacks fails and leaves nothing behind.
+	missing := filepath.Join(outDir, "arm64.tar")
+	if code := run([]string{"docker-archive", "-layout", layout, "-platform", "linux/arm64", "-tag", "t:x", "-out", missing}, &stderr); code != 1 {
+		t.Fatalf("missing platform: exit %d, want 1", code)
+	}
+	if names, _ := os.ReadDir(outDir); len(names) != 1 {
+		t.Errorf("out dir holds %d files after a failure, want 1", len(names))
 	}
 }

@@ -2,10 +2,11 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 // Command op-image-pack packs the reference workload images for the
-// agent-builder. It has two subcommands:
+// agent-builder. It has three subcommands:
 //
 //	op-image-pack pack -descriptor <image.json> -rootfs <platform>=<dir> | -rootfs-tar <platform>=<tar> -out <dir> -entry <f>
 //	op-image-pack manifest -entries <dir> -built-at <t> -git-revision <r> -out <manifest.json>
+//	op-image-pack docker-archive -layout <dir> -platform <platform> -tag <ref> -out <tar>
 //
 // pack writes the canonical OCI layout of one image into -out and its
 // manifest entry into -entry. -rootfs and -rootfs-tar repeat, one per
@@ -16,7 +17,12 @@
 // into the schema 1 build manifest, written through a temporary file and a
 // rename with mode 0644.
 //
-// Usage errors exit 2; a manifest or entry that cannot be written exits 1.
+// docker-archive writes one platform of a packed layout as the archive
+// docker load reads on the classic image store, tagged <ref>, through a
+// temporary file and a rename. CI loads the packed image with it.
+//
+// Usage errors exit 2; a manifest, entry or archive that cannot be written
+// exits 1.
 package main
 
 import (
@@ -34,11 +40,13 @@ import (
 	"strings"
 )
 
+const usage = "usage: op-image-pack pack|manifest|docker-archive [flags]"
+
 func main() { os.Exit(run(os.Args[1:], os.Stderr)) }
 
 func run(args []string, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: op-image-pack pack|manifest [flags]")
+		fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	switch args[0] {
@@ -46,8 +54,10 @@ func run(args []string, stderr io.Writer) int {
 		return runPack(args[1:], stderr)
 	case "manifest":
 		return runManifest(args[1:], stderr)
+	case "docker-archive":
+		return runDockerArchive(args[1:], stderr)
 	}
-	fmt.Fprintln(stderr, "usage: op-image-pack pack|manifest [flags]")
+	fmt.Fprintln(stderr, usage)
 	return 2
 }
 
@@ -147,6 +157,32 @@ func runManifest(args []string, stderr io.Writer) int {
 	return 0
 }
 
+func runDockerArchive(args []string, stderr io.Writer) int {
+	fl := flag.NewFlagSet("docker-archive", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	layout := fl.String("layout", "", "the packed layout directory")
+	platform := fl.String("platform", "", "the platform to write (linux/amd64 or linux/arm64)")
+	tag := fl.String("tag", "", "the reference docker load tags the image with")
+	out := fl.String("out", "", "the archive to write")
+	if err := fl.Parse(args); err != nil {
+		return 2
+	}
+	if *layout == "" || *platform == "" || *tag == "" || *out == "" || fl.NArg() > 0 {
+		fmt.Fprintln(stderr, "op-image-pack docker-archive: -layout, -platform, -tag and -out are required")
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	err := writeFileAtomic(*out, func(w io.Writer) error {
+		return imagepack.WriteDockerArchive(ctx, *layout, *platform, *tag, w)
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "op-image-pack docker-archive: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 // readEntries reads every *.json entry in dir, sorted by image name.
 func readEntries(dir string) ([]imagepack.ManifestEntry, error) {
 	files, err := os.ReadDir(dir)
@@ -174,7 +210,15 @@ func readEntries(dir string) ([]imagepack.ManifestEntry, error) {
 
 // writeAtomic writes data to name through a temporary file in the same
 // directory and a rename, with mode 0644, so a reader never sees half a file.
-func writeAtomic(name string, data []byte) (err error) {
+func writeAtomic(name string, data []byte) error {
+	return writeFileAtomic(name, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// writeFileAtomic is writeAtomic with the content streamed by write.
+func writeFileAtomic(name string, write func(io.Writer) error) (err error) {
 	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".*")
 	if err != nil {
 		return err
@@ -185,7 +229,7 @@ func writeAtomic(name string, data []byte) (err error) {
 			_ = os.Remove(tmp.Name())
 		}
 	}()
-	if _, err = tmp.Write(data); err != nil {
+	if err = write(tmp); err != nil {
 		return err
 	}
 	if err = tmp.Chmod(0o644); err != nil {
