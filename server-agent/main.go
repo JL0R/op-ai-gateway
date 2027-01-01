@@ -428,9 +428,8 @@ func main() {
 		imageStore = newImageStore(context.Background(), cfg, wb, imageRemove.remove)
 	}
 	var imagesDir string
-	var imageHandOver install.OnInstalledFunc
 	if imageStore != nil {
-		imagesDir, imageHandOver = cfg.WorkloadImageDir, onInstalled(imageStore)
+		imagesDir = cfg.WorkloadImageDir
 	}
 	// The transfer document's source reads its disk cache now: the startup
 	// reconcile of image records (below) needs the last document, and the
@@ -561,7 +560,7 @@ func main() {
 		if cfg.InstallAllowScripts && !install.NativeScriptsSupported() {
 			slog.Warn("install_allow_scripts is on, but install scripts never run as root or natively on Windows; scripted packages are refused")
 		}
-		inst, err := install.New(install.Options{
+		inst, err := install.New(withImageCopies(install.Options{
 			BinariesDir:            cfg.InstallBinariesDir,
 			ModelsDir:              cfg.InstallModelsDir,
 			MaxConcurrent:          cfg.StorageMaxConcurrentTransfers,
@@ -600,13 +599,11 @@ func main() {
 			// native packages without an install script into a content
 			// store per install dir, so identical files are stored once.
 			DedupHardlinks: cfg.InstallDedupHardlinks,
-			// Image copies land below the image root and are handed to the
-			// image store; the check admits them before any byte moves (the
-			// agent's allowlist, this host's platform, a workload opt-in).
-			ImagesDir:   imagesDir,
-			ImageCheck:  imageCheck(cfg, "linux/"+goruntime.GOARCH),
-			OnInstalled: imageHandOver,
-		})
+			// With an image store, image copies land below the image root
+			// and are handed to it; the check admits them before any byte
+			// moves (the agent's allowlist, this host's platform, a
+			// workload opt-in). Without one, none of this is set.
+		}, cfg, imageStore, "linux/"+goruntime.GOARCH))
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
 			// (no install block in the sample).
@@ -623,6 +620,11 @@ func main() {
 				// RemoveImage waits for the model runtime's loop.
 				doc, held := transferSrc.Current()
 				reconcileImageRecords(ledger.Records(), imageStore.Jobs(), doc, held, inst.RemoveImage)
+				// And once more after the first live document: the cached
+				// one still names a job the gateway dropped meanwhile.
+				consumers = append(consumers, &liveImageReconcile{
+					src: transferSrc, records: ledger.Records, jobs: imageStore.Jobs, remove: inst.RemoveImage,
+				})
 			}
 			if len(cfg.InstallWSLRoots) > 0 {
 				// The WSL targets' helper checks run here, never on the

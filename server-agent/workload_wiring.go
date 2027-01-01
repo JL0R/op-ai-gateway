@@ -199,16 +199,22 @@ func newWorkloadRuntime(cfg config.Config, deps *agent.Deps, goos string, gatewa
 	return wlrt.New(workloadRuntimeOptions(cfg, deps, goos, gatewayClient, wb, st))
 }
 
-// imageStoreOpenTimeout bounds the image store's first re-verification
-// (images.New asks the Docker daemon) at startup.
-const imageStoreOpenTimeout = 30 * time.Second
+// imageStoreFirstVerifyTimeout bounds the image store's first
+// re-verification at startup (images.New asks the Docker daemon for its
+// info and inspects every imported image). It runs before the agent serves
+// anything, and every sample re-verifies anyway, so a daemon that accepts
+// connections but does not answer delays the start by this much at most.
+const imageStoreFirstVerifyTimeout = 5 * time.Second
 
 // newImageStore opens the workload runtime's image store over the backends
 // wb: its layouts below workload_image_dir, its index beside the runtime
 // cache. remove removes a collected image's install record (a lateRemove,
 // bound to the installer once it exists). nil without an image root, when
 // no backend can import (no Docker client and no VM backend: the installer
-// then takes no image copies), and when it cannot be opened (logged).
+// then takes no image copies), and when it cannot be opened (logged). A
+// Docker daemon the first re-verification cannot reach, or that does not
+// answer within imageStoreFirstVerifyTimeout, is logged once; the samples
+// re-verify.
 func newImageStore(ctx context.Context, cfg config.Config, wb workloadBackends, remove func(jobID string) error) *images.Store {
 	if !cfg.ImagesConfigured() || (wb.docker == nil && wb.vm == nil) {
 		return nil
@@ -220,17 +226,41 @@ func newImageStore(ctx context.Context, cfg config.Config, wb workloadBackends, 
 	if wb.vm != nil {
 		o.VM = vmImages{b: wb.vm}
 	}
-	ctx, cancel := context.WithTimeout(ctx, imageStoreOpenTimeout)
+	ctx, cancel := context.WithTimeout(ctx, imageStoreFirstVerifyTimeout)
 	defer cancel()
 	st, err := images.New(ctx, o)
 	if err != nil {
 		slog.Warn("workload: the image store could not be opened; image copies are refused", "error", err.Error())
 		return nil
 	}
+	if wb.docker != nil && st.StoreKind() == "" {
+		// No Info answer: Reverify keeps every entry as it was.
+		if ctx.Err() != nil {
+			slog.Info("workload: the Docker daemon did not answer the image store's first check in time; the next samples check again",
+				"timeout", imageStoreFirstVerifyTimeout.String())
+		} else {
+			slog.Info("workload: the Docker daemon could not be reached for the image store's first check; the next samples check again")
+		}
+	}
 	if wb.local != nil {
 		wb.local.bind(st)
 	}
 	return st
+}
+
+// withImageCopies sets the image parts of the installer's options o when
+// the image store st exists: the image root, the admission check
+// (imageCheck for hostPlatform) and the hand-over to st. Without a store it
+// sets none of them, so an image copy fails copy.kind_not_configured at
+// once (no OnInstalled), never with an allowlist verdict first.
+func withImageCopies(o install.Options, cfg config.Config, st *images.Store, hostPlatform string) install.Options {
+	if st == nil {
+		return o
+	}
+	o.ImagesDir = cfg.WorkloadImageDir
+	o.ImageCheck = imageCheck(cfg, hostPlatform)
+	o.OnInstalled = onInstalled(st)
+	return o
 }
 
 // lateLocalImages is the VM backend's view of the image store, which is
@@ -332,6 +362,57 @@ func imageCheck(cfg config.Config, hostPlatform string) install.ImageCheck {
 		return nil
 	}
 }
+
+// liveSource is the transfer document's source as liveImageReconcile reads
+// it (*transfer.GatewaySource).
+type liveSource interface {
+	Live() bool
+	Current() (transfer.Document, bool)
+}
+
+// liveImageReconcile runs reconcileImageRecords once more after the first
+// live transfer document (a 200, a 304 or a push: Live) reached the
+// consumers. The startup reconcile reads the cached document, which still
+// names a job the gateway dropped while the agent was down; the installer
+// knows only the jobs of the documents it applies, so it never removes
+// that job's committed record, which no image store entry holds either. It
+// is a transfer consumer placed after the installer, so the installer has
+// applied the same document when Apply runs. The pass runs on a goroutine
+// of its own: remove is install.Installer.RemoveImage, which takes the
+// installer's lock and asks the model runtime for the binaries in use, and
+// Apply runs on the transfer driver's Sync. It reads the ledger records
+// first, then the store's jobs, then the source's current document, so a
+// record whose import finishes meanwhile, or whose job a newer document
+// names, is kept.
+type liveImageReconcile struct {
+	src     liveSource
+	records func() []install.Record
+	jobs    func() []string
+	remove  func(jobID string) error
+
+	once sync.Once
+	// done is closed when the pass finished (nil: not watched; tests).
+	done chan struct{}
+}
+
+func (l *liveImageReconcile) Apply(transfer.Document) {
+	if !l.src.Live() {
+		return
+	}
+	l.once.Do(func() {
+		go func() {
+			if l.done != nil {
+				defer close(l.done)
+			}
+			records, jobs := l.records(), l.jobs()
+			doc, held := l.src.Current()
+			reconcileImageRecords(records, jobs, doc, held, l.remove)
+		}()
+	})
+}
+
+// Report is empty: the pass reports nothing to the gateway.
+func (l *liveImageReconcile) Report() transfer.Report { return transfer.Report{} }
 
 // reconcileImageRecords removes, at startup, every native image record of
 // records (the ledger's committed ones) whose copy job no image store entry

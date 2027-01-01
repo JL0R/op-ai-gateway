@@ -324,3 +324,57 @@ func TestTransferSourceCurrent(t *testing.T) {
 		t.Fatalf("Current from the cache = %+v, %v", doc, ok)
 	}
 }
+
+// TestTransferSourceLive: a document from the disk cache is not live; a
+// 200, a 304 for the held etag and a valid push make it live, a transport
+// error, a 404 and a malformed push do not.
+func TestTransferSourceLive(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	if _, _, err := newTestSource(t, "http://127.0.0.1:1", cache).ApplyPushed([]byte(docV1)); err != nil {
+		t.Fatal(err)
+	}
+	var status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch code := int(status.Load()); code {
+		case http.StatusOK:
+			_, _ = w.Write([]byte(docV1))
+		default:
+			w.WriteHeader(code)
+		}
+	}))
+	defer srv.Close()
+	for _, c := range []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{"not found", http.StatusNotFound, false},
+		{"server error", http.StatusInternalServerError, false},
+		{"not modified", http.StatusNotModified, true},
+		{"ok", http.StatusOK, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := newTestSource(t, srv.URL, cache)
+			if _, held := s.Current(); !held || s.Live() {
+				t.Fatalf("from the cache: held %v, live %v", held, s.Live())
+			}
+			status.Store(int32(c.status))
+			if _, _, err := s.Load(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if s.Live() != c.want {
+				t.Fatalf("Live after %d = %v, want %v", c.status, s.Live(), c.want)
+			}
+		})
+	}
+	dead := newTestSource(t, "http://127.0.0.1:1", cache)
+	if _, _, _ = dead.Load(context.Background()); dead.Live() {
+		t.Fatal("live after a transport error")
+	}
+	if _, _, err := dead.ApplyPushed([]byte(`{"etag":`)); err == nil || dead.Live() {
+		t.Fatalf("malformed push: err %v, live %v", err, dead.Live())
+	}
+	if _, _, err := dead.ApplyPushed([]byte(docV1)); err != nil || !dead.Live() {
+		t.Fatalf("push of the held etag: err %v, live %v", err, dead.Live())
+	}
+}

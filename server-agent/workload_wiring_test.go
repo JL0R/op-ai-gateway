@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/install"
@@ -17,11 +20,13 @@ import (
 	"op-ai-server-agent/internal/wlrt/images"
 	"op-ai-server-agent/internal/wlrt/vm"
 	"op-ai-server-agent/internal/workload"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -472,5 +477,264 @@ func TestRouterApplierImageSide(t *testing.T) {
 	a.ReverifyImages(t.Context())
 	if got := a.DockerRootDir(); got != "" {
 		t.Fatalf("DockerRootDir without a store = %q", got)
+	}
+}
+
+// infoRecorder collects the message of every log line at Info and above.
+type infoRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+	text []string
+}
+
+func (h *infoRecorder) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelInfo }
+
+func (h *infoRecorder) Handle(_ context.Context, r slog.Record) error {
+	var b strings.Builder
+	b.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool { b.WriteString(" " + a.Key + "=" + a.Value.String()); return true })
+	h.mu.Lock()
+	h.msgs = append(h.msgs, r.Message)
+	h.text = append(h.text, b.String())
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *infoRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *infoRecorder) WithGroup(string) slog.Handler      { return h }
+
+func captureInfoLogs(t *testing.T) *infoRecorder {
+	t.Helper()
+	rec := &infoRecorder{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return rec
+}
+
+// hangingDockerSocket is a unix socket that accepts connections and never
+// answers (a wedged daemon). The path is short: unix socket paths are
+// bounded.
+func hangingDockerSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "t16sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	return sock
+}
+
+// TestNewImageStoreBoundsTheFirstCheck (review minor 1): the first
+// re-verification at startup is bounded to a few seconds, and a daemon that
+// does not answer, or cannot be reached, is logged once without daemon
+// text or a path; the store opens either way.
+func TestNewImageStoreBoundsTheFirstCheck(t *testing.T) {
+	if imageStoreFirstVerifyTimeout > 5*time.Second {
+		t.Fatalf("imageStoreFirstVerifyTimeout = %v, want at most 5s", imageStoreFirstVerifyTimeout)
+	}
+	for _, c := range []struct {
+		name, socket, want string
+	}{
+		{"no answer", hangingDockerSocket(t), "did not answer"},
+		{"unreachable", filepath.Join(t.TempDir(), "absent.sock"), "could not be reached"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := captureInfoLogs(t)
+			dir := t.TempDir()
+			cfg := config.Config{
+				WorkloadAllowDocker: true, WorkloadDockerSocket: c.socket,
+				WorkloadImageDir: filepath.Join(dir, "images"), RuntimeCachePath: filepath.Join(dir, "runtime-cache.json"),
+			}
+			wb := newWorkloadBackends(cfg, "linux", nil, nil)
+			// The caller's deadline is shorter than the bound, which
+			// keeps this test fast: the bound only ever shortens it.
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			st := newImageStore(ctx, cfg, wb, nil)
+			if st == nil {
+				t.Fatal("no store")
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Fatalf("newImageStore took %v", d)
+			}
+			var hits []string
+			rec.mu.Lock()
+			for i, m := range rec.msgs {
+				if strings.Contains(m, c.want) {
+					hits = append(hits, rec.text[i])
+				}
+			}
+			rec.mu.Unlock()
+			if len(hits) != 1 {
+				t.Fatalf("log lines %v, want one %q line", hits, c.want)
+			}
+			if strings.Contains(hits[0], dir) || strings.Contains(hits[0], c.socket) || strings.Contains(hits[0], "/") {
+				t.Errorf("log line %q carries a path", hits[0])
+			}
+		})
+	}
+}
+
+// layoutFile is a manifest file of an image layout whose blob names are
+// their SHA-256.
+func layoutFile(rel string) transfer.FileSpec {
+	h := strings.Repeat("a", 64)
+	if hex, ok := strings.CutPrefix(rel, "blobs/sha256/"); ok {
+		h = hex
+	}
+	return transfer.FileSpec{RelPath: rel, Size: 10, SHA256: h}
+}
+
+// validImageCopy is an image copy that passes the installer's spec checks.
+func validImageCopy() transfer.CopyJob {
+	idx, man, cfg := "sha256:"+strings.Repeat("1", 64), "sha256:"+strings.Repeat("2", 64), "sha256:"+strings.Repeat("3", 64)
+	files := []transfer.FileSpec{layoutFile("oci-layout"), layoutFile("index.json")}
+	for _, d := range []string{idx, man, cfg} {
+		files = append(files, layoutFile("blobs/sha256/"+strings.TrimPrefix(d, "sha256:")))
+	}
+	return transfer.CopyJob{
+		JobID:   "job-img",
+		Package: transfer.PackageSpec{ID: "pkg-1", Kind: "image", Name: "agent-codex", Version: "1.0.0", Platform: "linux/amd64", ArchiveFormat: "oci", Files: files},
+		Source:  transfer.SourceEndpoint{Host: "127.0.0.1", Port: 8700},
+		Secret:  "secret",
+		Image:   &transfer.ImageCopy{IndexDigest: idx, Platform: "linux/amd64", ManifestDigest: man, ConfigDigest: cfg, Bytes: 30},
+	}
+}
+
+// TestWithImageCopies (review minor 2): the installer gets the image root,
+// the image check and the hand-over only with an image store. Without one,
+// an image copy fails copy.kind_not_configured at once, also when the
+// allowlist is empty (never image.not_allowed first).
+func TestWithImageCopies(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{
+		WorkloadAllowDocker: true, WorkloadDockerSocket: filepath.Join(dir, "absent.sock"),
+		WorkloadImageDir: filepath.Join(dir, "images"), RuntimeCachePath: filepath.Join(dir, "runtime-cache.json"),
+	}
+	o := withImageCopies(install.Options{MaxConcurrent: 3}, cfg, nil, "linux/amd64")
+	if o.ImagesDir != "" || o.ImageCheck != nil || o.OnInstalled != nil || o.MaxConcurrent != 3 {
+		t.Fatalf("without a store: %+v", o)
+	}
+	in, err := install.New(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	in.Apply(transfer.Document{ETag: "e", Target: &transfer.TargetSection{Copies: []transfer.CopyJob{validImageCopy()}}})
+	rep := in.Report()
+	if len(rep.Jobs) != 1 || rep.Jobs[0].Phase != transfer.PhaseFailed || rep.Jobs[0].ErrorCode != install.CodeKindNotConfigured {
+		t.Fatalf("report %+v, want the copy failed %s", rep.Jobs, install.CodeKindNotConfigured)
+	}
+
+	st := newImageStore(t.Context(), cfg, newWorkloadBackends(cfg, "linux", nil, nil), nil)
+	if st == nil {
+		t.Fatal("no store")
+	}
+	o = withImageCopies(install.Options{}, cfg, st, "linux/amd64")
+	if o.ImagesDir != cfg.WorkloadImageDir || o.ImageCheck == nil || o.OnInstalled == nil {
+		t.Fatalf("with a store: ImagesDir %q, ImageCheck %v, OnInstalled %v", o.ImagesDir, o.ImageCheck != nil, o.OnInstalled != nil)
+	}
+}
+
+// TestLiveReconcileRemovesARecordOnlyTheCacheNamed (review minor 3): the
+// gateway dropped a job while the agent was down. The startup reconcile
+// keeps its record, because the cached document still names the job.
+// Applying the cached document again (gateway unreachable) changes
+// nothing; the first live document, which drops the job, removes the
+// record, once.
+func TestLiveReconcileRemovesARecordOnlyTheCacheNamed(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "transfers.json")
+	cached, err := json.Marshal(transfer.Document{ETag: "v1", Target: &transfer.TargetSection{Copies: []transfer.CopyJob{{JobID: "job-x"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := transfer.NewGatewaySource("http://127.0.0.1:1", "tok", nil, cache, nil).ApplyPushed(cached); err != nil {
+		t.Fatal(err)
+	}
+	live, err := json.Marshal(transfer.Document{ETag: "v2", Target: &transfer.TargetSection{Copies: []transfer.CopyJob{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var up atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !up.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write(live)
+	}))
+	defer srv.Close()
+
+	records := []install.Record{{JobID: "job-x", Kind: "image"}, {JobID: "job-held", Kind: "image"}}
+	var mu sync.Mutex
+	var removed []string
+	remove := func(job string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		removed = append(removed, job)
+		return nil
+	}
+	src := transfer.NewGatewaySource(srv.URL, "tok", nil, cache, nil)
+	doc, held := src.Current()
+	reconcileImageRecords(records, []string{"job-held"}, doc, held, remove)
+	if len(removed) != 0 {
+		t.Fatalf("the startup reconcile removed %v; the cached document names job-x", removed)
+	}
+
+	lr := &liveImageReconcile{
+		src: src, records: func() []install.Record { return records }, jobs: func() []string { return []string{"job-held"} },
+		remove: remove, done: make(chan struct{}),
+	}
+	drv := transfer.NewDriver(src, func(context.Context) bool { return true }, lr)
+	drv.Sync(t.Context(), nil) // the gateway is down: the cached document is applied
+	if !drv.Applied() || src.Live() {
+		t.Fatalf("applied %v, live %v after the cached document", drv.Applied(), src.Live())
+	}
+	select {
+	case <-lr.done:
+		t.Fatal("a pass ran on the cached document")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	up.Store(true)
+	drv.Sync(t.Context(), nil)
+	select {
+	case <-lr.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pass after the live document")
+	}
+	drv.Sync(t.Context(), live) // a later push: no second pass
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(removed, []string{"job-x"}) {
+		t.Fatalf("removed %v, want job-x", removed)
 	}
 }
