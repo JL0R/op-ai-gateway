@@ -27,6 +27,7 @@ import {
   workloadContainerReasonKeys,
   workloadContainerStateHintKey,
   workloadContainerStateKeys,
+  workloadInstanceCountText,
 } from './shared/workloadContainerLabels';
 import {
   WorkloadContainerEditor,
@@ -255,6 +256,7 @@ export function WorkloadContainersView({
       },
       render: (r) => {
         const keys = workloadContainerStateKeys[r.state] ?? workloadContainerStateKeys.unknown;
+        const instanceCount = workloadInstanceCountText(t, r.state, r.instances_running);
         return (
           <Box>
             <Tooltip title={t[workloadContainerStateHintKey(r.state, r.effective_isolation)]}>
@@ -273,12 +275,11 @@ export function WorkloadContainersView({
                 />
               </Tooltip>
             )}
-            {r.instances_running !== undefined &&
-              (r.state === 'ready' || r.instances_running > 0) && (
-                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                  {t.workloadContainerInstancesRunning(r.instances_running)}
-                </Typography>
-              )}
+            {instanceCount !== null && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {instanceCount}
+              </Typography>
+            )}
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
                 {reasonText(t, r.reason)}

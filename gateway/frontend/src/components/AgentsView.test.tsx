@@ -61,6 +61,7 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
       listAgentTemplates: vi.fn(async () => [
         tpl({ id: 'agt_1', state: 'ready', instances_running: 2 }),
         tpl({ id: 'agt_2', slug: 'x', name: 'X', state: 'ready' }),
+        tpl({ id: 'agt_4', slug: 'z', name: 'Z', state: 'stopped', instances_running: 0 }),
       ]),
     };
     render(
@@ -72,6 +73,7 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
     expect(cell).toHaveTextContent(t.workloadContainerStateReady);
     expect(cell).toHaveTextContent(t.workloadContainerInstancesRunning(2));
     expect(screen.getByTestId('agent-state-agt_2')).not.toHaveTextContent(/instanc|Instanz/i);
+    expect(screen.getByTestId('agent-state-agt_4')).not.toHaveTextContent(/instanc|Instanz/i);
   });
 
   it('lists operator and personal templates on their own page, with the unsupported warning', async () => {

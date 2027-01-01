@@ -21,6 +21,7 @@ import {
   workloadContainerReasonKeys,
   workloadContainerStateHintKey,
   workloadContainerStateKeys,
+  workloadInstanceCountText,
 } from './shared/workloadContainerLabels';
 import { AgentSessionsTable } from './AgentSessionsTable';
 import { AgentTemplateEditor, type AgentTemplateEditorApi } from './AgentTemplateEditor';
@@ -128,6 +129,7 @@ export function AgentsView({
       },
       render: (r) => {
         const keys = workloadContainerStateKeys[r.state] ?? workloadContainerStateKeys.unknown;
+        const instanceCount = workloadInstanceCountText(t, r.state, r.instances_running);
         const reasonKey = r.reason ? workloadContainerReasonKeys[r.reason] : undefined;
         return (
           <Box data-testid={`agent-state-${r.id}`}>
@@ -138,12 +140,11 @@ export function AgentsView({
                 <StatusChip status={stateBadge(r.state)} label={t[keys.label]} />
               </span>
             </Tooltip>
-            {r.instances_running !== undefined &&
-              (r.state === 'ready' || r.instances_running > 0) && (
-                <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                  {t.workloadContainerInstancesRunning(r.instances_running)}
-                </Typography>
-              )}
+            {instanceCount !== null && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {instanceCount}
+              </Typography>
+            )}
             {r.state === 'agent_unsupported' && (
               <Typography variant="caption" color="warning.main" sx={{ display: 'block' }}>
                 {t.agentTemplateUnsupported}
