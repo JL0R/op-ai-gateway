@@ -469,8 +469,9 @@ storage module are on) has:
   <latest>**, which opens the switch dialog with every definition of the card (up to 64; the
   preview lists a refusal per row). The auto-update chip of a used-by row is a toggle: it sends a
   switch request for that definition to its own version with `image_auto_update` set, so the
-  rights are those of a switch. The request supersedes the definition's open switches, as every
-  switch does ([§17.2](#172-preview-apply-and-the-editors)).
+  rights are those of a switch. It changes only the flag and ends no open switch
+  ([§17.2](#172-preview-apply-and-the-editors)); the portal reads the row back and reports an error
+  if the flag did not change, instead of a success message.
 - **The Roll out dialog** (a **Roll out** button per version card). It lists the workload servers
   the caller manages, the first 32 preselected. **Preview** then shows one row per server: the
   server, the platform it would receive, the size and the verdict. The verdict is eligible, or the
@@ -525,7 +526,7 @@ above the list:
   editor's **Switch**, **Move to the catalog image** and **Roll back** act on the *saved*
   definition and close the form afterwards, so they stay disabled, with a "save the form changes
   first" note, while the form has unsaved changes (any edited field, or an image or auto-update
-  value that differs from the saved one).
+  value, or a Select (server, isolation, type, mode, approval, sync mode) that differs from the saved one).
 - **The switch dialog** (from a hint, a move, or a used-by row of a version card in this view,
   which shows each definition's auto-update state, a **Switch** button to the latest version and
   **Roll back** on its latest applied switch) shows the preview rows: the definition, the server,
@@ -535,10 +536,11 @@ above the list:
   for `image.not_allowed`. **Switch** confirms and shows each recorded switch's state; a
   `waiting_idle` switch offers **Switch now**, confirmed once more, which ends the live work. In
   rollback mode the dialog asks to confirm and shows the rollback switch. A **move** (from the
-  editor, or the list's move badge) and the **Switch** of an old-version row in the problems panel
-  show a checkbox **Turn on auto-update**, ticked by default; while it stays ticked the request
-  carries `image_auto_update: true`, so the definition follows new versions from then on (the
-  same default as a new template). The intro says that an agent definition whose switch waits for
+  editor, or the list's move badge) shows a checkbox **Turn on auto-update**, ticked by default;
+  while it stays ticked the request carries `image_auto_update: true`, so the definition follows
+  new versions from then on (the same default as a new template). The **Switch** of an old-version
+  row in the problems panel offers the same box **unticked**: it never turns the chain on for a
+  definition the operator kept off unless asked. The intro says that an agent definition whose switch waits for
   its copy also waits for its sessions to end ([§17.3](#173-who-waits-the-idle-rules-per-kind)).
 - **The problems panel** ([§18.4](#184-the-problems-list)): a row names its definition first
   (`definition_name`), then the server, image and version. **Switch now** on a `waiting_idle` row
@@ -1200,7 +1202,8 @@ When the record is lost (a store error between the two), the switch still reads 
 definition already runs its target. The next pass that finds a switch for the same server whose
 definition image *is* its target (from-image and target differing, and not a generic `waiting_idle`
 switch, whose write is the idle write itself) records it applied ("switch found written, recorded
-applied") instead of writing it again. Until that pass the switch shows as open.
+applied") instead of writing it again. The same recovery runs before a newer latest supersedes
+an outdated auto switch ([§17.5](#175-auto-update)). Until that pass the switch shows as open.
 
 **The latest applied switch** of a definition is the applied switch with the latest `applied_at`,
 then `updated_at`, then `created_at`, then the greater id. A switch applied at a time not after
@@ -1225,15 +1228,23 @@ written.
 
 **Apply** (`?confirm=1`) plans the same way and then, under the lock, for each definition in
 request order: a refused one gets nothing; one that is gone or moved since the preview is left
-out. The request may carry `image_auto_update` (`true` or `false`): each definition's auto-update
-is then set first, under the same lock, **also for a definition that is already on the target**
-(which gets no switch, so this is how the catalog's toggle works); a refused definition gets
-nothing, and an omitted field leaves the value as it is. The portal sends `true` with a move. Its open switches are `superseded` (the latest choice wins), and one already on the target
-gets nothing more. Any other gets a switch initiated by the caller, `manual`, or `move` when the
+out. Its open switches are `superseded` (the latest choice wins), and one already on the target
+gets nothing more (the exception: a request with `image_auto_update` for a definition already on the
+target is the **flag-only toggle**, see below). Any other gets a switch initiated by the caller, `manual`, or `move` when the
 catalog does not know its image. A target **ready** on the server is **applied at once**, for
 every kind of definition: a generic or MCP definition's live instances restart on the new image,
 an agent definition's live sessions end (the preview named both). Any other switch is `queued`,
 its copy queued after the lock. A switch never applies early.
+
+**The request's `image_auto_update`** (`true` or `false`) is applied to each definition first,
+under the same lock; an omitted field leaves the value as it is, and the portal sends `true` with
+a move. **For a definition that already runs the request's target it is the flag-only toggle** the
+catalog's auto-update chip uses: only the flag changes, **no switch ends** (a generic or MCP
+switch waiting for idle with its image written keeps its `apply: when_idle`) and the preview's
+refusal does not skip the row; the answer lists no switch. Without the field, choosing the running
+version again keeps the "latest choice wins" rule: open switches heading elsewhere are superseded,
+one whose target is the written image is kept. Turning auto-update off cancels an unwritten auto
+switch on the next auto-switch pass, as an editor save does.
 
 **The rollout loop** applies what waits. Every minute (`RunWorkloadImageRollout`, started beside
 the storage job sweeper, the first pass a minute after the gateway start) it runs four passes in
@@ -1374,11 +1385,12 @@ automatically.** Two cases count:
   **startup timeout plus 5 minutes** has not ended. **The window starts at the new image's first
   start, not at the switch**: a definition that nothing starts for hours (an `on_demand` one, an
   agent definition with no session) is not judged, and is judged once its first start after the
-  switch happens. The first start is kept in memory per switch (the earliest wins) and is derived
-  again after a gateway restart: for an agent definition from the stored sessions created since
+  switch happens. The first start is **persisted on the switch** (`workload_image_switches.first_started_at`, set
+  once, so the window survives a gateway restart). It is taken: for an agent definition from the stored sessions created since
   the switch was sent (when the session list is cut at its limit of 500, the send time stands
   for the first one), for a generic or MCP definition from the container state's `since` of a
-  started state. While nothing has started, nothing is judged;
+  started state; the earliest seen is stored. If the gateway stops between a first start and the
+  next pass (about a minute), that start is derived again. While nothing has started, nothing is judged;
 - a generic or MCP definition's auto switch still **`waiting_idle` with its image written**, when
   the report shows the container on the switch's target: the agent took the new spec before the
   confirmation pass saw it. No window applies here, and no failure counts while the switch still
@@ -1396,7 +1408,9 @@ the new image**, from **the time the new spec was sent** (the switch's `updated_
   sent **and its reason one of the start reasons of the image** (an allowlist:
   `image_not_delivered`, `image_pull_failed`, `image_load_failed`, `image_ref_invalid`,
   `image_not_allowed`, `image_digest_required`, `not_found`, `rootfs_prepare_failed`,
-  `start_timeout`, `exited`, `oom_killed`, `no_port`). Any other reason (`volume_lease_lost`,
+  `start_timeout`, `exited`, `oom_killed`, `no_port`; also `docker_error` and the VM's
+  `start_failed`, but **only while the container state is `start_failed`**: in `crashed` or
+  `backoff` they are the backend's, not the image's). Any other reason (`volume_lease_lost`,
   `area_sync_failed`, `docker_unreachable`, an empty one, …) is not the image's fault and does not
   count;
 - an agent definition's **per-session instance** that is `start_failed` or `crashed` counts only
@@ -1725,8 +1739,9 @@ image is built when the container runs. At container start `build-agents.sh` (`b
 packs every image that has a root filesystem and a descriptor into `<agents volume>/images/<name>/`
 with `op-image-pack pack`, then writes `<agents volume>/images/manifest.json` with
 `op-image-pack manifest`; the build time is `AGENT_BUILT_AT` or the current time. Each image is
-packed into `images/.staging/<name>` and **swapped in by two renames** (the old layout moved
-aside to `.staging/.old`), and the manifest is replaced last, so a reader sees the old build or
+packed into `images/.staging/<name>` and **swapped in by two renames** (the replaced layout is
+kept in `images/.previous/<name>` until the next build swaps the same image, so a gateway upload
+streaming it can finish; it costs about one layout of extra volume space), and the manifest is replaced last, so a reader sees the old build or
 the new one, never a half-written layout; a stale staging directory of a crashed run is cleared
 at the start and an exit trap removes it. Every layout file is **world-readable** (blobs `0644`,
 directories `0755`), because the gateway runs as a non-root user and reads the volume. It is gated by

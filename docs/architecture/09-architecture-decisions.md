@@ -19646,12 +19646,13 @@ MCP container.
   on the server, and records `copy.agent_too_old` once per definition and version for an agent
   that cannot apply when idle. A newer latest supersedes a queued auto switch that is stale (its
   target is no longer the latest), and a queued switch whose target failed on the server is a
-  listed problem (`switch_blocked`), so a version that never arrives cannot block a newer one.
+  listed problem (`switch_blocked`); a lost applied record is recovered before an outdated switch is superseded. The catalog's auto-update toggle is a flag-only switch request that ends no switch, so a version that never arrives cannot block a newer one.
 - **Auto-rollback:** an auto switch whose new image reaches `start_failed`, `crashed` or
   `backoff` for one of the image's own start reasons (not an offline agent, an unusable backend,
   an admission wait, a volume or sync failure or an operator's stop) within the startup timeout
-  plus 5 minutes, **counted from the new image's first start** and only from what belongs to the
-  new image, is switched back. The rollback of an agent definition goes through the idle gate like
+  plus 5 minutes, **counted from the new image's first start** (persisted on the switch, so a
+  restart does not reopen the window; `docker_error` and the VM's `start_failed` count while the
+  container is in `start_failed`) and only from what belongs to the new image, is switched back. The rollback of an agent definition goes through the idle gate like
   any other switch of it: the automatic path never ends a live session, so it may wait. The auto
   switch is marked `rolled_back` once the rollback is applied or queued behind the gate, and its
   version counts as failed on that server until a person switches to it. A manual switch is
