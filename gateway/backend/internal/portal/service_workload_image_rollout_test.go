@@ -707,3 +707,60 @@ func TestImageIngestPushesWorkloadDocuments(t *testing.T) {
 		t.Fatalf("duplicate pushes = %v", x.pushed)
 	}
 }
+
+// TestSweepJudgesImageCopyTargetByWorkloadRole pins the target role the
+// sweeper requires of a copy: an image copy needs the workload role (a
+// workload-only server has no ai role), every other copy the ai role.
+func TestSweepJudgesImageCopyTargetByWorkloadRole(t *testing.T) {
+	sweepAt := func(x *rolloutFixture, d time.Duration) {
+		x.e.svc.SweepStorageJobs(x.e.ctx, x.e.now.Add(d), func(string) (time.Time, bool) { return x.e.now.Add(d), true })
+	}
+	jobState := func(x *rolloutFixture, id string) routing.StorageJob {
+		t.Helper()
+		j, err := x.e.routes.StorageJob(x.e.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	rollOut := func(t *testing.T, x *rolloutFixture) string {
+		t.Helper()
+		rows, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.system, testImageName, "2.16.1", ImageRolloutRequest{ServerIDs: []string{x.wl2.ID}}, true)
+		if err != nil || len(rows) != 1 || rows[0].JobID == "" {
+			t.Fatalf("rollout = %+v, %v", rows, err)
+		}
+		return rows[0].JobID
+	}
+	t.Run("image copy onto a workload-only server runs on", func(t *testing.T) {
+		x := newRolloutFixture(t)
+		id := rollOut(t, x)
+		sweepAt(x, time.Minute)
+		if j := jobState(x, id); j.State != routing.StorageJobRunning || j.ErrorCode != "" {
+			t.Fatalf("job = %s %s", j.State, j.ErrorCode)
+		}
+		doc, err := x.e.svc.AgentTransferDocument(x.e.ctx, x.wl2.ID)
+		if err != nil || doc.Target == nil || len(doc.Target.Copies) != 1 {
+			t.Fatalf("target doc = %+v, %v", doc.Target, err)
+		}
+	})
+	t.Run("image copy onto a server that lost the workload role fails", func(t *testing.T) {
+		x := newRolloutFixture(t)
+		id := rollOut(t, x)
+		// The ai role does not stand in for the workload role.
+		if err := x.e.routes.UpdateServerRoles(x.e.ctx, x.wl2.ID, []string{routing.ServerRoleAI}); err != nil {
+			t.Fatal(err)
+		}
+		sweepAt(x, time.Minute)
+		if j := jobState(x, id); j.State != routing.StorageJobFailed || j.ErrorCode != copyResultServerNotFound {
+			t.Fatalf("job = %s %s", j.State, j.ErrorCode)
+		}
+	})
+	t.Run("model copy onto a server without ai fails", func(t *testing.T) {
+		x := newRolloutFixture(t)
+		x.modelCopyJob(t, "sjb_model", x.wl1.ID)
+		sweepAt(x, time.Minute)
+		if j := jobState(x, "sjb_model"); j.State != routing.StorageJobFailed || j.ErrorCode != copyResultServerNotFound {
+			t.Fatalf("job = %s %s", j.State, j.ErrorCode)
+		}
+	})
+}

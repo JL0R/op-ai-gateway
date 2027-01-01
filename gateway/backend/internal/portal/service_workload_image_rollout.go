@@ -434,8 +434,8 @@ type imageCopyPlan struct {
 //  8. the version is ready there: copy.already_present; a copy is active:
 //     copy.already_running.
 //
-// Without metadata (the version is not catalogued) steps 4 to 6 cannot be
-// judged and are skipped. An error is a store failure, never a verdict.
+// Without metadata (the version is not catalogued) steps 4 and 6 cannot be
+// judged and are skipped; step 5 needs only the name and still applies. An error is a store failure, never a verdict.
 func (s *Service) planImageCopy(ctx context.Context, in imagePlanInput, dst routing.AIServer, st WorkloadImageServerState) (imageCopyPlan, error) {
 	var plan imageCopyPlan
 	refuse := func(code string) (imageCopyPlan, error) {

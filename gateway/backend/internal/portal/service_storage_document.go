@@ -1501,7 +1501,8 @@ func sweepFail(code, msg string) (storageOutcome, bool) {
 }
 
 // sweepServersVerdict fails a job whose source or target server is gone, or a
-// copy whose source lost the storage role or whose target lost the ai role.
+// copy whose source lost the storage role or whose target lost the role the
+// copy needs (copyTargetRole: workload for an image, else ai).
 // A copy past its pull (pastPull) no longer needs its source: its source is
 // not checked, like a lost network path (deriveCopyGraced keeps delivering
 // it), so a running install script is not killed. done is false when the job
@@ -1524,13 +1525,24 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 		rows[id] = srv
 	}
 	if job.Kind == routing.StorageJobCopy &&
-		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
+		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(copyTargetRole(job))) {
 		// A role removed after the job was created (defence in depth: the
 		// roles are checked at creation).
-		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")
+		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target the role this copy needs")
 		return out, ok, true
 	}
 	return storageOutcome{}, false, false
+}
+
+// copyTargetRole is the role the target of the copy job needs: workload for
+// an image package (rolled out onto workload servers, which need not hold
+// the ai role), else ai. A snapshot that does not parse needs ai; such a job
+// fails on its snapshot anyway (deriveCopy).
+func copyTargetRole(job routing.StorageJob) string {
+	if snap, ok := parseStorageSnapshot(job); ok && snap.Kind == routing.StorageKindImage {
+		return routing.ServerRoleWorkload
+	}
+	return routing.ServerRoleAI
 }
 
 // sweepRunningVerdict applies the checks of a running job that do not depend

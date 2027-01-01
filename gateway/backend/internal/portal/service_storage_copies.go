@@ -73,7 +73,8 @@ const (
 	CopyReasonDependenciesUnsupported = "copy.dependencies_unsupported"
 	CopyReasonDependencyFailed        = "copy.dependency_failed"
 	// copyResultServerNotFound is the result code of a target the caller may
-	// not copy onto (or that does not exist or has no ai role).
+	// not copy onto (or that does not exist or lacks the role the copy
+	// needs: workload for an image, else ai).
 	copyResultServerNotFound = "server.not_found"
 	// CopyResultFailed is the result code of a target whose job could not be
 	// written (a store error); targets queued before it are kept.
