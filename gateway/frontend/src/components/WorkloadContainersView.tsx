@@ -27,6 +27,7 @@ import {
   workloadContainerReasonKeys,
   workloadContainerStateHintKey,
   workloadContainerStateKeys,
+  workloadInstanceCountText,
 } from './shared/workloadContainerLabels';
 import {
   WorkloadContainerEditor,
@@ -70,6 +71,7 @@ export function trimTrailingSlashes(url: string): string {
 function stateBadge(state: WorkloadContainerState): BadgeStatus {
   switch (state) {
     case 'running':
+    case 'ready':
       return 'active';
     case 'stopped':
       return 'standby';
@@ -254,6 +256,7 @@ export function WorkloadContainersView({
       },
       render: (r) => {
         const keys = workloadContainerStateKeys[r.state] ?? workloadContainerStateKeys.unknown;
+        const instanceCount = workloadInstanceCountText(t, r.state, r.instances_running);
         return (
           <Box>
             <Tooltip title={t[workloadContainerStateHintKey(r.state, r.effective_isolation)]}>
@@ -271,6 +274,11 @@ export function WorkloadContainersView({
                   sx={{ ml: 0.5 }}
                 />
               </Tooltip>
+            )}
+            {instanceCount !== null && (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                {instanceCount}
+              </Typography>
             )}
             {r.reason && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>

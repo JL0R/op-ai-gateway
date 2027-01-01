@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import type { WorkloadContainerState, WorkloadIsolation } from '../../api';
-import type { MessageKey } from './types';
+import type { MessageKey, Translation } from './types';
 
 // Badge text and one-line explanation per container state.
 export const workloadContainerStateKeys: Record<
@@ -30,6 +30,7 @@ export const workloadContainerStateKeys: Record<
     label: 'workloadContainerStateNotPermitted',
     hint: 'workloadContainerStateHintNotPermitted',
   },
+  ready: { label: 'workloadContainerStateReady', hint: 'workloadContainerStateHintReady' },
   server_missing_role: {
     label: 'workloadContainerStateServerMissingRole',
     hint: 'workloadContainerStateHintServerMissingRole',
@@ -123,4 +124,17 @@ export const workloadContainerReasonKeys: Record<string, MessageKey> = {
 export function vmVcpus(cpuMillis: number | null): number {
   if (cpuMillis === null || !Number.isFinite(cpuMillis)) return 1;
   return Math.max(1, Math.ceil(cpuMillis / 1000));
+}
+
+// The instance-count caption of a definition's state cell, or null when none
+// shows: the count must be reported, and is shown for a ready definition (even at
+// 0) or when at least one instance runs.
+export function workloadInstanceCountText(
+  t: Translation,
+  state: WorkloadContainerState,
+  instancesRunning: number | undefined,
+): string | null {
+  if (instancesRunning === undefined) return null;
+  if (state !== 'ready' && instancesRunning <= 0) return null;
+  return t.workloadContainerInstancesRunning(instancesRunning);
 }

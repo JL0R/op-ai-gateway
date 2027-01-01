@@ -55,6 +55,27 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
     );
   });
 
+  it('shows ready and the instance count in the state cell, only when reported', async () => {
+    const api = {
+      ...base,
+      listAgentTemplates: vi.fn(async () => [
+        tpl({ id: 'agt_1', state: 'ready', instances_running: 2 }),
+        tpl({ id: 'agt_2', slug: 'x', name: 'X', state: 'ready' }),
+        tpl({ id: 'agt_4', slug: 'z', name: 'Z', state: 'stopped', instances_running: 0 }),
+      ]),
+    };
+    render(
+      <ToastProvider>
+        <AgentsView t={t} api={api as never} personal={false} />
+      </ToastProvider>,
+    );
+    const cell = await screen.findByTestId('agent-state-agt_1');
+    expect(cell).toHaveTextContent(t.workloadContainerStateReady);
+    expect(cell).toHaveTextContent(t.workloadContainerInstancesRunning(2));
+    expect(screen.getByTestId('agent-state-agt_2')).not.toHaveTextContent(/instanc|Instanz/i);
+    expect(screen.getByTestId('agent-state-agt_4')).not.toHaveTextContent(/instanc|Instanz/i);
+  });
+
   it('lists operator and personal templates on their own page, with the unsupported warning', async () => {
     const api = {
       ...base,

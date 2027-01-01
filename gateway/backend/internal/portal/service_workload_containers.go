@@ -53,6 +53,10 @@ const (
 	containerStateAgentUnsupported  = "agent_unsupported"
 	containerStateDockerNotUsable   = "docker_not_usable"
 	containerStateUnknown           = "unknown"
+	// containerStateReady is an instanced definition (an agent, a per-user
+	// MCP server) that runs no container of its own and is fine: the agent
+	// reports it stopped and lists the instances beside it.
+	containerStateReady = "ready"
 	// The vm counterparts, for an effective isolation of vm: the vm/qemu kind
 	// is not enabled, or it is but the agent reports it not allowed or not
 	// available (the reason is the agent's). vm_required is a container
@@ -123,7 +127,8 @@ type WorkloadContainerDTO struct {
 	VCPUs              int    `json:"vcpus,omitempty"`
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
-	// State is the gateway-side part of the effective state; Reason refines it.
+	// State is the gateway-side part of the effective state (ready for an
+	// instanced definition the agent reports idle); Reason refines it.
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`
 	// Sync is the agent's sync code for the container's own volumes
@@ -141,10 +146,14 @@ type WorkloadContainerDTO struct {
 	LeaseHolderServerName string `json:"lease_holder_server_name,omitempty"`
 	// Since, Restarts, ExitCode and MemoryBytes are the agent's report; they
 	// are set only while the state itself comes from the agent.
+	// InstancesRunning is the number of active instances of an instanced
+	// definition (agent, per-user MCP); absent for a single-instance
+	// container, 0 when none run or the agent has not reported.
 	Since            *time.Time `json:"since,omitempty"`
 	Restarts         int        `json:"restarts"`
 	ExitCode         *int       `json:"exit_code,omitempty"`
 	MemoryBytes      uint64     `json:"memory_bytes"`
+	InstancesRunning *int       `json:"instances_running,omitempty"`
 	ResourceGroupIDs []string   `json:"resource_group_ids"`
 	CreatedAt        time.Time  `json:"created_at"`
 	UpdatedAt        time.Time  `json:"updated_at"`
@@ -402,16 +411,56 @@ func vmVCPUs(cpuMillis *int) int {
 	return n
 }
 
+// instancedState is the state of an instanced definition (st is non-nil): it
+// runs no container of its own, so the agent's stopped with no reason or idle
+// means ready (its instances are listed beside it), unless an instance is
+// failing: the agent keeps a start_failed, crashed or backoff instance listed
+// until it is removed, and then the definition takes that instance's state,
+// the most severe first, with no reason. Any other reported state or reason
+// is kept as reported and wins over a failing instance (a deliberate stop
+// stays stopped).
+func instancedState(st *WorkloadContainerStatus) (state, reason string) {
+	if st.State != "stopped" || (st.Reason != "" && st.Reason != "idle") {
+		return st.State, st.Reason
+	}
+	for _, failing := range []string{"start_failed", "crashed", "backoff"} {
+		for _, in := range st.Instances {
+			if in.State == failing {
+				return failing, ""
+			}
+		}
+	}
+	return containerStateReady, ""
+}
+
+// workloadInstanced reports whether c is an instanced definition: an agent
+// definition, or an MCP definition whose server has the per_user identity.
+func (s *Service) workloadInstanced(ctx context.Context, c routing.WorkloadContainer) (bool, error) {
+	if c.WorkloadType == routing.WorkloadTypeAgent {
+		return true, nil
+	}
+	return s.workloadPerUser(ctx, c)
+}
+
 // applyContainerStatus completes the last step of the effective-state
 // precedence: with every gateway-side condition clear, the agent's own state
 // (not_permitted included) is the state, and a container the agent has not
-// reported stays unknown.
-func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus) {
+// reported stays unknown. For an instanced definition the DTO also carries the
+// number of active instances, and a stopped definition without a reason
+// reads ready unless an instance is failing (instancedState).
+func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus, instanced bool) {
+	if instanced {
+		n := WorkloadInstancesRunning(st)
+		dto.InstancesRunning = &n
+	}
 	if st == nil {
 		dto.State, dto.Reason = containerStateUnknown, ""
 		return
 	}
 	dto.State, dto.Reason, dto.Sync = st.State, st.Reason, st.Sync
+	if instanced {
+		dto.State, dto.Reason = instancedState(st)
+	}
 	if !st.Since.IsZero() {
 		since := st.Since
 		dto.Since = &since
@@ -463,8 +512,12 @@ func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token
 		return WorkloadContainerDTO{}, err
 	}
 	if dto.State == containerStateUnknown {
+		instanced, err := s.workloadInstanced(ctx, c)
+		if err != nil {
+			return WorkloadContainerDTO{}, err
+		}
 		st := reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID)
-		applyContainerStatus(&dto, st)
+		applyContainerStatus(&dto, st, instanced)
 		if st != nil && st.LeaseHolderServer != "" {
 			dto.LeaseHolderKind, dto.LeaseHolderServerName = s.leaseHolder(ctx, principal, st.LeaseHolderServer)
 		}

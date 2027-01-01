@@ -7260,7 +7260,8 @@ paths:
         idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
         state, reason, sync, lease_holder_kind, lease_holder_server_name, since,
         restarts, exit_code, memory_bytes, resource_group_ids, volumes,
-        isolation, effective_isolation, vcpus, created_at, updated_at}.
+        isolation, effective_isolation, vcpus, instances_running, created_at,
+        updated_at}.
         isolation is container or vm, effective_isolation vm when the
         definition or the server's isolation policy says vm, and vcpus (only
         for an effective vm) max(1, ceil(cpu_millis / 1000)). sync is the agent's sync.final_push_failed
@@ -7275,7 +7276,11 @@ paths:
         docker_not_enabled, agent_offline, agent_unsupported, vm_required,
         docker_not_usable, the agent's state, or unknown; for an effective vm
         server_missing_role, vm_not_enabled, agent_offline, agent_unsupported,
-        vm_not_usable, the agent's state, or unknown. 409 workload.module_disabled on every
+        vm_not_usable, the agent's state, or unknown. For an instanced definition
+        (an agent, or a per_user mcp one) the agent's stopped with reason empty or
+        idle reads ready (unless an instance is start_failed, crashed or backoff, whose state it takes), and instances_running counts its pulling, starting or
+        running instances (present only while the state comes from the agent,
+        absent under a gateway-side state and for a single-instance container). 409 workload.module_disabled on every
         container route while the module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
@@ -7457,7 +7462,7 @@ paths:
       tags: [portal]
       summary: Agent templates
       description: >
-        The templates the caller manages; ?usable=1 lists those the caller may start (the chat picker, neither image nor environment). 409 agents.module_disabled while the agents module is off.
+        The templates the caller manages; ?usable=1 lists those the caller may start (the chat picker, neither image nor environment). state and reason layer the agent's report onto the gateway precheck, so a healthy template reads ready; the manager views carry instances_running (active session instances, only while the state comes from the agent), the usable list does not. 409 agents.module_disabled while the agents module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -7481,7 +7486,7 @@ paths:
       tags: [portal]
       summary: Read an agent template
       description: >
-        404 agents.not_found for an unknown template or one the caller does not manage.
+        404 agents.not_found for an unknown template or one the caller does not manage. state layers the agent's report onto the gateway precheck; instances_running is carried in the manager views only.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

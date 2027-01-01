@@ -154,8 +154,10 @@ type AgentTemplateContainerDTO struct {
 // state of the container (the container states, so a server without the
 // workload role or an offline agent shows up), with agent_unsupported and the
 // Reason agents.agent_unsupported when the server's agent does not declare
-// workload_agent. Container and ResourceGroupIDs are set only for a caller who
-// manages the template; the usable list shows neither the image nor the
+// workload_agent. Container, ResourceGroupIDs and InstancesRunning (the number
+// of active session instances: pulling, starting or running) are set only for
+// a caller who manages the template, InstancesRunning only while the state
+// comes from the agent; the usable list shows neither the image nor the
 // environment.
 type AgentTemplateDTO struct {
 	ID                        string                     `json:"id"`
@@ -186,6 +188,7 @@ type AgentTemplateDTO struct {
 	StateDir                  string                     `json:"state_dir"`
 	State                     string                     `json:"state"`
 	Reason                    string                     `json:"reason,omitempty"`
+	InstancesRunning          *int                       `json:"instances_running,omitempty"`
 	Container                 *AgentTemplateContainerDTO `json:"container,omitempty"`
 	ResourceGroupIDs          []string                   `json:"resource_group_ids"`
 	CreatedAt                 time.Time                  `json:"created_at"`
@@ -474,15 +477,19 @@ func (s *Service) authorizeAgentTemplate(ctx context.Context, principal auth.Tok
 // state of its container definition, where an agent that does not declare
 // workload_agent is agent_unsupported (Reason agents.agent_unsupported). A
 // refusal earlier in the precedence (missing role, docker, offline) wins, like
-// for a container.
-func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (state, reason string, err error) {
+// for a container. Past those the agent's report decides: an agent container is
+// always instanced, so an idle one reads ready (instancedState), and running is
+// the number of its active session instances, non-nil only while the state comes
+// from the agent (0 without a report), like for a container. Without a report
+// the state stays unknown.
+func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (state, reason string, running *int, err error) {
 	server, err := s.routes.AIServerByID(ctx, c.ServerID)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	state, reason, err = s.workloadContainerGatewayState(ctx, server, routing.EffectiveWorkloadIsolation(c, server), values, settingsOK)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if state == containerStateUnknown && !s.agentWorkloadSupported(server.ID) {
 		state = containerStateAgentUnsupported
@@ -490,13 +497,21 @@ func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadCont
 	if state == containerStateAgentUnsupported {
 		reason = agentTemplateUnsupportedReason
 	}
-	return state, reason, nil
+	if state == containerStateUnknown {
+		st := reportedContainerStatus(s.workloadCapsOf(server.ID), c.ID)
+		n := WorkloadInstancesRunning(st)
+		running = &n
+		if st != nil {
+			state, reason = instancedState(st)
+		}
+	}
+	return state, reason, running, nil
 }
 
 // agentTemplateDTO renders t. With detail the container definition and the
 // resource groups (groupIDs) are included.
 func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail bool, groupIDs []string, values map[string]string, settingsOK bool) (AgentTemplateDTO, error) {
-	state, reason, err := s.agentTemplateState(ctx, c, values, settingsOK)
+	state, reason, running, err := s.agentTemplateState(ctx, c, values, settingsOK)
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -513,6 +528,7 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 	if !detail {
 		return dto, nil
 	}
+	dto.InstancesRunning = running
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
 		return AgentTemplateDTO{}, err

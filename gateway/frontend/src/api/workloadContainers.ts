@@ -27,7 +27,10 @@ export type WorkloadContainerAgentState =
   | 'backoff'
   | 'start_failed'
   | 'crashed'
-  | 'not_permitted';
+  | 'not_permitted'
+  // An instanced definition (agent, per-user MCP) that is usable: it never runs
+  // itself, its instances do.
+  | 'ready';
 
 // The gateway-side precedence states that win over the agent's state, plus
 // `unknown` (the agent has not reported the container).
@@ -54,6 +57,7 @@ export const WORKLOAD_CONTAINER_STATES: readonly WorkloadContainerState[] = [
   'start_failed',
   'crashed',
   'not_permitted',
+  'ready',
   'server_missing_role',
   'docker_not_enabled',
   'agent_offline',
@@ -111,6 +115,8 @@ export type WorkloadContainer = {
   url_path: string;
   state: WorkloadContainerState;
   reason?: string;
+  // Running instances of an instanced definition (agent, per-user MCP); absent otherwise.
+  instances_running?: number;
   // The agent's sync code for the container's own volumes
   // (sync.final_push_failed while a volume's final push is failing).
   sync?: string;

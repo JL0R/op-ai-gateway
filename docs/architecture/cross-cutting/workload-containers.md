@@ -191,6 +191,7 @@ server's isolation policy says `vm`, else `container`). For an effective `contai
 | 4 | `vm_required` | The agent reports `require_vm` (its local `workload_require_vm`): it refuses every container that does not run in a VM, whatever its Docker reports |
 | 5 | `docker_not_usable` | The agent's `docker` kind block is absent, not allowed (`reason` `not_allowed`) or not available (`reason` is the probe's code, else `unavailable`) |
 | 6 | the agent's state | `stopped`, `pulling`, `starting`, `running`, `stopping`, `backoff`, `start_failed`, `crashed` or `not_permitted`, with the agent's `reason` ([§3.4](#34-lifecycle)) |
+| 6a | `ready` | An **instanced** definition (`workload_type` `agent`, or an `mcp` definition whose MCP server has identity `per_user`) whose container the agent reports `stopped` with reason `""` or `idle`: it is not stopped but waiting for requests, and the gateway composes `ready` (reason cleared) in place of the agent's `stopped`, unless its report lists an instance in `start_failed`, `crashed` or `backoff` (the agent keeps such an instance listed until it is removed): the definition then takes that instance's state (most severe first: `start_failed`, `crashed`, `backoff`) with reason `""`. Any other reported state or reason stays as reported (`force_stopped`, `manual`, `docker_not_usable`, `not_permitted`, …) and takes precedence over a failing instance (a deliberately stopped definition stays stopped) |
 | 7 | `unknown` | Everything above is clear but the agent has not reported this container |
 
 For an effective `vm` the `docker` kind plays no part: `server_missing_role`, then `vm_not_enabled`
@@ -200,6 +201,8 @@ block is absent, not allowed or not available, with the agent's `reason` as for 
 then the agent's state and `unknown` ([§14.1](#141-the-isolation-setting-and-the-effective-isolation)).
 For an effective `vm` the DTO also carries `vcpus`, the VM's vCPU count
 ([§14.8](#148-resources-admission-stats-and-energy)).
+
+`ready` is a gateway-composed state: the agent never reports it, and it applies after every gateway-side check above is clear. Only while the state comes from the agent (every gateway-side check clear) does an instanced definition's DTO carry `instances_running`, the number of the container's instances in `pulling`, `starting` or `running` (`WorkloadInstancesRunning`, computed from the report's `instances` list; `stopping`, `stopped`, `crashed` and `backoff` do not count). It is `0` when none runs or nothing is reported yet; it is absent under any gateway-side state (`agent_offline`, `agent_unsupported`, `docker_not_usable`, `vm_required`, …) and for a single-instance container. No agent change is involved: the sample already carries `instances` ([§4.5](#45-mcp-containers-the-moved-jwt-and-per-user-instances)). A failing instance thus keeps the definition from reading `ready` while the count still shows the running ones. The portal shows `Ready · N instances`.
 
 Only while the state comes from the agent does the DTO carry the agent's `since`, `restarts`,
 `exit_code` and `memory_bytes`, and the volume fields `sync` (`sync.final_push_failed` while a volume's final
@@ -678,7 +681,7 @@ so the running instances are dropped. The router treats an `mcp` container diffe
   of the definition's `spec_hash`, or its removal, removes its instances. After an agent restart the
   adoption sweep removes leftover instance containers (they are not in the document).
 - **Status.** The sample's container entry gains `instances`, `[{key, state, last_used}]` in key
-  order, for a `per_user` container; a last-used time alone does not ring an immediate sample.
+  order, for a `per_user` container; a last-used time alone does not ring an immediate sample. The gateway counts the active ones (`pulling`, `starting`, `running`) into the DTO's `instances_running` ([§1.6](#16-the-effective-state)); the same list serves the per-session instances of an agent definition ([Agent Workloads](agent-workloads.md)).
 
 ### 4.6 Stdio MCP containers: the relay
 
