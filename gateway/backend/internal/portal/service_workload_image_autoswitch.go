@@ -467,7 +467,10 @@ func (s *Service) writeIdleImageSwitchLocked(ctx context.Context, sw routing.Wor
 // agent took the new spec, as its report after the switch turned
 // waiting_idle shows: no switch_pending, and either the container runs the
 // switch's target or it is not running, starting or pulling (a stopped
-// container takes it at its next start). The push that follows drops apply
+// container takes it at its next start). An agent that no longer declares
+// AgentFeatureWorkloadImageApplyWhenIdle (replaced by an older one) gets no
+// apply and takes the new spec at once: its next report confirms the
+// switch, whatever the container's state. The push that follows drops apply
 // from the entry, an ETag-only change. A switch whose image write failed is
 // written again. Both modules must be on, else the pass does nothing. A
 // failing switch is logged and left for the next pass; the errors are
@@ -523,7 +526,12 @@ func (s *Service) confirmIdleImageSwitch(ctx context.Context, id string, now tim
 	if st == nil || st.SwitchPending {
 		return nil
 	}
-	if st.RunningImage != sw.ToImage && slices.Contains([]string{"running", "starting", "pulling"}, st.State) {
+	// An agent that no longer declares the feature (replaced by an older
+	// one) is sent no apply: it takes the new spec at once, and it reports
+	// no running image.
+	known, has := s.agentApplyWhenIdleState(c.ServerID)
+	takesAtOnce := known && !has
+	if !takesAtOnce && st.RunningImage != sw.ToImage && slices.Contains([]string{"running", "starting", "pulling"}, st.State) {
 		return nil
 	}
 	prev, hasPrev, err := s.latestAppliedImageSwitch(ctx, c.ID)

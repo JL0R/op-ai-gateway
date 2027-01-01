@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/auth"
@@ -1058,4 +1059,75 @@ func TestImageSwitchAppliedLater(t *testing.T) {
 			t.Fatalf("%s: order is wrong", c.name)
 		}
 	}
+}
+
+// appliedRecordFailingStore fails every record of a switch as applied while
+// fail is set: the definition's image is written, its switch stays open.
+type appliedRecordFailingStore struct {
+	routing.Store
+	fail bool
+}
+
+func (f *appliedRecordFailingStore) UpdateWorkloadImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch) error {
+	if f.fail && sw.State == routing.WorkloadImageSwitchApplied {
+		return errTestStore
+	}
+	return f.Store.UpdateWorkloadImageSwitch(ctx, sw)
+}
+
+// TestImageSwitchRecoversALostAppliedRecord: a switch whose image was
+// written but whose applied record was lost (the store failed, or the
+// gateway stopped, between the two writes) is recorded applied by the next
+// pass, not superseded, so it keeps its rollback and its rollback hold
+// (final review A-M1). An agent definition's is recorded without waiting for
+// idle: nothing is written again.
+func TestImageSwitchRecoversALostAppliedRecord(t *testing.T) {
+	t.Run("manual switch of a generic definition", func(t *testing.T) {
+		x := newSwitchFixture(t)
+		x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+		x.readyOn(t, x.wl1.ID, "1")
+		x.readyOn(t, x.wl1.ID, "9")
+		store := &appliedRecordFailingStore{Store: x.e.svc.routes, fail: true}
+		x.e.svc.routes = store
+		if _, err := x.e.svc.ApplyWorkloadImageSwitch(x.e.ctx, x.owner, ImageSwitchRequest{
+			DefinitionIDs: []string{"wlc_gen"}, Name: testImageName, ToVersion: "2.17.0",
+		}); !errors.Is(err, errTestStore) {
+			t.Fatalf("apply = %v", err)
+		}
+		sw := x.onlySwitch(t, "wlc_gen")
+		if sw.State != routing.WorkloadImageSwitchQueued || x.container(t, "wlc_gen").Image != testImageRef("9") {
+			t.Fatalf("after the failed record: switch %+v, image %s", sw, x.container(t, "wlc_gen").Image)
+		}
+		store.fail = false
+		if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+		held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl1.ID)
+		if err != nil || !slices.Contains(held, AgentHeldImageDTO{Image: testImageRef("1"), Reason: HeldReasonRollback}) {
+			t.Fatalf("held images = %+v, %v", held, err)
+		}
+		if _, err := x.e.svc.RollbackWorkloadImageSwitch(x.e.ctx, x.owner, sw.ID); err != nil {
+			t.Fatalf("rollback of the recovered switch: %v", err)
+		}
+	})
+	t.Run("agent definition with a live session", func(t *testing.T) {
+		x, g := newAutoSwitchFixture(t)
+		x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
+		x.queuedSwitch(t, "wis_lost", "wlc_agent", x.wl1.ID, testImageRef("1"), "9")
+		x.readyOn(t, x.wl1.ID, "9")
+		c := x.container(t, "wlc_agent")
+		c.Image = testImageRef("9")
+		if err := x.e.routes.UpdateWorkloadContainer(x.e.ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		g.setLive("wlc_agent", true)
+		if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		x.wantSwitchState(t, "wis_lost", routing.WorkloadImageSwitchApplied)
+		if len(g.calls) != 0 || len(x.dropped) != 0 {
+			t.Fatalf("gate calls %v, dropped %v", g.calls, x.dropped)
+		}
+	})
 }

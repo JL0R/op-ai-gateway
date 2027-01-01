@@ -1176,3 +1176,18 @@ func TestAutoSwitchSupersedesAnOutdatedTarget(t *testing.T) {
 		t.Fatalf("image = %s", c.Image)
 	}
 }
+
+// TestConfirmIdleSwitchAfterAgentDowngrade: a generic switch waiting for
+// idle whose agent was replaced by one without apply when_idle is sent no
+// apply, so the older agent takes the new spec at once and reports no
+// running image: its next report confirms the switch (final review A-M5).
+func TestConfirmIdleSwitchAfterAgentDowngrade(t *testing.T) {
+	x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+	x.undeclare(x.wl1.ID, AgentFeatureWorkloadImageApplyWhenIdle)
+	if entry, _ := x.documentEntry(t, x.wl1.ID, "wlc_gen"); entry.Apply != "" || entry.Image != testImageRef("9") {
+		t.Fatalf("entry for the older agent = %+v", entry)
+	}
+	x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "running", Since: x.e.now.Add(20 * time.Second)})
+	x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+	x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+}

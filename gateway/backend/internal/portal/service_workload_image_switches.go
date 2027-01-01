@@ -520,17 +520,13 @@ var errImageSwitchStale = errors.New("workload image: the definition changed sin
 // expect; the caller holds imageSwitchMu. The switch and its definition are
 // read again: a switch in another state is left as it is, one whose
 // definition is gone is cancelled, and one whose definition changed
-// (errImageSwitchStale) is superseded; applied is false for all three. An
-// applied rollback marks the switch it reverses (the definition's latest
-// applied one, from its target back to its from-image) rolled_back. The
-// switch's AppliedAt is after every earlier applied switch of the
-// definition (nextImageSwitchAppliedAt).
+// (errImageSwitchStale) is superseded; applied is false for all three. The
+// image write and the applied record are two writes: a switch whose
+// definition runs its target while it is still open (the gateway stopped,
+// or the record failed, in between) is recorded applied by the next pass
+// (openImageSwitchDefinitionLocked).
 func (s *Service) applyImageSwitchLocked(ctx context.Context, id, expect string, now time.Time) (sw routing.WorkloadImageSwitch, applied bool, err error) {
 	if sw, err = s.routes.WorkloadImageSwitch(ctx, id); err != nil || sw.State != expect {
-		return sw, false, err
-	}
-	prev, hasPrev, err := s.latestAppliedImageSwitch(ctx, sw.ContainerID)
-	if err != nil {
 		return sw, false, err
 	}
 	err = s.applyImageSwitch(ctx, sw)
@@ -542,18 +538,35 @@ func (s *Service) applyImageSwitchLocked(ctx context.Context, id, expect string,
 	case err != nil:
 		return sw, false, err
 	}
+	if sw, err = s.recordImageSwitchAppliedLocked(ctx, sw, now); err != nil {
+		return sw, false, err
+	}
+	logImageSwitch(ctx, "switch applied", sw)
+	return sw, true, nil
+}
+
+// recordImageSwitchAppliedLocked records sw, whose target its definition
+// runs, as applied at now; the caller holds imageSwitchMu. An applied
+// rollback marks the switch it reverses (the definition's latest applied
+// one, from its target back to its from-image) rolled_back. The switch's
+// AppliedAt is after every earlier applied switch of the definition
+// (nextImageSwitchAppliedAt).
+func (s *Service) recordImageSwitchAppliedLocked(ctx context.Context, sw routing.WorkloadImageSwitch, now time.Time) (routing.WorkloadImageSwitch, error) {
+	prev, hasPrev, err := s.latestAppliedImageSwitch(ctx, sw.ContainerID)
+	if err != nil {
+		return sw, err
+	}
 	if sw.Mode == routing.WorkloadImageSwitchRollback && hasPrev && prev.ToImage == sw.FromImage && prev.FromImage == sw.ToImage {
 		if _, _, err := s.endImageSwitch(ctx, prev, routing.WorkloadImageSwitchRolledBack, now); err != nil {
-			return sw, false, err
+			return sw, err
 		}
 	}
 	at := nextImageSwitchAppliedAt(prev, hasPrev, now)
 	sw.State, sw.ErrorCode, sw.UpdatedAt, sw.AppliedAt = routing.WorkloadImageSwitchApplied, "", now, &at
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
-		return sw, false, err
+		return sw, err
 	}
-	logImageSwitch(ctx, "switch applied", sw)
-	return sw, true, nil
+	return sw, nil
 }
 
 // nextImageSwitchAppliedAt is when a switch applied at now is recorded as
@@ -1003,10 +1016,14 @@ func (s *Service) ForceWorkloadImageSwitch(ctx context.Context, principal auth.T
 
 // openImageSwitchDefinitionLocked reads the definition of the open switch sw
 // again; the caller holds imageSwitchMu. A definition that is gone cancels
-// sw; one that moved to another server, or runs an image other than sw's
-// from-image (a switch waiting for idle: or its target, which a generic or
-// MCP definition's switch has written already), supersedes it. ok is false
-// then, and sw is returned as ended.
+// sw. One that runs sw's target on sw's server already had the switch's
+// image written, and only the applied record was lost (the gateway stopped
+// between the two writes of applyImageSwitchLocked, or the record failed):
+// sw is recorded applied now, with nothing written again (a generic or MCP
+// definition's switch waiting for idle runs its target by design, and is
+// the confirmation's). One that moved to another server, or runs an image
+// other than sw's from-image, supersedes it. ok is false then, and sw is
+// returned as ended.
 func (s *Service) openImageSwitchDefinitionLocked(ctx context.Context, sw routing.WorkloadImageSwitch, now time.Time) (routing.WorkloadImageSwitch, routing.WorkloadContainer, bool, error) {
 	c, err := s.routes.WorkloadContainer(ctx, sw.ContainerID)
 	switch {
@@ -1015,6 +1032,14 @@ func (s *Service) openImageSwitchDefinitionLocked(ctx context.Context, sw routin
 		return sw, c, false, err
 	case err != nil:
 		return sw, c, false, err
+	}
+	idleWrite := sw.State == routing.WorkloadImageSwitchWaitingIdle && !isAgentDefinition(c)
+	if c.ServerID == sw.ServerID && c.Image == sw.ToImage && sw.FromImage != sw.ToImage && !idleWrite {
+		if sw, err = s.recordImageSwitchAppliedLocked(ctx, sw, now); err != nil {
+			return sw, c, false, err
+		}
+		logImageSwitch(ctx, "switch found written, recorded applied", sw)
+		return sw, c, false, nil
 	}
 	expected := c.Image == sw.FromImage || (sw.State == routing.WorkloadImageSwitchWaitingIdle && c.Image == sw.ToImage)
 	if c.ServerID != sw.ServerID || !expected {
