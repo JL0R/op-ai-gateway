@@ -32,6 +32,7 @@ var workloadImageErrRows = []errRow{
 	}},
 	{err: portal.ErrWorkloadImageSwitchNotFound, status: http.StatusNotFound, code: "workload_image.switch_not_found", msg: "workload image switch not found"},
 	{err: portal.ErrWorkloadImageSwitchNotWaiting, status: http.StatusConflict, code: "workload_image.switch_not_waiting", msg: "the switch is not waiting for its definition to be idle"},
+	{err: portal.ErrWorkloadImageSwitchNotReady, status: http.StatusConflict, code: portal.ImageReasonNotReadyOnServer, msg: "the switch's image is not ready on the definition's server yet"},
 	{err: portal.ErrWorkloadImageRollbackNotLatest, status: http.StatusConflict, code: "workload_image.rollback_not_latest", msg: "only a definition's latest applied switch that is still in effect can be rolled back"},
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 }

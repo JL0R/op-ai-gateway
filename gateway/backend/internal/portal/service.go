@@ -1252,8 +1252,13 @@ type Service struct {
 	// apply, rollback, force, supersede and cancel, and the editor saves that
 	// write the whole definition row (service_workload_image_switches.go).
 	// Under it a switch and its definition are re-read before anything is
-	// written, so a switch never reverts a save and never applies twice.
+	// written, so a switch never reverts a save and never applies twice. An
+	// image copy is never queued under it (imageSwitchCopies).
 	imageSwitchMu sync.Mutex
+	// agentIdleSwitchGate applies an agent definition's image switch only
+	// while no session is live on it (SetAgentIdleSwitchGate); nil applies
+	// at once.
+	agentIdleSwitchGate func(containerID string, apply func() error) (bool, error)
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.

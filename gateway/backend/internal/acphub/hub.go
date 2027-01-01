@@ -297,6 +297,9 @@ type Hub struct {
 	sessions map[string]*session
 	// promptCaps is the last reported prompt capabilities per template (guarded by mu).
 	promptCaps map[string]acp.PromptCapabilities
+	// switching marks the containers whose image switch is being applied
+	// (SwitchWhenIdle, guarded by mu); the channel closes when it is done.
+	switching map[string]chan struct{}
 
 	recoverSem chan struct{}
 
@@ -316,6 +319,9 @@ type Hub struct {
 	// recoverExitHook, when set (tests), is called when a live session's recovery loop
 	// returns.
 	recoverExitHook func(sessionID string)
+	// reserveWaitHook, when set (tests), is called when a session start begins to wait
+	// for a switch of its container.
+	reserveWaitHook func(containerID string)
 }
 
 // New builds a hub. Call Run to start its timers and the recovery of persisted sessions.
@@ -332,7 +338,7 @@ func New(d Deps) *Hub {
 	life, endLife := context.WithCancel(context.Background())
 	return &Hub{
 		d: d, log: d.Logger, sessions: map[string]*session{}, promptCaps: map[string]acp.PromptCapabilities{}, areaHolds: map[string]areaHold{},
-		recoverSem: make(chan struct{}, recoverConcurrency), life: life, endLife: endLife,
+		switching: map[string]chan struct{}{}, recoverSem: make(chan struct{}, recoverConcurrency), life: life, endLife: endLife,
 	}
 }
 
@@ -496,7 +502,7 @@ func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSessio
 
 	s := newSession(h, tpl, req.ContainerID, row)
 	s.startModelName = req.Model
-	if err := h.reserve(s); err != nil {
+	if err := h.reserve(ctx, s); err != nil {
 		return routing.AgentSession{}, nil, err
 	}
 	created, err := h.d.Store.CreateAgentSession(ctx, row)
@@ -510,14 +516,19 @@ func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSessio
 	return created, s.waitStarted, nil
 }
 
-// reserve registers s as live unless its template's max_sessions is reached.
-func (h *Hub) reserve(s *session) error {
+// reserve registers s as live unless its template's max_sessions is reached. While a
+// switch of its container is applied (SwitchWhenIdle) it waits, so the session starts on
+// the new instance; ctx ending meanwhile is its error.
+func (h *Hub) reserve(ctx context.Context, s *session) error {
 	limit := s.tpl.MaxSessions
 	if limit <= 0 {
 		limit = defaultMaxSessions
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if err := h.waitSwitchLocked(ctx, s.containerID); err != nil {
+		return err
+	}
 	n := 0
 	for _, o := range h.sessions {
 		if o.templateID == s.templateID {
@@ -529,6 +540,58 @@ func (h *Hub) reserve(s *session) error {
 	}
 	h.sessions[s.id] = s
 	return nil
+}
+
+// waitSwitchLocked waits, with h.mu held on entry and on return, until no switch of
+// containerID is applied. ctx ending first is its error.
+func (h *Hub) waitSwitchLocked(ctx context.Context, containerID string) error {
+	for {
+		done := h.switching[containerID]
+		if done == nil {
+			return nil
+		}
+		h.mu.Unlock()
+		if h.reserveWaitHook != nil {
+			h.reserveWaitHook(containerID)
+		}
+		select {
+		case <-done:
+			h.mu.Lock()
+		case <-ctx.Done():
+			h.mu.Lock()
+			return ctx.Err()
+		}
+	}
+}
+
+// SwitchWhenIdle runs apply, the switch of the container definition containerID to a new
+// image, only while no live session runs on it: with one, it returns (false, nil) and
+// apply does not run. Otherwise the container is marked switching until apply returns, so
+// a session start for it in between waits (reserve) and lands on the new instance. applied
+// is true when apply ran and succeeded; its error is returned as it is.
+func (h *Hub) SwitchWhenIdle(containerID string, apply func() error) (applied bool, err error) {
+	h.mu.Lock()
+	// A switch of the same container already applied finishes first.
+	_ = h.waitSwitchLocked(context.Background(), containerID)
+	for _, s := range h.sessions {
+		if s.containerID == containerID {
+			h.mu.Unlock()
+			return false, nil
+		}
+	}
+	done := make(chan struct{})
+	h.switching[containerID] = done
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.switching, containerID)
+		h.mu.Unlock()
+		close(done)
+	}()
+	if err := apply(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Prompt starts a turn with the user's prompt from frontend from. It returns once the turn

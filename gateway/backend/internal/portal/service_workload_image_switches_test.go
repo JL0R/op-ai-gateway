@@ -26,6 +26,8 @@ type switchFixture struct {
 	entries  map[string][]WorkloadImageEntry
 	verdicts map[string]map[string]bool
 	statuses map[string][]WorkloadContainerStatus
+	// usable marks the servers whose sample reports Docker usable.
+	usable map[string]bool
 }
 
 func newSwitchFixture(t *testing.T) *switchFixture {
@@ -33,7 +35,7 @@ func newSwitchFixture(t *testing.T) *switchFixture {
 	x := &switchFixture{
 		rolloutFixture: newRolloutFixture(t),
 		entries:        map[string][]WorkloadImageEntry{}, verdicts: map[string]map[string]bool{},
-		statuses: map[string][]WorkloadContainerStatus{},
+		statuses: map[string][]WorkloadContainerStatus{}, usable: map[string]bool{},
 	}
 	x.e.svc.SetAgentInstancesDroppedHook(func(id string, _ bool) { x.dropped = append(x.dropped, id) })
 	x.version(t, "spk_img2", "2.17.0", "9", x.e.now.Add(time.Hour))
@@ -71,10 +73,14 @@ func (x *switchFixture) version(t *testing.T, id, version, d string, created tim
 // noteCaps reports serverID's sample: its image entries, verdicts and
 // container statuses as the fixture holds them.
 func (x *switchFixture) noteCaps(serverID string) {
-	x.e.svc.NoteWorkloadCaps(serverID, &WorkloadCaps{
+	caps := &WorkloadCaps{
 		Images:     &WorkloadImageReport{Entries: x.entries[serverID], Verdicts: x.verdicts[serverID]},
 		Containers: x.statuses[serverID],
-	})
+	}
+	if x.usable[serverID] {
+		caps.Docker = &WorkloadKindCaps{Allowed: true, Available: true}
+	}
+	x.e.svc.NoteWorkloadCaps(serverID, caps)
 }
 
 // readyOn makes the version imageDigest(d) ready on serverID: a done copy
@@ -402,6 +408,12 @@ func TestImageSwitchForce(t *testing.T) {
 	if _, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, x.member, sw.ID); !errors.Is(err, ErrWorkloadImageSwitchNotFound) {
 		t.Fatalf("a caller without the right = %v", err)
 	}
+	// "Switch now" never applies a target that is not ready on the server.
+	if _, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, x.owner, sw.ID); !errors.Is(err, ErrWorkloadImageSwitchNotReady) {
+		t.Fatalf("force of a target not ready = %v", err)
+	}
+	x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
+	x.readyOn(t, x.wl1.ID, "9")
 	dto, err := x.e.svc.ForceWorkloadImageSwitch(x.e.ctx, x.owner, sw.ID)
 	if err != nil || dto.State != routing.WorkloadImageSwitchApplied || dto.AppliedAt == nil {
 		t.Fatalf("force = %+v, %v", dto, err)

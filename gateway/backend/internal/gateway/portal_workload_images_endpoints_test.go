@@ -260,6 +260,14 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 		t.Fatalf("applied = %+v", applied)
 	}
 	id := applied.Data[0].ID
+	// A switch waiting for idle whose image is not ready: "switch now" refuses.
+	if err := env.srv.Routes.CreateWorkloadImageSwitch(ctx, routing.WorkloadImageSwitch{
+		ID: "wis_waiting", ContainerID: "ctr_sw", ServerID: "srv_wl", ImageName: "agent-codex", FromImage: endpointContainerImage,
+		ToImage: "op-images.invalid/agent-codex@" + digest, Mode: routing.WorkloadImageSwitchAuto, State: routing.WorkloadImageSwitchWaitingIdle,
+		InitiatedBy: "system:image-rollout", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, c := range []struct {
 		method, path, body string
@@ -268,6 +276,7 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 	}{
 		{http.MethodPost, path + "/" + id + "/rollback", "", http.StatusConflict, "workload_image.rollback_not_latest"},
 		{http.MethodPost, path + "/" + id + "/force", "", http.StatusConflict, "workload_image.switch_not_waiting"},
+		{http.MethodPost, path + "/wis_waiting/force", "", http.StatusConflict, portal.ImageReasonNotReadyOnServer},
 		{http.MethodPost, path + "/wis_unknown/rollback", "", http.StatusNotFound, "workload_image.switch_not_found"},
 		{http.MethodPost, path + "/wis_unknown/force", "", http.StatusNotFound, "workload_image.switch_not_found"},
 		{http.MethodPost, path, `{"definition_ids":["ctr_missing"],"name":"agent-codex"}`, http.StatusNotFound, "container.not_found"},

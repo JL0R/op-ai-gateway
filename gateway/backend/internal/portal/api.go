@@ -355,6 +355,9 @@ type API interface {
 	RollbackWorkloadImageSwitch(context.Context, auth.Token, string) (WorkloadImageSwitchDTO, error)
 	ForceWorkloadImageSwitch(context.Context, auth.Token, string) (WorkloadImageSwitchDTO, error)
 	ApplyQueuedImageSwitches(context.Context, time.Time) error
+	AutoSwitchWorkloadImages(context.Context, time.Time) error
+	ConfirmIdleImageSwitches(context.Context, time.Time) error
+	RollBackFailedImageSwitches(context.Context, time.Time) error
 	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
 	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
 	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)

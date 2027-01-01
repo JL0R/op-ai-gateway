@@ -77,6 +77,13 @@ type AgentWorkloadContainerDTO struct {
 	// isolation: its own setting or the server's policy) and omitted for a
 	// container. Part of SpecHash only when set, so a container keeps its hash.
 	Isolation string `json:"isolation,omitempty"`
+	// Apply is "when_idle" while an image switch of a generic or MCP
+	// definition waits for the container's first quiet moment
+	// (waitingIdleImageSwitches): the agent keeps the running container on
+	// the old spec until then. It is set only for an agent declaring
+	// AgentFeatureWorkloadImageApplyWhenIdle and omitted otherwise, so any
+	// other agent's document is unchanged. Not part of SpecHash.
+	Apply string `json:"apply,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -610,10 +617,13 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 }
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
-// its volumes at their largest (budgetVolumes), run as a vm (the longer form,
-// whatever the server's policy turns into).
+// its volumes at their largest (budgetVolumes), run as a vm and waiting for
+// an idle moment (the longer forms, whatever the server's policy and the
+// image switches turn into).
 func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
 	e := workloadContainerEntry(c, secrets, registry, routing.WorkloadIsolationVM)
+	// Any entry may wait for an idle moment, whatever the agent declares.
+	e.Apply = workloadApplyWhenIdle
 	perUser := false
 	if len(c.Volumes) > 0 {
 		var err error
@@ -823,6 +833,9 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 	}
 	if err := s.addWorkloadImageKeys(ctx, serverID, defs, &doc); err != nil {
 		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
+	}
+	if err := s.addApplyWhenIdle(ctx, serverID, &doc); err != nil {
+		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload image switches: %w", err)
 	}
 	doc.ETag = agentWorkloadDocumentETag(doc)
 	return doc, nil

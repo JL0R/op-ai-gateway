@@ -339,6 +339,10 @@ type ServerDeps struct {
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
 	SetAgentInstancesDroppedHook func(func(containerID string, deleted bool))
+	// SetAgentIdleSwitchGate is the same conduit for the idle gate of an
+	// agent definition's image switch: portal.Service.SetAgentIdleSwitchGate,
+	// called once by cmd/gateway with the Server's AgentSwitchWhenIdle.
+	SetAgentIdleSwitchGate func(func(containerID string, apply func() error) (bool, error))
 	// SetWorkloadInstanceGoneHook is the same conduit for a workload
 	// server's report that a container stopped running there:
 	// portal.Service.SetWorkloadInstanceGoneHook, called once by cmd/gateway

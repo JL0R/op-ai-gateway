@@ -1396,3 +1396,112 @@ func (l *syncLog) String() string {
 	defer l.mu.Unlock()
 	return l.buf.String()
 }
+
+// createSignalStore signals every CreateAgentSession before it runs.
+type createSignalStore struct {
+	routing.AgentStore
+	created chan struct{}
+}
+
+func (s *createSignalStore) CreateAgentSession(ctx context.Context, row routing.AgentSession) (routing.AgentSession, error) {
+	s.created <- struct{}{}
+	return s.AgentStore.CreateAgentSession(ctx, row)
+}
+
+func TestSwitchWhenIdleRefusesLiveSession(t *testing.T) {
+	f := newFixture(t, nil)
+	s, _ := f.start()
+	calls := 0
+	apply := func() error { calls++; return nil }
+	applied, err := f.hub.SwitchWhenIdle("wc_1", apply)
+	if err != nil || applied || calls != 0 {
+		t.Fatalf("with a live session: applied %v, err %v, calls %d", applied, err, calls)
+	}
+	// Another container is idle.
+	if applied, err := f.hub.SwitchWhenIdle("wc_other", apply); err != nil || !applied || calls != 1 {
+		t.Fatalf("idle container: applied %v, err %v, calls %d", applied, err, calls)
+	}
+	if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
+		t.Fatal(err)
+	}
+	f.waitState(s.ID, routing.AgentStateEnded)
+	deadline := time.After(testWait)
+	for {
+		applied, err := f.hub.SwitchWhenIdle("wc_1", apply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if applied {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the ended session still holds the switch back")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	// A failing apply is its error, not applied.
+	boom := errors.New("boom")
+	if applied, err := f.hub.SwitchWhenIdle("wc_1", func() error { return boom }); applied || !errors.Is(err, boom) {
+		t.Fatalf("failing apply: applied %v, err %v", applied, err)
+	}
+}
+
+// TestSwitchWhenIdleHoldsSessionStart pins the idle lock shared with the
+// session start: while a switch of the container is applied, a Launch for
+// it waits before it creates its session, and lands after the switch.
+func TestSwitchWhenIdleHoldsSessionStart(t *testing.T) {
+	f := newFixture(t, nil)
+	created := make(chan struct{}, 4)
+	f.hub.d.Store = &createSignalStore{AgentStore: f.store, created: created}
+	waiting := make(chan string, 1)
+	f.hub.reserveWaitHook = func(containerID string) { waiting <- containerID }
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	switched := make(chan error, 1)
+	go func() {
+		applied, err := f.hub.SwitchWhenIdle("wc_1", func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+		if err == nil && !applied {
+			err = errors.New("not applied")
+		}
+		switched <- err
+	}()
+	recv(t, entered, "apply entered")
+
+	type launched struct {
+		row  routing.AgentSession
+		wait func(context.Context) (routing.AgentSession, error)
+		err  error
+	}
+	started := make(chan launched, 1)
+	go func() {
+		row, wait, err := f.hub.Launch(f.ctx, f.startReq())
+		started <- launched{row, wait, err}
+	}()
+	if id := recv(t, waiting, "reserve waits"); id != "wc_1" {
+		t.Fatalf("waits on %q", id)
+	}
+	select {
+	case <-created:
+		t.Fatal("the session was created while the switch was applied")
+	default:
+	}
+	close(release)
+	if err := recv(t, switched, "switch"); err != nil {
+		t.Fatal(err)
+	}
+	recv(t, created, "session created")
+	l := recv(t, started, "launch")
+	if l.err != nil {
+		t.Fatal(l.err)
+	}
+	s, err := l.wait(f.ctx)
+	if err != nil || s.State != routing.AgentStateReady {
+		t.Fatalf("session after the switch: %+v, %v", s, err)
+	}
+	recv(t, f.relay.dialed, "dial")
+}

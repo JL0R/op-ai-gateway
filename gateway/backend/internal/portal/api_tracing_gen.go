@@ -646,6 +646,18 @@ func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
 	return
 }
 
+func (_d *APIWithTracing) AutoSwitchWorkloadImages(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AutoSwitchWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AutoSwitchWorkloadImages(ctx, t1)
+}
+
 func (_d *APIWithTracing) BeginOAuthAuthorization(ctx context.Context, o1 OAuthAuthorizeQuery) (s1 string, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.BeginOAuthAuthorization")
 	defer span.End()
@@ -1038,6 +1050,18 @@ func (_d *APIWithTracing) CompleteVendorAccountConnect(ctx context.Context, t1 a
 		}
 	}()
 	return _d.API.CompleteVendorAccountConnect(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) ConfirmIdleImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ConfirmIdleImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ConfirmIdleImageSwitches(ctx, t1)
 }
 
 func (_d *APIWithTracing) ConnectVendorAccountImport(ctx context.Context, t1 auth.Token, s1 string, c2 ConnectVendorAccountImportRequest) (v1 VendorAccountDTO, err error) {
@@ -4388,6 +4412,18 @@ func (_d *APIWithTracing) RevokeRunToken(ctx context.Context, s1 string) (err er
 		}
 	}()
 	return _d.API.RevokeRunToken(ctx, s1)
+}
+
+func (_d *APIWithTracing) RollBackFailedImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RollBackFailedImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RollBackFailedImageSwitches(ctx, t1)
 }
 
 func (_d *APIWithTracing) RollbackWorkloadImageSwitch(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageSwitchDTO, err error) {

@@ -228,6 +228,9 @@ type WorkloadContainerStatus struct {
 	// which differs from the document's while a switch waits; "" when it
 	// holds no container or the agent does not report it.
 	RunningImage string
+	// SwitchPending reports a new spec waiting for the container's first
+	// quiet moment (apply when_idle): it still runs the old one.
+	SwitchPending bool
 }
 
 // WorkloadInstanceStatus is one instance of a per-user or agent container as
@@ -269,6 +272,9 @@ type workloadContainerWire struct {
 	Instances json.RawMessage `json:"instances"`
 	// RunningImage loses only itself when overlong or non-printable.
 	RunningImage string `json:"running_image"`
+	// SwitchPending is decoded on its own (parseWorkloadContainer): a
+	// wrong-typed flag reads as false and costs nothing else.
+	SwitchPending json.RawMessage `json:"switch_pending"`
 }
 
 // workloadInstanceKeyPattern is the shape of a router instance key: 24
@@ -354,6 +360,9 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	}
 	if len(w.RunningImage) <= maxWorkloadContainerRefLen && printable(w.RunningImage) {
 		st.RunningImage = w.RunningImage
+	}
+	if len(w.SwitchPending) > 0 {
+		_ = json.Unmarshal(w.SwitchPending, &st.SwitchPending)
 	}
 	return st, true
 }

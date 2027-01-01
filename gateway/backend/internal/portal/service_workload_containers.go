@@ -728,7 +728,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		return WorkloadContainerDTO{}, err
 	}
 	s.workloadDocumentChanged(server.ID)
-	s.finishEditorImage(ctx, principal, c, editorImageChange{}, true)
+	s.queueEditorImageCopies(ctx, s.finishEditorImage(ctx, principal, c, editorImageChange{}, true))
 	return s.reloadContainerDTO(ctx, principal, c.ID)
 }
 
@@ -746,13 +746,18 @@ func (s *Service) reloadContainerDTO(ctx context.Context, principal auth.Token, 
 // credential are kept, and so is the isolation when Isolation is empty.
 // Moving to another server needs the right on both. The read, the write and
 // the image switch it records run under imageSwitchMu, so a switch applied
-// at the same time neither reverts this save nor is reverted by it.
+// at the same time neither reverts this save nor is reverted by it; the
+// image copies it needs are queued once the lock is released.
 func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.Token, id string, req WorkloadContainerRequest) (WorkloadContainerDTO, error) {
 	if err := s.RequireWorkloadModule(ctx); err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	var copies imageSwitchCopies
 	s.imageSwitchMu.Lock()
-	defer s.imageSwitchMu.Unlock()
+	defer func() {
+		s.imageSwitchMu.Unlock()
+		s.queueEditorImageCopies(ctx, copies)
+	}()
 	cur, err := s.authorizeContainer(ctx, principal, id)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -837,7 +842,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
-	s.finishEditorImage(ctx, principal, cur, image, previousServer != server.ID && !image.pending)
+	copies = s.finishEditorImage(ctx, principal, cur, image, previousServer != server.ID && !image.pending)
 	return s.reloadContainerDTO(ctx, principal, id)
 }
 

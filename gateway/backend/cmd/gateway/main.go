@@ -445,6 +445,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	if deps.SetAgentInstancesDroppedHook != nil {
 		deps.SetAgentInstancesDroppedHook(srv.EndAgentSessionsInstanceLost)
 	}
+	// An agent definition's image switch applied by a later pass waits for
+	// the definition to be idle through the Server's hub, wired the same way.
+	if deps.SetAgentIdleSwitchGate != nil {
+		deps.SetAgentIdleSwitchGate(srv.AgentSwitchWhenIdle)
+	}
 	// A workload server that reports a container no longer running there has
 	// lost its instance: its volume leases are broken (spec §6.6).
 	if deps.SetWorkloadInstanceGoneHook != nil {
@@ -554,6 +559,11 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	// silent and uploads that stopped receiving chunks. Joined at cleanup like
 	// the other loops.
 	cancelStorageSweeper := startCancellable(srv.StartStorageSweeper)
+	// Start the workload image rollout loop: every minute the queued
+	// switches whose image became ready, the auto-switch, the confirmation
+	// of switches waiting for idle and the auto-rollback. Joined at cleanup
+	// like the other loops.
+	cancelImageRollout := startCancellable(srv.RunWorkloadImageRollout)
 	// Start the agent session hub: it closes the turns a restart cut off,
 	// recovers or ends the sessions the previous process left, and runs the
 	// session goroutines. Joined at cleanup before the store closes.
@@ -583,6 +593,7 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 		stopScheduler()
 		cancelEnergy()
 		cancelStorageSweeper()
+		cancelImageRollout()
 		cancelAgentHub()
 		cancelGitHubChecks()
 		cancelClusters()
@@ -1264,6 +1275,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
 		SetStorageJobProgressLookup:     portalService.SetStorageJobProgressLookup,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
+		SetAgentIdleSwitchGate:          portalService.SetAgentIdleSwitchGate,
 		SetWorkloadInstanceGoneHook:     portalService.SetWorkloadInstanceGoneHook,
 		SetFileProjectInviteSender:      portalService.SetFileProjectInviteSender,
 		SetFileProjectMemberHook:        portalService.SetFileProjectMemberHook,
