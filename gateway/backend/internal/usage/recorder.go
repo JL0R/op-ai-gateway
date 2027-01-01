@@ -929,6 +929,18 @@ type vendorBucketID struct {
 	hasWindow           bool
 	minutes             int
 	stated              bool // the row carries a vendor-stated cost
+	snapshotted         bool // the row carries a delete snapshot
+	snapUnit            string
+	snapEstimated       bool
+}
+
+// snapshotEstimated reports whether a snapshot's cost method is an estimate.
+func snapshotEstimated(method string) bool {
+	switch method {
+	case "learned", "fallback_learned", "manual":
+		return true
+	}
+	return false
 }
 
 // vendorGroupKey is e's group value for VendorTokenSums: "" without a
@@ -958,6 +970,9 @@ func newVendorBucketID(key string, e Event) vendorBucketID {
 	if e.VendorWindowResetAt != nil {
 		id.window, id.hasWindow = e.VendorWindowResetAt.UTC(), true
 	}
+	if sn := e.AccountSnapshot; sn != nil {
+		id.snapshotted, id.snapUnit, id.snapEstimated = true, sn.VendorCostUnit, snapshotEstimated(sn.VendorCostMethod)
+	}
 	return id
 }
 
@@ -971,6 +986,7 @@ func (id vendorBucketID) bucket(created time.Time) *VendorTokenBucket {
 	return &VendorTokenBucket{
 		Key: id.key, AccountID: id.account, ProviderModel: id.model, LongContext: id.long,
 		WindowResetAt: window, WindowMinutes: id.minutes, FirstAt: created, LastAt: created,
+		Snapshotted: id.snapshotted, SnapCostUnit: id.snapUnit, SnapEstimated: id.snapEstimated,
 	}
 }
 
@@ -990,6 +1006,17 @@ func (b *VendorTokenBucket) add(e Event) {
 	if e.VendorCostUSD != nil {
 		b.StatedCostUSD += *e.VendorCostUSD
 		b.StatedCostRows++
+	}
+	if sn := e.AccountSnapshot; sn != nil {
+		if sn.APIEquivUSD != nil {
+			b.SnapAPIEquivUSD += *sn.APIEquivUSD
+		} else {
+			b.SnapUnpricedRows++
+		}
+		if sn.VendorCost != nil {
+			b.SnapCost += *sn.VendorCost
+			b.SnapCostRows++
+		}
 	}
 }
 

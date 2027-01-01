@@ -228,6 +228,23 @@ type VendorTokenBucket struct {
 	// row twice.
 	StatedCostUSD  float64
 	StatedCostRows int64
+
+	// Snapshotted is part of the bucket identity: all rows carry a delete
+	// snapshot (Event.AccountSnapshot), or none.
+	Snapshotted bool
+	// With Snapshotted, SnapCostUnit and SnapEstimated are part of the
+	// identity too (SnapEstimated = method in learned|fallback_learned|manual);
+	// without it they are "" and false.
+	SnapCostUnit  string
+	SnapEstimated bool
+	// SnapAPIEquivUSD sums the rows' snapshotted list-price equivalent and
+	// SnapUnpricedRows counts the snapshotted rows without one. SnapCost sums
+	// the snapshotted vendor cost in SnapCostUnit (before EUR conversion) and
+	// SnapCostRows counts the rows that carry one.
+	SnapAPIEquivUSD  float64
+	SnapUnpricedRows int64
+	SnapCost         float64
+	SnapCostRows     int64
 }
 
 // Row is a read DTO: the full Event plus the resolved owner name, which is

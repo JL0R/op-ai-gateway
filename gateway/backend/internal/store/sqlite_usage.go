@@ -1283,12 +1283,22 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	modelExpr := "case when e.provider_model <> '' then e.provider_model else e.model end"
 	longExpr := fmt.Sprintf("case when e.input_tokens + e.cached_tokens + e.cache_write_tokens > %d then 1 else 0 end", usage.LongContextPromptTokens)
 	statedExpr := "case when e.vendor_cost_usd is null then 0 else 1 end"
+	// A row without a delete snapshot has constant snapshot identity parts, so
+	// its bucket identity is the one it had before snapshots existed.
+	snappedExpr := "case when e.account_deleted_at is null then 0 else 1 end"
+	snapUnitExpr := "case when e.account_deleted_at is null then '' else e.snap_vendor_cost_unit end"
+	snapEstExpr := "case when e.account_deleted_at is not null and e.snap_vendor_cost_method in ('learned', 'fallback_learned', 'manual') then 1 else 0 end"
 	rows, err := s.query(ctx,
 		"select "+keyExpr+", e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, count(*),"+
 			" sum(e.input_tokens), sum(e.output_tokens), sum(e.cached_tokens), sum(e.cache_write_tokens),"+
-			" min(e.created_at), max(e.created_at), coalesce(sum(e.vendor_cost_usd), 0), count(e.vendor_cost_usd)"+
+			" min(e.created_at), max(e.created_at), coalesce(sum(e.vendor_cost_usd), 0), count(e.vendor_cost_usd),"+
+			" "+snappedExpr+", "+snapUnitExpr+", "+snapEstExpr+","+
+			" coalesce(sum(e.snap_api_equiv_usd), 0),"+
+			" sum(case when e.account_deleted_at is not null and e.snap_api_equiv_usd is null then 1 else 0 end),"+
+			" coalesce(sum(e.snap_vendor_cost), 0), count(e.snap_vendor_cost)"+
 			usageEventsFromClause+where+
-			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, "+statedExpr,
+			sqlGroupBy+groupKey+"e.account_id, "+modelExpr+", "+longExpr+", e.vendor_window_reset_at, e.vendor_window_minutes, "+statedExpr+
+			", "+snappedExpr+", "+snapUnitExpr+", "+snapEstExpr,
 		args...)
 	if err != nil {
 		return nil, fmt.Errorf("vendor token sums: %w", err)
@@ -1297,15 +1307,17 @@ func (s *SQLiteStore) VendorTokenSums(ctx context.Context, q usage.Query, groupB
 	out := make([]usage.VendorTokenBucket, 0)
 	for rows.Next() {
 		var b usage.VendorTokenBucket
-		var long, count, minutes int64
+		var long, count, minutes, snapped, snapEst int64
 		var windowReset sql.NullTime
 		var first, last aggTime
 		if err := rows.Scan(&b.Key, &b.AccountID, &b.ProviderModel, &long, &windowReset, &minutes, &count,
 			&b.InputTokens, &b.OutputTokens, &b.CachedTokens, &b.CacheWriteTokens, &first, &last,
-			&b.StatedCostUSD, &b.StatedCostRows); err != nil {
+			&b.StatedCostUSD, &b.StatedCostRows, &snapped, &b.SnapCostUnit, &snapEst,
+			&b.SnapAPIEquivUSD, &b.SnapUnpricedRows, &b.SnapCost, &b.SnapCostRows); err != nil {
 			return nil, fmt.Errorf("scan vendor token sums: %w", err)
 		}
 		b.LongContext, b.Requests, b.WindowMinutes = long != 0, int(count), int(minutes)
+		b.Snapshotted, b.SnapEstimated = snapped != 0, snapEst != 0
 		b.FirstAt, b.LastAt = first.Time, last.Time
 		if windowReset.Valid {
 			b.WindowResetAt = &windowReset.Time
