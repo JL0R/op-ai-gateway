@@ -1920,6 +1920,18 @@ func (_d *APIWithTracing) DismissServerGPUVendorNote(ctx context.Context, t1 aut
 	return _d.API.DismissServerGPUVendorNote(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) DismissWorkloadImageProblem(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DismissWorkloadImageProblem")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DismissWorkloadImageProblem(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) DisplayNames(ctx context.Context, sa1 []string) (m1 map[string]string) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DisplayNames")
 	defer span.End()
@@ -4438,6 +4450,18 @@ func (_d *APIWithTracing) RespondInvitation(ctx context.Context, t1 auth.Token, 
 	return _d.API.RespondInvitation(ctx, t1, s1, b1)
 }
 
+func (_d *APIWithTracing) RetryWorkloadImageProblem(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RetryWorkloadImageProblem")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RetryWorkloadImageProblem(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) RevokeAgentSessionAreas(ctx context.Context, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeAgentSessionAreas")
 	defer span.End()
@@ -6283,6 +6307,18 @@ func (_d *APIWithTracing) WorkloadImageImports(ctx context.Context, t1 auth.Toke
 		}
 	}()
 	return _d.API.WorkloadImageImports(ctx, t1)
+}
+
+func (_d *APIWithTracing) WorkloadImageProblems(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageProblemDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageProblems")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageProblems(ctx, t1)
 }
 
 func (_d *APIWithTracing) WorkloadImageRollout(ctx context.Context, t1 auth.Token, s1 string, s2 string, i1 ImageRolloutRequest, b1 bool) (ia1 []ImageRolloutTargetDTO, err error) {

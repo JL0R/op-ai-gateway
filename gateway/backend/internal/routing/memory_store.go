@@ -121,6 +121,10 @@ type MemoryStore struct {
 	workloadImageSwitches    map[string]WorkloadImageSwitch
 	workloadContainerSecrets map[string]map[string]string
 	resourceGroupContainers  map[string]map[string]time.Time
+
+	// workloadImageProblemDismissals mirrors
+	// workload_image_problem_dismissals (migration 176): key -> when.
+	workloadImageProblemDismissals map[string]time.Time
 	// mcpServers, resourceGroupMcpServers (resourceGroupID -> serverID -> link
 	// time), mcpToolCalls and mcpImages mirror mcp_servers,
 	// resource_group_mcp_servers, mcp_tool_calls and mcp_images (migration 147).
@@ -337,6 +341,7 @@ func NewMemoryStore() *MemoryStore {
 		workloadKinds:                  map[string][]WorkloadKind{},
 		workloadContainers:             map[string]WorkloadContainer{},
 		workloadImageSwitches:          map[string]WorkloadImageSwitch{},
+		workloadImageProblemDismissals: map[string]time.Time{},
 		workloadContainerSecrets:       map[string]map[string]string{},
 		resourceGroupContainers:        map[string]map[string]time.Time{},
 		mcpServers:                     map[string]McpServer{},

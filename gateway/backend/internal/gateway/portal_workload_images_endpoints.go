@@ -6,6 +6,7 @@ package gateway
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"op-ai-gateway/internal/apierror"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
@@ -22,7 +23,11 @@ const (
 	// route, beside the catalog for the same reason: GET is its state, POST
 	// imports now.
 	pathPortalWorkloadImageImports = "/api/portal/workload-image-imports"
-	codeWorkloadImagesFailed       = "workload_image.request_failed"
+	// pathPortalWorkloadImageProblems is the problems list's own route,
+	// beside the catalog for the same reason: GET is the list, POST
+	// …/{key}/retry and …/{key}/dismiss its actions.
+	pathPortalWorkloadImageProblems = "/api/portal/workload-image-problems"
+	codeWorkloadImagesFailed        = "workload_image.request_failed"
 )
 
 // workloadImageErrRows are the catalog's lookup rows; the module guards live
@@ -44,6 +49,11 @@ var workloadImageErrRows = []errRow{
 	{err: portal.ErrReferenceNoStorageServer, status: http.StatusConflict, code: portal.ImageReasonNoStorageServer, msg: "no storage server takes the reference images; mark one as the image storage server"},
 	{err: portal.ErrReferenceStorageImagesUnsupported, status: http.StatusConflict, code: portal.ImageReasonStorageImagesUnsupported, msg: "the image storage server's ServerAgent cannot store images; upgrade it"},
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "importing needs the manage right on an image storage server"},
+	{err: portal.ErrWorkloadImageProblemNotFound, status: http.StatusNotFound, code: "workload_image.problem_not_found", msg: "workload image problem not found"},
+	{err: portal.ErrWorkloadImageProblemNoAction, status: http.StatusConflict, code: "workload_image.problem_action_unavailable", msg: "the problem does not offer this action"},
+	{err: portal.ErrWorkloadImageProblemRetryRefused, status: http.StatusConflict, code: "workload_image.retry_refused", msgFn: func(err error) string {
+		return strings.TrimPrefix(err.Error(), portal.ErrWorkloadImageProblemRetryRefused.Error()+": ")
+	}},
 }
 
 // maxWorkloadImageRolloutBodyBytes bounds a rollout request (32 server ids).
@@ -254,4 +264,52 @@ func (s *Server) handlePortalWorkloadImageImports(w http.ResponseWriter, r *http
 	default:
 		writeMethodNotAllowed(w, "GET, POST")
 	}
+}
+
+// handlePortalWorkloadImageProblems backs GET
+// /api/portal/workload-image-problems: the open problems of the workload
+// images the caller sees, as {data: [...]}.
+func (s *Server) handlePortalWorkloadImageProblems(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWorkloadImageAccess(w, r, http.MethodGet)
+	if !ok {
+		return
+	}
+	list, err := s.Portal.WorkloadImageProblems(r.Context(), token)
+	if err != nil {
+		writeWorkloadImageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": list})
+}
+
+// handlePortalWorkloadImageProblemAction backs POST
+// /api/portal/workload-image-problems/{key}/retry and …/{key}/dismiss (204).
+// The key holds "|" and arrives path-escaped; it is unescaped from the raw
+// path. A retry of an import failure streams the uploads it planned, like
+// "import now".
+func (s *Server) handlePortalWorkloadImageProblemAction(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWorkloadImageAccess(w, r, http.MethodPost)
+	if !ok {
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.EscapedPath(), pathPortalWorkloadImageProblems+"/")
+	escaped, action, found := strings.Cut(rest, "/")
+	key, err := url.PathUnescape(escaped)
+	if !found || err != nil || key == "" || (action != "retry" && action != "dismiss") {
+		http.NotFound(w, r)
+		return
+	}
+	if action == "dismiss" {
+		err = s.Portal.DismissWorkloadImageProblem(r.Context(), token, key)
+	} else {
+		err = s.Portal.RetryWorkloadImageProblem(r.Context(), token, key)
+	}
+	if err != nil {
+		writeWorkloadImageError(w, err)
+		return
+	}
+	if action == "retry" && strings.HasPrefix(key, portal.ProblemKindImportFailed+"|") {
+		s.startManualReferenceImageImport(time.Now().UTC())
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

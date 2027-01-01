@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
@@ -417,5 +418,99 @@ func TestPortalStorageServerWorkloadImagesToggle(t *testing.T) {
 	}
 	if srv, _ := env.srv.Routes.AIServerByID(ctx, env.storageServer); srv.StorageWorkloadImages {
 		t.Fatal("the mark survived the disable")
+	}
+}
+
+// problemActionPortal is the real portal with the problem actions recorded
+// and accepted.
+type problemActionPortal struct {
+	portal.API
+	retried, dismissed []string
+}
+
+func (p *problemActionPortal) RetryWorkloadImageProblem(_ context.Context, _ auth.Token, key string) error {
+	p.retried = append(p.retried, key)
+	return nil
+}
+
+func (p *problemActionPortal) DismissWorkloadImageProblem(_ context.Context, _ auth.Token, key string) error {
+	p.dismissed = append(p.dismissed, key)
+	return nil
+}
+
+func TestPortalWorkloadImageProblemsRoutes(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	const path = "/api/portal/workload-image-problems"
+
+	// No storage server is marked and there are several: the owner of one
+	// sees the problem, which offers no action; a stranger sees nothing.
+	var list struct {
+		Data []portal.WorkloadImageProblemDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, path, nil, http.StatusOK, &list)
+	if len(list.Data) != 1 || list.Data[0].Kind != portal.ProblemKindNoImageStorage || list.Data[0].Code != portal.ImageReasonNoStorageServer ||
+		list.Data[0].Actions == nil || len(list.Data[0].Actions) != 0 || list.Data[0].Remedy == "" {
+		t.Fatalf("problems = %+v", list)
+	}
+	key := list.Data[0].Key
+	if !strings.Contains(key, "|") {
+		t.Fatalf("key = %q", key)
+	}
+	var strangers struct {
+		Data []portal.WorkloadImageProblemDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.stranger, http.MethodGet, path, nil, http.StatusOK, &strangers)
+	if strangers.Data == nil || len(strangers.Data) != 0 {
+		t.Fatalf("stranger problems = %+v", strangers)
+	}
+
+	for _, c := range []struct {
+		method, path string
+		status       int
+		code         string
+	}{
+		{http.MethodPost, path + "/" + url.PathEscape(key) + "/retry", http.StatusConflict, "workload_image.problem_action_unavailable"},
+		{http.MethodPost, path + "/" + url.PathEscape(key) + "/dismiss", http.StatusConflict, "workload_image.problem_action_unavailable"},
+		{http.MethodPost, path + "/" + url.PathEscape("copy_failed|srv_wl|sha256:1|copy.x|sjb_1") + "/retry", http.StatusNotFound, "workload_image.problem_not_found"},
+		{http.MethodGet, path + "/" + url.PathEscape(key) + "/retry", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{http.MethodPost, path, http.StatusMethodNotAllowed, "request.method_not_allowed"},
+	} {
+		rec := doJSON(t, env.srv, env.owner, c.method, c.path, "")
+		if rec.Code != c.status || errorCode(t, rec) != c.code {
+			t.Fatalf("%s %s = %d %s", c.method, c.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, p := range []string{path + "/" + url.PathEscape(key), path + "/" + url.PathEscape(key) + "/other"} {
+		if rec := doJSON(t, env.srv, env.owner, http.MethodPost, p, ""); rec.Code != http.StatusNotFound {
+			t.Fatalf("POST %s = %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// The handler unescapes the key; both actions answer 204.
+	rec := &problemActionPortal{API: env.srv.Portal}
+	env.srv.Portal = rec
+	want := "auto_rollback|srv_wl|sha256:" + strings.Repeat("1", 64) + "|crashed|wis_1"
+	for _, action := range []string{"dismiss", "retry"} {
+		if got := doJSON(t, env.srv, env.owner, http.MethodPost, path+"/"+url.PathEscape(want)+"/"+action, ""); got.Code != http.StatusNoContent {
+			t.Fatalf("%s = %d %s", action, got.Code, got.Body.String())
+		}
+	}
+	if len(rec.dismissed) != 1 || rec.dismissed[0] != want || len(rec.retried) != 1 || rec.retried[0] != want {
+		t.Fatalf("dismissed %v, retried %v; want %q", rec.dismissed, rec.retried, want)
+	}
+	env.srv.Portal = rec.API
+
+	// The route does not shadow an image named problems.
+	if got := doJSON(t, env.srv, env.owner, http.MethodGet, pathPortalWorkloadImages+"/problems", ""); got.Code != http.StatusNotFound ||
+		errorCode(t, got) != "workload_image.not_found" {
+		t.Fatalf("image named problems = %d %s", got.Code, got.Body.String())
+	}
+
+	// The module guards answer first.
+	if err := env.settings.SetSystemSetting(context.Background(), "storage_enabled", "false", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := doJSON(t, env.srv, env.owner, http.MethodGet, path, ""); got.Code != http.StatusConflict || errorCode(t, got) != "storage.module_disabled" {
+		t.Fatalf("GET with the storage module off = %d %s", got.Code, got.Body.String())
 	}
 }

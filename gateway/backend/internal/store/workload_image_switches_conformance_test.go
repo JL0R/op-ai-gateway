@@ -132,3 +132,38 @@ func TestConformanceWorkloadContainerImageAutoUpdate(t *testing.T) {
 		}
 	})
 }
+
+// TestConformanceWorkloadImageProblemDismissals pins the dismissal upsert
+// (a key dismissed again takes the new time) and the map of every
+// dismissal, empty but not nil before any.
+func TestConformanceWorkloadImageProblemDismissals(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		none, err := s.WorkloadImageProblemDismissals(ctx)
+		if err != nil || none == nil || len(none) != 0 {
+			t.Fatalf("before any = %#v, %v; want the empty map", none, err)
+		}
+		a := "auto_rollback|srv_a|sha256:1|crashed|wis_1"
+		b := "drift_reset|srv_a|sha256:1"
+		if err := s.DismissWorkloadImageProblem(ctx, a, "usr_a", t0); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DismissWorkloadImageProblem(ctx, b, "usr_b", t0.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DismissWorkloadImageProblem(ctx, a, "usr_c", t0.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.WorkloadImageProblemDismissals(ctx)
+		want := map[string]time.Time{a: t0.Add(2 * time.Minute), b: t0.Add(time.Minute)}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("dismissals = %v, %v; want %v", got, err, want)
+		}
+		// The map is the caller's: changing it changes nothing stored.
+		delete(got, a)
+		if again, err := s.WorkloadImageProblemDismissals(ctx); err != nil || len(again) != 2 {
+			t.Fatalf("after changing the returned map = %v, %v", again, err)
+		}
+	})
+}

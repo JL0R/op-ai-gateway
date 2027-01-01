@@ -88,6 +88,9 @@ type imageDesire struct {
 	versions map[string][]*workloadImageVersion
 	read     bool
 	refs     map[string]map[string]bool
+	// resets are the self-heal reset points (driftResetKey), read once.
+	resets     map[string]time.Time
+	resetsRead bool
 }
 
 func (s *Service) newImageDesire() *imageDesire {
@@ -130,6 +133,32 @@ func (d *imageDesire) set(ctx context.Context, serverID string) (map[string]bool
 	}
 	d.refs[serverID] = refs
 	return refs, nil
+}
+
+// healReset is the reset point of the self-heal bound of the version digest
+// on serverID: the time an operator retried it after its retries were
+// exhausted (RetryWorkloadImageProblem), zero for none. The bound counts only
+// the self-heal copies created at or after it. It is persisted with the
+// problem dismissals, under driftResetKey, so a restart keeps it.
+func (d *imageDesire) healReset(ctx context.Context, serverID, digest string) (time.Time, error) {
+	if !d.resetsRead {
+		all, err := d.s.routes.WorkloadImageProblemDismissals(ctx)
+		if err != nil {
+			return time.Time{}, err
+		}
+		d.resets, d.resetsRead = all, true
+	}
+	return d.resets[driftResetKey(serverID, digest)], nil
+}
+
+// driftResetKeyPrefix prefixes the keys of the self-heal reset points among
+// the problem dismissals; no problem kind starts so.
+const driftResetKeyPrefix = "drift_reset|"
+
+// driftResetKey is the dismissals key of the self-heal reset point of the
+// version digest on serverID.
+func driftResetKey(serverID, digest string) string {
+	return driftResetKeyPrefix + serverID + "|" + digest
 }
 
 // --- drift ------------------------------------------------------------------------
@@ -221,15 +250,15 @@ const imageEntryMissing = "missing"
 // driftedImageState is the state at now of the version digest whose copy j
 // drifted: missing, or failed with image.drift_retries_exhausted once jobs
 // (the server's copy history) hold imageSelfHealLimit self-heal copies of
-// it created in the window.
-func driftedImageState(j routing.StorageJob, jobs []routing.StorageJob, digest string, now time.Time) WorkloadImageServerState {
+// it created in the window, at or after reset (the bound's reset point).
+func driftedImageState(j routing.StorageJob, jobs []routing.StorageJob, digest string, now, reset time.Time) WorkloadImageServerState {
 	st := WorkloadImageServerState{
 		State: WorkloadImageStateMissing, JobID: j.ID, SourceServerID: j.SourceServerID, BytesTotal: j.BytesTotal, Since: j.CreatedAt,
 	}
 	if j.FinishedAt != nil {
 		st.Since = *j.FinishedAt
 	}
-	if selfHealAttempts(jobs, digest, now) >= imageSelfHealLimit {
+	if selfHealAttempts(jobs, digest, now, reset) >= imageSelfHealLimit {
 		st.State, st.Code = WorkloadImageStateFailed, CodeImageDriftExhausted
 	}
 	return st
@@ -239,12 +268,20 @@ func driftedImageState(j routing.StorageJob, jobs []routing.StorageJob, digest s
 // state of each version v's sample reports missing that the gateway wants
 // there and that no copy in jobs sent except cancelled ones (seen lists the
 // versions another copy sent), once imageSelfHealLimit self-heal copies of
-// it were created in the window before now. Its job is the newest of those
+// it were created in the window before now (and at or after the bound's
+// reset point, imageDesire.healReset). Its job is the newest of those
 // copies. Below the bound such a version has no state: a switch still
 // queues its first copy, and the self-heal judges it (driftTargets).
 func addExhaustedUncopied(ctx context.Context, desire *imageDesire, v imageServerView, jobs []routing.StorageJob, seen map[string]bool, now time.Time, out map[imageServerKey]WorkloadImageServerState) error {
 	for digest, e := range v.entries {
-		if seen[digest] || e.State != imageEntryMissing || selfHealAttempts(jobs, digest, now) < imageSelfHealLimit {
+		if seen[digest] || e.State != imageEntryMissing {
+			continue
+		}
+		reset, err := desire.healReset(ctx, v.serverID, digest)
+		if err != nil {
+			return err
+		}
+		if selfHealAttempts(jobs, digest, now, reset) < imageSelfHealLimit {
 			continue
 		}
 		refs, err := desire.set(ctx, v.serverID)
@@ -269,18 +306,19 @@ func addExhaustedUncopied(ctx context.Context, desire *imageDesire, v imageServe
 }
 
 // selfHealAttempts counts the self-heal copies of the version digest among
-// jobs created in the imageSelfHealWindow before now, whatever their state.
-func selfHealAttempts(jobs []routing.StorageJob, digest string, now time.Time) int {
-	n, _ := selfHealHistory(jobs, digest, now)
+// jobs created in the imageSelfHealWindow before now and not before reset
+// (the bound's reset point, zero for none), whatever their state.
+func selfHealAttempts(jobs []routing.StorageJob, digest string, now, reset time.Time) int {
+	n, _ := selfHealHistory(jobs, digest, now, reset)
 	return n
 }
 
 // selfHealHistory is selfHealAttempts and, when there is one, the newest of
 // those copies (jobs are newest first).
-func selfHealHistory(jobs []routing.StorageJob, digest string, now time.Time) (n int, newest *routing.StorageJob) {
+func selfHealHistory(jobs []routing.StorageJob, digest string, now, reset time.Time) (n int, newest *routing.StorageJob) {
 	from := now.Add(-imageSelfHealWindow)
 	for i, j := range jobs {
-		if !j.CreatedAt.After(from) || j.CreatedAt.After(now) {
+		if !j.CreatedAt.After(from) || j.CreatedAt.After(now) || j.CreatedAt.Before(reset) {
 			continue
 		}
 		if _, d, ok := imageCopyVersion(j); ok && d == digest && imageCopyReason(j) == ImageCopyReasonSelfHeal {
@@ -295,10 +333,10 @@ func selfHealHistory(jobs []routing.StorageJob, digest string, now time.Time) (n
 
 // selfHealBackingOff reports whether the next self-heal copy of the version
 // digest must still wait at now (selfHealBackoff): a self-heal copy of it
-// was created in the window and ended (else was created) less than the
-// backoff of the attempts so far before now.
-func selfHealBackingOff(jobs []routing.StorageJob, digest string, now time.Time) bool {
-	n, newest := selfHealHistory(jobs, digest, now)
+// was created in the window, not before reset, and ended (else was created)
+// less than the backoff of the attempts so far before now.
+func selfHealBackingOff(jobs []routing.StorageJob, digest string, now, reset time.Time) bool {
+	n, newest := selfHealHistory(jobs, digest, now, reset)
 	if n == 0 {
 		return false
 	}
@@ -327,7 +365,9 @@ type driftTarget struct {
 //     cancelled copies), gets a self-heal copy queued as the image-rollout
 //     system, while fewer than imageSelfHealLimit self-heal copies of it
 //     were created in the imageSelfHealWindow before now and the backoff
-//     since the newest has passed (selfHealBackingOff);
+//     since the newest has passed (selfHealBackingOff); copies created
+//     before the bound's reset point (an operator's retry,
+//     imageDesire.healReset) do not count;
 //   - beyond that bound its state is failed with
 //     image.drift_retries_exhausted, logged once, and nothing is queued;
 //   - a version with a copy on its way, ready, or failed with the agent's
@@ -433,7 +473,11 @@ func (s *Service) driftTargets(ctx context.Context, serverID string, desire *ima
 		default:
 			continue
 		}
-		if selfHealBackingOff(jobs, digest, now) {
+		reset, err := desire.healReset(ctx, serverID, digest)
+		if err != nil {
+			return nil, err
+		}
+		if selfHealBackingOff(jobs, digest, now, reset) {
 			continue
 		}
 		t := imageCopyTarget{name: name, version: imageVersionLabel(versions, ref), digest: digest, serverID: serverID}
@@ -624,7 +668,11 @@ func (s *Service) endStalledCopy(ctx context.Context, j routing.StorageJob, now 
 		if err != nil {
 			return nil, err
 		}
-		bounded = selfHealAttempts(history, digest, now) >= imageSelfHealLimit
+		reset, err := s.newImageDesire().healReset(ctx, j.TargetServerID, digest)
+		if err != nil {
+			return nil, err
+		}
+		bounded = selfHealAttempts(history, digest, now, reset) >= imageSelfHealLimit
 	}
 	err := s.endStorageJob(ctx, j, state, CodeImageCopyStalled, msgImageCopyStalled)
 	if errors.Is(err, routing.ErrStorageJobFinished) {

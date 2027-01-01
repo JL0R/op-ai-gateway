@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"op-ai-gateway/internal/routing"
+	"time"
 )
 
 const workloadImageSwitchColumns = `id, container_id, server_id, image_name, from_image, to_image, mode, state,
@@ -97,4 +98,40 @@ func scanWorkloadImageSwitch(row rowScanner) (routing.WorkloadImageSwitch, error
 		sw.AppliedAt = &t
 	}
 	return sw, nil
+}
+
+// DismissWorkloadImageProblem upserts the dismissal of key: a key dismissed
+// again gets the new dismisser and time.
+func (s *SQLStore) DismissWorkloadImageProblem(ctx context.Context, key, by string, at time.Time) error {
+	if _, err := s.exec(ctx, `insert into workload_image_problem_dismissals (problem_key, dismissed_by, dismissed_at)
+		values (?, ?, ?)
+		on conflict (problem_key) do update set dismissed_by = excluded.dismissed_by, dismissed_at = excluded.dismissed_at`,
+		key, by, at); err != nil {
+		return fmt.Errorf("dismiss workload image problem: %w", err)
+	}
+	return nil
+}
+
+// WorkloadImageProblemDismissals returns every dismissed key with its time.
+func (s *SQLStore) WorkloadImageProblemDismissals(ctx context.Context) (map[string]time.Time, error) {
+	rows, err := s.query(ctx, `select problem_key, dismissed_at from workload_image_problem_dismissals`)
+	if err != nil {
+		return nil, fmt.Errorf("list workload image problem dismissals: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var (
+			key string
+			at  time.Time
+		)
+		if err := rows.Scan(&key, &at); err != nil {
+			return nil, fmt.Errorf("scan workload image problem dismissal: %w", err)
+		}
+		out[key] = at.UTC()
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list workload image problem dismissals: %w", err)
+	}
+	return out, nil
 }

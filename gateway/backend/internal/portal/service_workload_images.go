@@ -27,8 +27,9 @@ var ErrWorkloadImageNotFound = errors.New("workload_image.not_found")
 
 // WorkloadImageDTO is one image of the catalog list: its latest version
 // (empty while none is ready), how many versions it has, the platforms of
-// the latest version and how many of the definitions the caller manages run
-// one of its versions.
+// the latest version, how many of the definitions the caller manages run
+// one of its versions and how many open problems of it the caller sees
+// (WorkloadImageProblems; info rows do not count).
 type WorkloadImageDTO struct {
 	Name          string `json:"name"`
 	LatestVersion string `json:"latest_version"`
@@ -38,6 +39,7 @@ type WorkloadImageDTO struct {
 	Versions          int      `json:"versions"`
 	Platforms         []string `json:"platforms"`
 	InUse             int      `json:"in_use"`
+	Problems          int      `json:"problems"`
 }
 
 // WorkloadImageDetailDTO is one image with its versions, newest first.
@@ -185,7 +187,8 @@ func (s *Service) requireWorkloadImageModules(ctx context.Context) error {
 }
 
 // WorkloadImages lists the images of the storage servers the caller may read
-// (authorizeStorageCatalog), ordered by name.
+// (authorizeStorageCatalog), ordered by name, each with the count of its
+// open problems the caller sees.
 func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]WorkloadImageDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return nil, err
@@ -196,9 +199,22 @@ func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]W
 	}
 	names := slices.Sorted(maps.Keys(cat.images))
 	out := make([]WorkloadImageDTO, 0, len(names))
+	if len(names) == 0 {
+		return out, nil
+	}
+	problems, err := s.openImageProblems(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	for _, p := range problems {
+		if p.Severity == ProblemSeverityProblem {
+			counts[p.Image]++
+		}
+	}
 	for _, name := range names {
 		versions := cat.images[name]
-		dto := WorkloadImageDTO{Name: name, Versions: len(versions), Platforms: []string{}}
+		dto := WorkloadImageDTO{Name: name, Versions: len(versions), Platforms: []string{}, Problems: counts[name]}
 		if latest := latestImageVersion(versions); latest != nil {
 			dto.LatestVersion = latest.head.Version
 			if latest.hasMeta {

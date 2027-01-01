@@ -6,7 +6,9 @@ package routing
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
+	"time"
 )
 
 // --- WorkloadImageSwitchStore: image switches of a definition (migration 173) ---
@@ -92,4 +94,21 @@ func workloadImageSwitchNewer(a, b WorkloadImageSwitch) bool {
 		return a.CreatedAt.After(b.CreatedAt)
 	}
 	return a.ID > b.ID
+}
+
+// --- workload image problem dismissals (migration 176) ---
+
+// DismissWorkloadImageProblem upserts the dismissal, like the SQL store.
+func (m *MemoryStore) DismissWorkloadImageProblem(_ context.Context, key, _ string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.workloadImageProblemDismissals[key] = at
+	return nil
+}
+
+// WorkloadImageProblemDismissals returns a copy of the dismissals.
+func (m *MemoryStore) WorkloadImageProblemDismissals(_ context.Context) (map[string]time.Time, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return maps.Clone(m.workloadImageProblemDismissals), nil
 }

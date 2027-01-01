@@ -368,6 +368,9 @@ type API interface {
 	WorkloadImageImports(context.Context, auth.Token) (WorkloadImageImportsDTO, error)
 	RequestReferenceImageImport(context.Context, auth.Token) error
 	SetStorageServerWorkloadImages(context.Context, auth.Token, string, bool) error
+	WorkloadImageProblems(context.Context, auth.Token) ([]WorkloadImageProblemDTO, error)
+	RetryWorkloadImageProblem(context.Context, auth.Token, string) error
+	DismissWorkloadImageProblem(context.Context, auth.Token, string) error
 	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
 	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
 	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)

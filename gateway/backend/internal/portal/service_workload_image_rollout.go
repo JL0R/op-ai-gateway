@@ -1146,7 +1146,8 @@ func (s *Service) imageServerStates(ctx context.Context) (map[imageServerKey]Wor
 //
 // Missing is failed with image.drift_retries_exhausted once
 // imageSelfHealLimit self-heal copies of the version onto the server were
-// created in the imageSelfHealWindow before now (selfHealAttempts). So is
+// created in the imageSelfHealWindow before now, at or after the bound's
+// reset point (selfHealAttempts, imageDesire.healReset). So is
 // a version the agent reports missing whose only copies are cancelled,
 // once they reach that bound (addExhaustedUncopied); below it such a
 // version has no state.
@@ -1193,7 +1194,11 @@ func (s *Service) addImageServerStatesFrom(ctx context.Context, v imageServerVie
 			return err
 		}
 		if drifted {
-			out[key] = driftedImageState(j, jobs, digest, now)
+			reset, err := desire.healReset(ctx, v.serverID, digest)
+			if err != nil {
+				return err
+			}
+			out[key] = driftedImageState(j, jobs, digest, now, reset)
 			continue
 		}
 		if st, ok := s.imageJobState(j, v.entries[digest], now, v); ok {

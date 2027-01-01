@@ -67,4 +67,11 @@ type WorkloadImageSwitchStore interface {
 	// OpenWorkloadImageSwitches lists the queued and waiting_idle switches,
 	// oldest first; never nil.
 	OpenWorkloadImageSwitches(ctx context.Context) ([]WorkloadImageSwitch, error)
+	// DismissWorkloadImageProblem records that by dismissed the workload
+	// image problem key at at (migration 176); dismissing a key again
+	// replaces who and when.
+	DismissWorkloadImageProblem(ctx context.Context, key, by string, at time.Time) error
+	// WorkloadImageProblemDismissals is every dismissed problem key with
+	// when it was dismissed; never nil.
+	WorkloadImageProblemDismissals(ctx context.Context) (map[string]time.Time, error)
 }

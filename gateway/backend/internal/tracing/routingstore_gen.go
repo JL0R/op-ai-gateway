@@ -1180,6 +1180,18 @@ func (_d *RoutingStoreWithTracing) DeleteWorkloadContainer(ctx context.Context, 
 	return _d.Store.DeleteWorkloadContainer(ctx, id)
 }
 
+func (_d *RoutingStoreWithTracing) DismissWorkloadImageProblem(ctx context.Context, key string, by string, at time.Time) (err error) {
+	ctx, span := Start(ctx, "routing.Store.DismissWorkloadImageProblem")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.DismissWorkloadImageProblem(ctx, key, by, at)
+}
+
 func (_d *RoutingStoreWithTracing) EndClusterMemberRun(ctx context.Context, headSpecID string, position int, startedAt time.Time) (ended bool, err error) {
 	ctx, span := Start(ctx, "routing.Store.EndClusterMemberRun")
 	defer span.End()
@@ -4754,6 +4766,18 @@ func (_d *RoutingStoreWithTracing) WorkloadEnergyDaily(ctx context.Context, cont
 		}
 	}()
 	return _d.Store.WorkloadEnergyDaily(ctx, containerID, from, to)
+}
+
+func (_d *RoutingStoreWithTracing) WorkloadImageProblemDismissals(ctx context.Context) (m1 map[string]time.Time, err error) {
+	ctx, span := Start(ctx, "routing.Store.WorkloadImageProblemDismissals")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.WorkloadImageProblemDismissals(ctx)
 }
 
 func (_d *RoutingStoreWithTracing) WorkloadImageSwitch(ctx context.Context, id string) (w1 _sourceRouting.WorkloadImageSwitch, err error) {

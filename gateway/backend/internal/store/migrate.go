@@ -208,6 +208,7 @@ var migrations = []migration{
 	{version: 173, name: "workload_image_switches", up: migration173Up},
 	{version: 174, name: "workload_containers_image_auto_update", up: migration174Up},
 	{version: 175, name: "ai_servers_storage_workload_images", up: migration175Up},
+	{version: 176, name: "workload_image_problem_dismissals", up: migration176Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7262,4 +7263,20 @@ func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // on both drivers. addColumnIfMissing keeps the migration re-runnable.
 func migration175Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "storage_workload_images integer not null default 0")
+}
+
+// migration176Up creates workload_image_problem_dismissals: one row per
+// dismissed workload image problem, keyed by the problem's key (which names
+// the job or switch it comes from, so a recurrence has a new key), with who
+// dismissed it and when. The drift self-heal keeps its reset points here too,
+// under keys of their own prefix. The statement is idempotent.
+func migration176Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if _, err := tx.ExecContext(ctx, `create table if not exists workload_image_problem_dismissals (
+			problem_key text primary key,
+			dismissed_by text not null default '',
+			dismissed_at `+dl.timestampType()+` not null
+		)`); err != nil {
+		return fmt.Errorf("migration 176: %w", err)
+	}
+	return nil
 }

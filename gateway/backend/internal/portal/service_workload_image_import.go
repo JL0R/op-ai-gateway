@@ -210,7 +210,8 @@ type referenceImportJob struct {
 }
 
 // referenceImportState is the bookkeeping of one key: the failures in a
-// row, the last one's code and when the next attempt is due, and whether
+// row, the last one's code, upload job ("" when none was started) and time,
+// when the next attempt is due, and whether
 // the gateway imported the version there before (the ledger: retention may
 // remove an older build right after its ingest, and the poller must not
 // bring it back minute after minute, nor after a restart: the ledger of a
@@ -218,6 +219,8 @@ type referenceImportJob struct {
 type referenceImportState struct {
 	failures int
 	code     string
+	jobID    string
+	failedAt time.Time
 	retryAt  time.Time
 	imported bool
 }
@@ -233,9 +236,11 @@ type referenceImportRuntime struct {
 	// manifest is the build manifest the last plan was given.
 	manifest *ReferenceImageManifest
 	// manifestError is the code of a build manifest that could not be read
-	// since (cleared by the next plan of a valid one).
-	manifestError string
-	states        map[referenceImportKey]*referenceImportState
+	// since (cleared by the next plan of a valid one), and manifestErrorAt
+	// when it was first noted.
+	manifestError   string
+	manifestErrorAt time.Time
+	states          map[referenceImportKey]*referenceImportState
 	// seeded are the servers whose ledger was seeded from their jobs.
 	seeded map[string]bool
 	// jobs are the uploads the plans started that have not settled yet.
@@ -258,14 +263,16 @@ func (rt *referenceImportRuntime) state(key referenceImportKey) *referenceImport
 	return st
 }
 
-// backoff records a failure of key at now with code and returns when the
-// next attempt is due: the first wait after one failure, doubled after each
-// further one, at most the last wait.
-func (rt *referenceImportRuntime) backoff(key referenceImportKey, code string, now time.Time) time.Time {
+// backoff records a failure of key at now with code (of the upload jobID,
+// "" for one that was never started) and returns when the next attempt is
+// due: the first wait after one failure, doubled after each further one, at
+// most the last wait.
+func (rt *referenceImportRuntime) backoff(key referenceImportKey, code, jobID string, now time.Time) time.Time {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	st := rt.state(key)
 	st.failures++
+	st.jobID, st.failedAt = jobID, now
 	wait := referenceImportMaxWait
 	if st.failures <= 7 {
 		wait = min(referenceImportFirstWait<<(st.failures-1), referenceImportMaxWait)
@@ -462,9 +469,18 @@ func (s *Service) SetStorageServerWorkloadImages(ctx context.Context, principal 
 // decode the build manifest: the view shows
 // workload_image.reference_build_invalid until a valid one is planned.
 func (s *Service) NoteReferenceManifestInvalid() {
-	s.refImports.mu.Lock()
-	defer s.refImports.mu.Unlock()
-	s.refImports.manifestError = ErrReferenceManifestInvalid.Error()
+	s.refImports.noteManifestError(ErrReferenceManifestInvalid.Error(), s.clock().UTC())
+}
+
+// noteManifestError records the build manifest's code at now; the time is
+// kept from the first note until a valid manifest clears the code.
+func (rt *referenceImportRuntime) noteManifestError(code string, now time.Time) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.manifestError == "" {
+		rt.manifestErrorAt = now
+	}
+	rt.manifestError = code
 }
 
 // PlanReferenceImageImports is the automatic import of the build m at now
@@ -498,9 +514,7 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 	rt := &s.refImports
 	ref, err := parseReferenceBuild(m)
 	if err != nil {
-		rt.mu.Lock()
-		rt.manifestError = err.Error()
-		rt.mu.Unlock()
+		rt.noteManifestError(err.Error(), now)
 		return nil, err
 	}
 	rt.planMu.Lock()
@@ -508,7 +522,7 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 	kept := m
 	kept.Images = slices.Clone(m.Images)
 	rt.mu.Lock()
-	rt.manifest, rt.manifestError = &kept, ""
+	rt.manifest, rt.manifestError, rt.manifestErrorAt = &kept, "", time.Time{}
 	rt.mu.Unlock()
 	s.recoverReferenceImports(ctx)
 	if err := s.settleReferenceImports(ctx, now); err != nil {
@@ -689,7 +703,7 @@ func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer,
 		return ReferenceImageImport{}, false, nil
 	case err != nil:
 		code := referenceImportErrCode(err)
-		retryAt := rt.backoff(key, code, now)
+		retryAt := rt.backoff(key, code, "", now)
 		slog.Warn("workload image import: the upload could not be started", "image", img.Name, "version", version,
 			"server_id", srv.ID, "code", code, "retry_at", retryAt)
 		return ReferenceImageImport{}, false, nil
@@ -790,7 +804,7 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 				code = StorageErrJobCancelled
 			}
 		}
-		retryAt := rt.backoff(j.key, code, now)
+		retryAt := rt.backoff(j.key, code, id, now)
 		slog.Warn("workload image import: the upload failed", "image", j.key.name, "version", j.version, "server_id", j.key.serverID,
 			"job_id", id, "code", code, "retry_at", retryAt)
 	}
@@ -813,7 +827,7 @@ func (s *Service) NoteReferenceImageImport(ctx context.Context, jobID string, er
 	if !ok {
 		return
 	}
-	retryAt := s.refImports.backoff(j.key, ReferenceImportStreamFailed, now)
+	retryAt := s.refImports.backoff(j.key, ReferenceImportStreamFailed, jobID, now)
 	if cerr := s.CancelStorageJob(ctx, imageRolloutPrincipal, jobID); cerr != nil && !errors.Is(cerr, routing.ErrStorageJobFinished) {
 		slog.Warn("workload image import: cancelling the upload of a failed stream failed", "image", j.key.name, "version", j.version,
 			"server_id", j.key.serverID, "job_id", jobID, "err", cerr)
