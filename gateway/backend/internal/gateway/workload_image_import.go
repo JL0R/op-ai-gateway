@@ -82,7 +82,7 @@ type referenceImagePoller struct {
 // its mtime changed since the last read, and with force (a manual import);
 // otherwise the one read before. ok is false while there is none (or the
 // file at its mtime could not be read).
-func (p *referenceImagePoller) current(dir string, force bool) (m portal.ReferenceImageManifest, ok bool, err error) {
+func (p *referenceImagePoller) current(ctx context.Context, dir string, force bool) (m portal.ReferenceImageManifest, ok bool, err error) {
 	fi, err := os.Stat(filepath.Join(dir, referenceImagesDir, referenceManifestName))
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -96,13 +96,15 @@ func (p *referenceImagePoller) current(dir string, force bool) (m portal.Referen
 	if p.loaded && !force && fi.ModTime().Equal(p.modTime) {
 		return p.manifest, !p.bad, nil
 	}
-	m, mtime, err := loadReferenceImageManifest(dir)
+	m, mtime, err := loadReferenceImageManifest(ctx, dir)
 	if err != nil {
 		p.loaded, p.bad, p.modTime = true, true, fi.ModTime()
 		return portal.ReferenceImageManifest{}, false, err
 	}
 	p.loaded, p.bad, p.modTime, p.manifest = true, false, mtime, m
-	portal.LogImageStep(context.Background(), slog.LevelInfo, "import: build manifest read", portal.ImageLogFields{})
+	portal.LogImageStep(ctx, slog.LevelInfo, "import: build manifest read", portal.ImageLogFields{
+		Actor: portal.ImageActorSystem, Build: m.GitRevision + "@" + m.BuiltAt,
+	})
 	return m, true, nil
 }
 
@@ -146,7 +148,7 @@ func (p *referenceImagePoller) invalidate() {
 // directory is a safe name gets the size of its layout's tar (tarLayout) as
 // TarSize; an entry whose layout cannot be read keeps 0, which the portal
 // does not import.
-func loadReferenceImageManifest(dir string) (portal.ReferenceImageManifest, time.Time, error) {
+func loadReferenceImageManifest(ctx context.Context, dir string) (portal.ReferenceImageManifest, time.Time, error) {
 	f, err := os.Open(filepath.Join(dir, referenceImagesDir, referenceManifestName))
 	if err != nil {
 		return portal.ReferenceImageManifest{}, time.Time{}, err
@@ -178,7 +180,9 @@ func loadReferenceImageManifest(dir string) (portal.ReferenceImageManifest, time
 		}
 		files, err := layoutFiles(filepath.Join(dir, referenceImagesDir, img.Dir))
 		if err != nil {
-			portal.LogImageStep(context.Background(), slog.LevelWarn, "import: an image layout cannot be read", portal.ImageLogFields{Image: img.Name, Code: "layout_unreadable"})
+			portal.LogImageStep(ctx, slog.LevelWarn, "import: an image layout cannot be read", portal.ImageLogFields{
+				Actor: portal.ImageActorSystem, Image: img.Name, Code: "layout_unreadable",
+			})
 			continue
 		}
 		img.TarSize = layoutTarSize(files)
@@ -377,10 +381,10 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	if s.Portal == nil || s.agentBinaryDir == "" {
 		return
 	}
-	m, ok, err := s.refImages.current(s.agentBinaryDir, force)
+	m, ok, err := s.refImages.current(ctx, s.agentBinaryDir, force)
 	if err != nil {
 		s.Portal.NoteReferenceManifestInvalid(s.refImages.badModTime())
-		portal.LogImageStep(ctx, slog.LevelWarn, "import: the build manifest cannot be read", portal.ImageLogFields{Code: portal.ErrReferenceManifestInvalid.Error()})
+		portal.LogImageStep(ctx, slog.LevelWarn, "import: the build manifest cannot be read", portal.ImageLogFields{Actor: portal.ImageActorSystem, Code: portal.ErrReferenceManifestInvalid.Error()})
 		return
 	}
 	if !ok {
@@ -388,7 +392,7 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	}
 	imports, err := s.Portal.PlanReferenceImageImports(ctx, m, now)
 	if err != nil {
-		portal.LogImageStep(ctx, slog.LevelWarn, "import: planning failed", portal.ImageLogFields{Code: "planning_failed"})
+		portal.LogImageStep(ctx, slog.LevelWarn, "import: planning failed", portal.ImageLogFields{Actor: portal.ImageActorSystem, Code: "planning_failed"})
 		return
 	}
 	for _, imp := range imports {

@@ -79,7 +79,9 @@ func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 			return
 		}
 		if err := s.tracedRolloutPass(ctx, p.name, now, p.run); err != nil {
-			portal.LogImageStep(ctx, slog.LevelWarn, "rollout pass failed", portal.ImageLogFields{Code: p.name})
+			portal.LogImageStep(ctx, slog.LevelWarn, "rollout pass failed: "+p.name, portal.ImageLogFields{
+				Actor: portal.ImageActorSystem, Code: portal.ImageErrCode(err),
+			})
 		}
 	}
 }
@@ -87,7 +89,10 @@ func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 // tracedRolloutPass runs one pass under its own span, named after the pass
 // (gateway.WorkloadImageRollout.<name>), so every pass, the reference import
 // that is no portal.API method included, has one span whose children are the
-// spans of the portal calls it makes. A failed pass is recorded on it.
+// spans of the portal calls it makes. It is kept on all eight passes, not
+// only the import: the seven portal passes also have a decorator span
+// (portal.Service.<Method>), which nests under this one, so a pass is one
+// trace root. A failed pass is recorded on it.
 func (s *Server) tracedRolloutPass(ctx context.Context, name string, now time.Time, run func(context.Context, time.Time) error) error {
 	ctx, span := tracing.Start(ctx, "gateway.WorkloadImageRollout."+name)
 	defer span.End()

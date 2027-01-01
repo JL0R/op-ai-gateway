@@ -404,7 +404,10 @@ func (s *Service) HealWorkloadImageDrift(ctx context.Context, now time.Time) err
 		}
 		targets, err := s.driftTargets(ctx, srv.ID, desire, now, exhausted)
 		if err != nil {
-			logImageStep(ctx, slog.LevelWarn, "judging drift failed", imageLogFields{Server: srv.ID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "judging drift failed", imageLogFields{
+				Actor:  imageActorSystem,
+				Server: srv.ID, Code: imageErrCode(err),
+			})
 			failedServers[srv.ID] = true
 			errs = append(errs, err)
 			continue
@@ -414,17 +417,20 @@ func (s *Service) HealWorkloadImageDrift(ctx context.Context, now time.Time) err
 			switch {
 			case err != nil:
 				logImageStep(ctx, slog.LevelWarn, "queueing a self-heal copy failed", imageLogFields{
-					Image: t.name, Version: t.version, Server: t.serverID, Code: imageErrCode(err),
+					Actor: imageActorSystem,
+					Image: t.name, Version: t.version, Digest: t.digest, Server: t.serverID, Code: imageErrCode(err),
 				})
 				errs = append(errs, err)
 			case job != nil:
 				logImageStep(ctx, slog.LevelInfo, "missing on the server, copying it again", imageLogFields{
-					Image: t.name, Version: t.version, Server: t.serverID, Job: job.ID, State: WorkloadImageStateMissing,
+					Actor: imageActorSystem,
+					Image: t.name, Version: t.version, Digest: t.digest, Server: t.serverID, Job: job.ID, State: WorkloadImageStateMissing,
 				})
 				created = append(created, *job)
 			default:
 				logImageStep(ctx, slog.LevelDebug, "missing on the server, not copied", imageLogFields{
-					Image: t.name, Version: t.version, Server: t.serverID, Code: code,
+					Actor: imageActorSystem,
+					Image: t.name, Version: t.version, Digest: t.digest, Server: t.serverID, Code: code,
 				})
 			}
 		}
@@ -514,7 +520,8 @@ func (s *Service) noteDriftExhausted(ctx context.Context, exhausted map[imageSer
 		}
 		s.imageHealth.exhausted[key] = true
 		logImageStep(ctx, slog.LevelWarn, "still missing after the self-heal copies", imageLogFields{
-			Image: exhausted[key], Version: key.IndexDigest, Server: key.ServerID, State: WorkloadImageStateFailed, Code: CodeImageDriftExhausted,
+			Actor: imageActorSystem,
+			Image: exhausted[key], Digest: key.IndexDigest, Server: key.ServerID, State: WorkloadImageStateFailed, Code: CodeImageDriftExhausted,
 		})
 	}
 }
@@ -617,7 +624,10 @@ func (s *Service) DetectWorkloadImageStalls(ctx context.Context, now time.Time) 
 		}
 		jobs, err := s.routes.StorageJobsByTargetKind(ctx, srv.ID, routing.StorageJobCopy, true, 0)
 		if err != nil {
-			logImageStep(ctx, slog.LevelWarn, "reading copies for the stall detection failed", imageLogFields{Server: srv.ID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "reading copies for the stall detection failed", imageLogFields{
+				Actor:  imageActorSystem,
+				Server: srv.ID, Code: imageErrCode(err),
+			})
 			unread[srv.ID] = true
 			errs = append(errs, err)
 			continue
@@ -642,7 +652,10 @@ func (s *Service) DetectWorkloadImageStalls(ctx context.Context, now time.Time) 
 		job, err := s.endStalledCopy(ctx, j, now, inputs)
 		switch {
 		case err != nil:
-			logImageStep(ctx, slog.LevelWarn, "ending a stalled copy failed", imageLogFields{Job: j.ID, Server: j.TargetServerID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "ending a stalled copy failed", imageLogFields{
+				Actor: imageActorSystem,
+				Job:   j.ID, Server: j.TargetServerID, Code: imageErrCode(err),
+			})
 			errs = append(errs, err)
 		case job != nil:
 			created = append(created, *job)
@@ -688,33 +701,46 @@ func (s *Service) endStalledCopy(ctx context.Context, j routing.StorageJob, now 
 	s.imageHealth.mu.Lock()
 	delete(s.imageHealth.marks, j.ID)
 	s.imageHealth.mu.Unlock()
-	logStall := func(retryJob, refused string) {
-		logImageStep(ctx, slog.LevelWarn, "copy stalled", imageLogFields{
-			Image: name, Version: snap.Version, Server: j.TargetServerID, Job: j.ID, State: state, Code: CodeImageCopyStalled,
-		})
+	// logStall logs the stall with what became of it: outcome "retried" with
+	// the retry job as Job, "refused" with the refusal code, "exhausted" (the
+	// self-heal bound is reached) or "failed" (a retry stalled, or the retry
+	// could not be queued). The stalled job is Job on every line but the
+	// retried one, whose stalled job the retry's snapshot links.
+	logStall := func(outcome, retryJob, refusal string) {
+		f := imageLogFields{
+			Actor: imageActorSystem, Image: name, Version: snap.Version, Digest: digest, Server: j.TargetServerID,
+			Job: j.ID, State: state, Code: CodeImageCopyStalled, Outcome: outcome,
+		}
+		if retryJob != "" {
+			f.Job = retryJob
+		}
+		if refusal != "" {
+			f.Code = refusal
+		}
+		logImageStep(ctx, slog.LevelWarn, "copy stalled", f)
 	}
 	switch {
 	case isRetry:
-		logStall("", "")
+		logStall("failed", "", "")
 		return nil, nil
 	case bounded:
-		logStall("", CodeImageDriftExhausted)
+		logStall("exhausted", "", CodeImageDriftExhausted)
 		return nil, nil
 	}
 	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{{ID: j.TargetServerID}})
 	if err != nil {
-		logStall("", CopyResultFailed)
+		logStall("failed", "", "")
 		return nil, err
 	}
 	t := imageCopyTarget{name: name, version: snap.Version, digest: digest, serverID: j.TargetServerID, retryOf: j.ID}
 	job, code, err := s.autoImageCopy(ctx, t, states[imageServerKey{IndexDigest: digest, ServerID: j.TargetServerID}], inputs, snap.Reason)
 	switch {
 	case err != nil:
-		logStall("", CopyResultFailed)
+		logStall("failed", "", "")
 	case job != nil:
-		logStall(job.ID, "")
+		logStall("retried", job.ID, "")
 	default:
-		logStall("", code)
+		logStall("refused", "", code)
 	}
 	return job, err
 }

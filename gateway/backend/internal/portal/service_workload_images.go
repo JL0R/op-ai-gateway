@@ -491,18 +491,18 @@ var errWorkloadImageHeld = errors.New("retention: a workload server holds the im
 func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name string) {
 	values, ok := s.systemSettingsSnapshot(ctx)
 	if !ok && s.settings != nil {
-		slog.Warn("workload image retention: the system settings cannot be read; nothing is deleted", "server_id", serverID)
+		logImageStep(ctx, slog.LevelWarn, "retention: the system settings cannot be read; nothing is deleted", imageLogFields{Actor: imageActorSystem, Image: name, Server: serverID, Code: "settings_unreadable"})
 		return
 	}
 	keep := WorkloadImagesRetention(values)
 	held, err := s.heldImageDigests(ctx, name)
 	if err != nil {
-		slog.Warn("workload image retention: reading the held images failed; nothing is deleted", "server_id", serverID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "retention: reading the held images failed; nothing is deleted", imageLogFields{Actor: imageActorSystem, Image: name, Server: serverID, Code: imageErrCode(err)})
 		return
 	}
 	ids, err := s.workloadImageRetentionPlan(ctx, serverID, name, keep, held)
 	if err != nil {
-		slog.Warn("workload image retention: planning failed", "server_id", serverID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "retention: planning failed", imageLogFields{Actor: imageActorSystem, Image: name, Server: serverID, Code: imageErrCode(err)})
 		return
 	}
 	if len(ids) == 0 {
@@ -510,7 +510,7 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 	}
 	srv, err := s.routes.AIServerByID(ctx, serverID)
 	if err != nil {
-		slog.Warn("workload image retention: the storage server cannot be read", "server_id", serverID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "retention: the storage server cannot be read", imageLogFields{Actor: imageActorSystem, Image: name, Server: serverID, Code: imageErrCode(err)})
 		return
 	}
 	for _, id := range ids {
@@ -519,11 +519,11 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 		})
 		switch {
 		case err == nil:
-			slog.Info("workload image retention: package deleted", "server_id", serverID, "package_id", id)
+			logImageStep(ctx, slog.LevelInfo, "retention: package deleted", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "deleted"})
 		case retentionRefusal(err) || errors.Is(err, errWorkloadImageReferenced) || errors.Is(err, errWorkloadImageHeld):
-			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", id, "code", err.Error())
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "skipped", Code: err.Error()})
 		default:
-			slog.Warn("workload image retention: delete failed", "server_id", serverID, "package_id", id, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "retention: delete failed", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "failed", Code: imageErrCode(err)})
 		}
 	}
 }
@@ -564,7 +564,7 @@ func (s *Service) imageRetentionRanking(ctx context.Context, serverID, name stri
 			meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
 			if !ok {
 				if p.ServerID == serverID && p.State == routing.StoragePackageReady {
-					slog.Warn("workload image retention: a ready image has no readable metadata; it is kept", "server_id", serverID, "package_id", p.ID)
+					logImageStep(ctx, slog.LevelWarn, "retention: a ready image has no readable metadata; it is kept", imageLogFields{Actor: imageActorSystem, Image: name, Package: p.ID, Version: p.Version, Server: serverID, Outcome: "kept"})
 				}
 				continue
 			}
@@ -607,11 +607,11 @@ func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name
 	for i := len(ranked) - 1; i >= keep; i-- {
 		e := ranked[i]
 		if pinned[e.digest] {
-			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", e.pkg.ID, "code", errWorkloadImageReferenced.Error())
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: errWorkloadImageReferenced.Error()})
 			continue
 		}
 		if held[e.digest] {
-			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", e.pkg.ID, "code", errWorkloadImageHeld.Error())
+			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: errWorkloadImageHeld.Error()})
 			continue
 		}
 		ids = append(ids, e.pkg.ID)

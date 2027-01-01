@@ -5,6 +5,8 @@ package portal
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"op-ai-gateway/internal/routing"
 	"strings"
@@ -68,7 +70,8 @@ func (h *imageLogRecords) take(t *testing.T) map[string]map[string]string {
 // stableImageLogKeys are the only attribute names an image line may carry.
 var stableImageLogKeys = map[string]bool{
 	"image": true, "version": true, "server": true, "job": true, "switch": true,
-	"definition": true, "state": true, "code": true,
+	"definition": true, "state": true, "code": true, "digest": true, "package": true, "outcome": true,
+	"actor": true, "build": true,
 }
 
 // wantImageLine fails unless lines holds msg with exactly the attributes
@@ -87,13 +90,28 @@ func wantImageLine(t *testing.T, lines map[string]map[string]string, msg string,
 			t.Fatalf("line %q attributes = %v, want %v", msg, got, want)
 		}
 	}
+	noImageLogLeak(t, lines)
+}
+
+// imageLogLeakText is the text of the errors the tests inject: a path, a
+// registry URL and daemon wording. It must reach no attribute.
+const imageLogLeakText = "open /var/lib/leakroot/images/x: permission denied; pull https://registry.example/v2/ failed"
+
+// noImageLogLeak fails when a line has an attribute outside the stable set,
+// or a value holding a path, a URL, the images root or the injected error
+// text; the image reference host op-images.invalid may appear.
+func noImageLogLeak(t *testing.T, lines map[string]map[string]string) {
+	t.Helper()
 	for line, attrs := range lines {
 		for k, v := range attrs {
 			if !stableImageLogKeys[k] {
 				t.Fatalf("line %q has attribute %q", line, k)
 			}
-			if strings.Contains(strings.ReplaceAll(v, "op-images.invalid", ""), "/") {
-				t.Fatalf("line %q attribute %s = %q holds a path or URL", line, k, v)
+			plain := strings.ReplaceAll(v, "op-images.invalid", "")
+			for _, bad := range []string{"/", "://", "leakroot", "permission denied", "registry.example"} {
+				if strings.Contains(plain, bad) {
+					t.Fatalf("line %q attribute %s = %q holds %q", line, k, v, bad)
+				}
 			}
 		}
 	}
@@ -115,15 +133,15 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 		}
 		lines := logs.take(t)
 		wantImageLine(t, lines, "workload image: switch recorded", map[string]string{
-			"image": testImageName, "version": imageDigest("9"), "server": x.wl1.ID, "definition": "wlc_gen",
-			"switch": out[0].ID, "state": routing.WorkloadImageSwitchQueued,
+			"image": testImageName, "digest": imageDigest("9"), "server": x.wl1.ID, "definition": "wlc_gen",
+			"switch": out[0].ID, "state": routing.WorkloadImageSwitchQueued, "actor": out[0].InitiatedBy,
 		})
 		jobs := x.switchJobs(t, x.wl1.ID)
 		if len(jobs) != 1 {
 			t.Fatalf("copies = %+v", jobs)
 		}
 		wantImageLine(t, lines, "workload image: copy queued", map[string]string{
-			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "job": jobs[0].ID, "code": ImageCopyReasonSwitch,
+			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "job": jobs[0].ID, "code": ImageCopyReasonSwitch, "actor": imageActorSystem,
 		})
 	})
 
@@ -136,7 +154,7 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 		x.healPass(t, x.e.now)
 		lines := logs.take(t)
 		wantImageLine(t, lines, "workload image: missing on the server, copying it again", map[string]string{
-			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "state": WorkloadImageStateMissing,
+			"image": testImageName, "version": "2.17.0", "digest": imageDigest("9"), "server": x.wl1.ID, "state": WorkloadImageStateMissing, "actor": imageActorSystem,
 			"job": lines["workload image: missing on the server, copying it again"]["job"],
 		})
 	})
@@ -150,7 +168,92 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 		}
 		lines := logs.take(t)
 		wantImageLine(t, lines, "workload image: import: upload started", map[string]string{
-			"image": "agent-codex", "version": "2.16.1-" + hexOf("1")[:12], "server": f.st.ID, "job": imports[0].JobID,
+			"image": "agent-codex", "version": "2.16.1-" + hexOf("1")[:12], "server": f.st.ID, "job": imports[0].JobID, "actor": imageActorSystem,
 		})
+	})
+
+	t.Run("stall", func(t *testing.T) {
+		x := newSwitchFixture(t)
+		at := func(m int) time.Time { return x.e.now.Add(time.Duration(m) * time.Minute) }
+		x.runningImageCopy(t, "sjb_run", x.wl1.ID, "9", ImageCopyReasonPreCopy, at(-1))
+		x.e.svc.SetStorageJobProgressLookup(func(id string) (StorageJobProgressDTO, bool) {
+			return StorageJobProgressDTO{Phase: "transferring", BytesDone: 40, BytesTotal: 100}, id == "sjb_run"
+		})
+		x.stallPass(t, at(0))
+		logs.take(t)
+		x.e.svc.clock = func() time.Time { return at(10) }
+		x.stallPass(t, at(10))
+		lines := logs.take(t)
+		retry := lines["workload image: copy stalled"]["job"]
+		if retry == "" || retry == "sjb_run" {
+			t.Fatalf("the retried line carries job %q, want the retry job", retry)
+		}
+		wantImageLine(t, lines, "workload image: copy stalled", map[string]string{
+			"image": testImageName, "version": "2.17.0", "digest": imageDigest("9"), "server": x.wl1.ID, "job": retry,
+			"state": routing.StorageJobCancelled, "code": CodeImageCopyStalled, "outcome": "retried", "actor": imageActorSystem,
+		})
+		x.stallPass(t, at(11))
+		x.e.svc.clock = func() time.Time { return at(21) }
+		logs.take(t)
+		x.stallPass(t, at(21))
+		wantImageLine(t, logs.take(t), "workload image: copy stalled", map[string]string{
+			"image": testImageName, "version": "2.17.0", "digest": imageDigest("9"), "server": x.wl1.ID, "job": retry,
+			"state": routing.StorageJobFailed, "code": CodeImageCopyStalled, "outcome": "failed", "actor": imageActorSystem,
+		})
+	})
+
+	t.Run("problem action", func(t *testing.T) {
+		x := newSwitchFixture(t)
+		x.definition(t, "wlc_rb", x.wl1.ID, testImageRef("1"))
+		x.autoUpdate(t, "wlc_rb")
+		x.autoRollback(t, "wis_rb1", "wlc_rb", x.wl1.ID, "crashed", x.e.now.Add(-time.Hour))
+		first := problemOf(t, x.problems(t, x.owner), ProblemKindAutoRollback, "crashed")
+		logs.take(t)
+		if err := x.e.svc.DismissWorkloadImageProblem(x.e.ctx, x.owner, first.Key); err != nil {
+			t.Fatal(err)
+		}
+		lines := logs.take(t)
+		got := lines["workload image: problem dismissed"]
+		if got["actor"] != "usr_owner" || got["state"] != ProblemKindAutoRollback || got["code"] != "crashed" {
+			t.Fatalf("dismissed line = %v", got)
+		}
+		noImageLogLeak(t, lines)
+	})
+
+	t.Run("retention", func(t *testing.T) {
+		f := newWorkloadImagesFixture(t)
+		for v := 0; v <= 3; v++ {
+			f.ready(t, "spk_v"+string(rune('0'+v)), string(rune('0'+v)), string(rune('0'+v)), f.hours(v-10))
+		}
+		logs.take(t)
+		f.e.svc.retainWorkloadImages(f.e.ctx, f.st.ID, testImageName)
+		lines := logs.take(t)
+		got := lines["workload image: retention: package deleted"]
+		if got["package"] != "spk_v0" || got["server"] != f.st.ID || got["outcome"] != "deleted" || got["image"] != testImageName {
+			t.Fatalf("retention line = %v", got)
+		}
+		noImageLogLeak(t, lines)
+	})
+
+	t.Run("import failure keeps the error out", func(t *testing.T) {
+		f := newRefImportFixture(t)
+		imports := f.plan(t, refManifest(refBuiltAt, "1"), f.e.now, false)
+		logs.take(t)
+		f.e.svc.NoteReferenceImageImport(f.e.ctx, imports[0].JobID, errors.New(imageLogLeakText), f.e.now)
+		lines := logs.take(t)
+		wantImageLine(t, lines, "workload image: import: the stream failed", map[string]string{
+			"image": "agent-codex", "version": "2.16.1-" + hexOf("1")[:12], "server": f.st.ID, "job": imports[0].JobID,
+			"code": ReferenceImportStreamFailed, "actor": imageActorSystem,
+		})
+	})
+
+	t.Run("failure codes", func(t *testing.T) {
+		wrapped := fmt.Errorf("%s: %w", imageLogLeakText, context.Canceled)
+		if got := imageErrCode(wrapped); got != "canceled" {
+			t.Fatalf("code = %q", got)
+		}
+		if got := imageErrCode(errors.New(imageLogLeakText)); got != "failed" {
+			t.Fatalf("code = %q", got)
+		}
 	})
 }

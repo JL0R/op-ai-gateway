@@ -110,7 +110,10 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 			continue
 		}
 		if err := s.autoSwitchCandidate(ctx, c, versions, switchesOn, now); err != nil {
-			logImageStep(ctx, slog.LevelWarn, "auto-switching a definition failed", imageLogFields{Definition: c.ID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "auto-switching a definition failed", imageLogFields{
+				Actor:      imageActorSystem,
+				Definition: c.ID, Code: imageErrCode(err),
+			})
 			errs = append(errs, err)
 		}
 	}
@@ -381,7 +384,10 @@ func (s *Service) ConfirmIdleImageSwitches(ctx context.Context, now time.Time) e
 			continue
 		}
 		if err := s.confirmIdleImageSwitch(ctx, sw.ID, now); err != nil {
-			logImageStep(ctx, slog.LevelWarn, "confirming an idle switch failed", imageLogFields{Switch: sw.ID, Definition: sw.ContainerID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "confirming an idle switch failed", imageLogFields{
+				Actor:  imageActorSystem,
+				Switch: sw.ID, Definition: sw.ContainerID, Code: imageErrCode(err),
+			})
 			errs = append(errs, err)
 		}
 	}
@@ -508,7 +514,10 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 			continue
 		}
 		if err := s.rollBackFailedImageSwitch(ctx, c, waiting, values, settingsOK, now); err != nil {
-			logImageStep(ctx, slog.LevelWarn, "rolling back a failed auto switch failed", imageLogFields{Definition: c.ID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "rolling back a failed auto switch failed", imageLogFields{
+				Actor:      imageActorSystem,
+				Definition: c.ID, Code: imageErrCode(err),
+			})
 			errs = append(errs, err)
 		}
 	}
@@ -685,7 +694,10 @@ func (s *Service) settleAutoImageSwitchLocked(ctx context.Context, orig routing.
 		return
 	}
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, want); err != nil {
-		logImageStep(ctx, slog.LevelWarn, "settling an auto switch after its rollback failed failed", imageLogFields{Switch: orig.ID, Definition: orig.ContainerID, Code: imageErrCode(err)})
+		logImageStep(ctx, slog.LevelWarn, "settling an auto switch after its rollback failed failed", imageLogFields{
+			Actor:  imageActorSystem,
+			Switch: orig.ID, Definition: orig.ContainerID, Code: imageErrCode(err),
+		})
 		return
 	}
 	logImageSwitch(ctx, "auto switch settled after its rollback failed", want)

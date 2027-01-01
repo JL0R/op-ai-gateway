@@ -453,7 +453,7 @@ func TestStreamOfAChangedLayoutRereadsTheManifest(t *testing.T) {
 	}}
 	s := &Server{Portal: fp, agentBinaryDir: dir}
 	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
-	if _, ok, err := s.refImages.current(dir, false); !ok || err != nil {
+	if _, ok, err := s.refImages.current(context.Background(), dir, false); !ok || err != nil {
 		t.Fatalf("first read = %v, %v", ok, err)
 	}
 	// The layout grows after the read.
@@ -541,7 +541,7 @@ func TestLoadReferenceImageManifest(t *testing.T) {
 		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := loadReferenceImageManifest(dir); err == nil {
+		if _, _, err := loadReferenceImageManifest(context.Background(), dir); err == nil {
 			t.Fatalf("%s: loaded", name)
 		}
 	}
@@ -557,7 +557,7 @@ func TestLoadReferenceImageManifest(t *testing.T) {
 	if err := os.Chtimes(p, at, at); err != nil {
 		t.Fatal(err)
 	}
-	m, mtime, err := loadReferenceImageManifest(dir)
+	m, mtime, err := loadReferenceImageManifest(context.Background(), dir)
 	if err != nil || !mtime.Equal(at) || len(m.Images) != 2 || m.Images[0].TarSize != 0 || m.Images[1].TarSize != 0 {
 		t.Fatalf("manifest = %+v, %v, %v", m, mtime, err)
 	}

@@ -314,7 +314,7 @@ func (s *Service) addWorkloadImageKeys(ctx context.Context, serverID string, def
 // imageRolloutPrincipal is who the gateway's automatic image steps act as
 // (pre-copy, switch copies, self-heal): system scope, recorded as the
 // initiator of their jobs (spec §5.11). It is never taken from a request.
-var imageRolloutPrincipal = auth.Token{UserID: "system:image-rollout", Scopes: []string{"system"}}
+var imageRolloutPrincipal = auth.Token{UserID: imageActorSystem, Scopes: []string{"system"}}
 
 // Reasons of an image copy (the snapshot's Reason): why it was queued.
 const (
@@ -638,6 +638,7 @@ func (s *Service) insertImageCopy(ctx context.Context, principal auth.Token, pla
 	}
 	if code == "" {
 		logImageStep(ctx, slog.LevelInfo, "copy queued", imageLogFields{
+			Actor: principal.UserID,
 			Image: plan.src.pkg.Name, Version: plan.src.pkg.Version, Server: dst.ID, Job: job.ID, Code: reason,
 		})
 	}
@@ -750,7 +751,10 @@ func (s *Service) imageCatalogChanged(ctx context.Context) {
 	}
 	servers, err := s.routes.AIServers(ctx)
 	if err != nil {
-		logImageStep(ctx, slog.LevelWarn, "listing servers for the document push failed", imageLogFields{Code: imageErrCode(err)})
+		logImageStep(ctx, slog.LevelWarn, "listing servers for the document push failed", imageLogFields{
+			Actor: imageActorSystem,
+			Code:  imageErrCode(err),
+		})
 		return
 	}
 	for _, srv := range servers {
@@ -858,7 +862,10 @@ func (s *Service) WorkloadImageRollout(ctx context.Context, principal auth.Token
 		switch {
 		case err != nil:
 			// This target only: the ones queued before it keep their jobs.
-			logImageStep(ctx, slog.LevelWarn, "queueing a rollout copy failed", imageLogFields{Server: dst.ID, Code: imageErrCode(err)})
+			logImageStep(ctx, slog.LevelWarn, "queueing a rollout copy failed", imageLogFields{
+				Actor:  principal.UserID,
+				Server: dst.ID, Code: imageErrCode(err),
+			})
 			row.Eligible, row.Reason = false, CopyResultFailed
 		case code != "":
 			row.Eligible, row.Reason = false, code
@@ -944,6 +951,7 @@ func (s *Service) PreCopyWorkloadImages(ctx context.Context, now time.Time) erro
 		switch {
 		case err != nil:
 			logImageStep(ctx, slog.LevelWarn, "pre-copying a version failed", imageLogFields{
+				Actor: imageActorSystem,
 				Image: t.name, Version: t.version, Server: t.serverID, Code: imageErrCode(err),
 			})
 			errs = append(errs, err)
@@ -1017,7 +1025,8 @@ func preCopyBlocked(t imageCopyTarget, jobs []routing.StorageJob, now time.Time)
 func (s *Service) autoImageCopy(ctx context.Context, t imageCopyTarget, st WorkloadImageServerState, inputs map[[2]string]imagePlanInput, reason string) (job *routing.StorageJob, code string, err error) {
 	refused := func(code string) (*routing.StorageJob, string, error) {
 		logImageStep(ctx, slog.LevelDebug, "automatic copy refused", imageLogFields{
-			Image: t.name, Version: t.version, Server: t.serverID, State: reason, Code: code,
+			Actor: imageActorSystem,
+			Image: t.name, Version: t.version, Digest: t.digest, Server: t.serverID, State: reason, Code: code, Outcome: "refused",
 		})
 		return nil, code, nil
 	}

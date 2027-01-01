@@ -466,7 +466,10 @@ func (s *Service) SetStorageServerWorkloadImages(ctx context.Context, principal 
 	if err := s.routes.SetServerStorageWorkloadImages(ctx, srv.ID, enabled); err != nil {
 		return err
 	}
-	logImageStep(ctx, slog.LevelInfo, "import: image storage mark set", imageLogFields{Server: srv.ID, State: imageStorageMarkState(enabled)})
+	logImageStep(ctx, slog.LevelInfo, "import: image storage mark set", imageLogFields{
+		Actor:  principal.UserID,
+		Server: srv.ID, State: imageStorageMarkState(enabled),
+	})
 	return nil
 }
 
@@ -579,7 +582,10 @@ func (s *Service) recoverReferenceImports(ctx context.Context) {
 	}
 	jobs, err := s.routes.ActiveStorageJobs(ctx)
 	if err != nil {
-		logImageStep(ctx, slog.LevelWarn, "import: listing the running uploads failed", imageLogFields{Code: imageErrCode(err)})
+		logImageStep(ctx, slog.LevelWarn, "import: listing the running uploads failed", imageLogFields{
+			Actor: imageActorSystem,
+			Code:  imageErrCode(err),
+		})
 		return
 	}
 	done := true
@@ -596,12 +602,14 @@ func (s *Service) recoverReferenceImports(ctx context.Context) {
 		}
 		if err := s.CancelStorageJob(ctx, imageRolloutPrincipal, j.ID); err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
 			logImageStep(ctx, slog.LevelWarn, "import: cancelling an upload of an earlier run failed", imageLogFields{
+				Actor: imageActorSystem,
 				Image: snap.Name, Version: snap.Version, Server: j.SourceServerID, Job: j.ID, Code: imageErrCode(err),
 			})
 			done = false
 			continue
 		}
 		logImageStep(ctx, slog.LevelInfo, "import: an upload of an earlier run cancelled", imageLogFields{
+			Actor: imageActorSystem,
 			Image: snap.Name, Version: snap.Version, Server: j.SourceServerID, Job: j.ID, Code: StorageErrJobCancelled,
 		})
 	}
@@ -657,7 +665,10 @@ func (s *Service) planReferenceImportsOnServers(ctx context.Context, m Reference
 		return nil, err
 	}
 	if problem != "" {
-		logImageStep(ctx, slog.LevelDebug, "import: nothing to import onto", imageLogFields{Code: problem})
+		logImageStep(ctx, slog.LevelDebug, "import: nothing to import onto", imageLogFields{
+			Actor: imageActorSystem,
+			Code:  problem,
+		})
 		return nil, nil
 	}
 	var out []ReferenceImageImport
@@ -720,12 +731,16 @@ func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer,
 	case errors.Is(err, ErrStoragePackageBusy):
 		// Another writer is deleting the version; the next plan sees what
 		// is left.
-		logImageStep(ctx, slog.LevelInfo, "import: the version is being changed", imageLogFields{Image: img.Name, Version: version, Server: srv.ID})
+		logImageStep(ctx, slog.LevelInfo, "import: the version is being changed", imageLogFields{
+			Actor: imageActorSystem,
+			Image: img.Name, Version: version, Server: srv.ID,
+		})
 		return ReferenceImageImport{}, false, nil
 	case err != nil:
 		code := referenceImportErrCode(err)
 		rt.backoff(key, code, "", now)
 		logImageStep(ctx, slog.LevelWarn, "import: the upload could not be started", imageLogFields{
+			Actor: imageActorSystem,
 			Image: img.Name, Version: version, Server: srv.ID, Code: code,
 		})
 		return ReferenceImageImport{}, false, nil
@@ -736,8 +751,13 @@ func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer,
 	}
 	rt.jobs[dto.JobID] = referenceImportJob{key: key, version: version}
 	rt.mu.Unlock()
+	startOutcome := ""
+	if manual {
+		startOutcome = "manual"
+	}
 	logImageStep(ctx, slog.LevelInfo, "import: upload started", imageLogFields{
-		Image: img.Name, Version: version, Server: srv.ID, Job: dto.JobID,
+		Actor: imageActorSystem,
+		Image: img.Name, Version: version, Server: srv.ID, Job: dto.JobID, Outcome: startOutcome,
 	})
 	return ReferenceImageImport{JobID: dto.JobID, ServerID: srv.ID, Name: img.Name, Dir: img.Dir, TarSize: img.TarSize}, true, nil
 }
@@ -817,6 +837,7 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 		if job.State == routing.StorageJobDone || job.ErrorCode == StorageErrImageDuplicate {
 			rt.markImported(j.key)
 			logImageStep(ctx, slog.LevelInfo, "import: imported", imageLogFields{
+				Actor: imageActorSystem,
 				Image: j.key.name, Version: j.version, Server: j.key.serverID, Job: id, Code: job.ErrorCode,
 			})
 			continue
@@ -824,6 +845,7 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 		code := uploadFailureCode(job)
 		rt.backoff(j.key, code, id, now)
 		logImageStep(ctx, slog.LevelWarn, "import: the upload failed", imageLogFields{
+			Actor: imageActorSystem,
 			Image: j.key.name, Version: j.version, Server: j.key.serverID, Job: id, Code: code,
 		})
 	}
@@ -838,6 +860,7 @@ func (s *Service) NoteReferenceImageImport(ctx context.Context, jobID string, er
 	if err == nil {
 		if j, ok := s.refImports.job(jobID); ok {
 			logImageStep(ctx, slog.LevelInfo, "import: layout streamed", imageLogFields{
+				Actor: imageActorSystem,
 				Image: j.key.name, Version: j.version, Server: j.key.serverID, Job: jobID,
 			})
 		}
@@ -850,10 +873,12 @@ func (s *Service) NoteReferenceImageImport(ctx context.Context, jobID string, er
 	s.refImports.backoff(j.key, ReferenceImportStreamFailed, jobID, now)
 	if cerr := s.CancelStorageJob(ctx, imageRolloutPrincipal, jobID); cerr != nil && !errors.Is(cerr, routing.ErrStorageJobFinished) {
 		logImageStep(ctx, slog.LevelWarn, "import: cancelling the upload of a failed stream failed", imageLogFields{
+			Actor: imageActorSystem,
 			Image: j.key.name, Version: j.version, Server: j.key.serverID, Job: jobID, Code: imageErrCode(cerr),
 		})
 	}
 	logImageStep(ctx, slog.LevelWarn, "import: the stream failed", imageLogFields{
+		Actor: imageActorSystem,
 		Image: j.key.name, Version: j.version, Server: j.key.serverID, Job: jobID, Code: ReferenceImportStreamFailed,
 	})
 }
@@ -911,7 +936,7 @@ func (s *Service) RequestReferenceImageImport(ctx context.Context, principal aut
 	s.refImports.mu.Lock()
 	s.refImports.handover = append(s.refImports.handover, imports...)
 	s.refImports.mu.Unlock()
-	logImageStep(ctx, slog.LevelInfo, "import: requested", imageLogFields{})
+	logImageStep(ctx, slog.LevelInfo, "import: requested", imageLogFields{Actor: principal.UserID, Outcome: "manual"})
 	return nil
 }
 
