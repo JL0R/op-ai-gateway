@@ -500,7 +500,7 @@ func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, sw); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
-	logImageSwitch("workload image: switch recorded", sw)
+	logImageSwitch(ctx, "switch recorded", sw)
 	if row.preview.ReadyOnServer {
 		applied, _, err := s.applyImageSwitchLocked(ctx, sw.ID, routing.WorkloadImageSwitchQueued, now)
 		if err != nil {
@@ -552,7 +552,7 @@ func (s *Service) applyImageSwitchLocked(ctx context.Context, id, expect string,
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
 		return sw, false, err
 	}
-	logImageSwitch("workload image: switch applied", sw)
+	logImageSwitch(ctx, "switch applied", sw)
 	return sw, true, nil
 }
 
@@ -574,7 +574,7 @@ func (s *Service) endImageSwitch(ctx context.Context, sw routing.WorkloadImageSw
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
 		return sw, false, err
 	}
-	logImageSwitch("workload image: switch ended", sw)
+	logImageSwitch(ctx, "switch ended", sw)
 	return sw, false, nil
 }
 
@@ -615,9 +615,9 @@ func (s *Service) queueImageSwitchCopies(ctx context.Context, q imageSwitchCopie
 		_, code, err := s.queueImageCopy(ctx, imageRolloutPrincipal, f.name, f.digest, f.serverID, ImageCopyReasonSwitch)
 		switch {
 		case err != nil:
-			slog.Warn("workload image: the first copy of a definition's image failed", "definition", f.definition, "server", f.serverID, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "the first copy of a definition's image failed", imageLogFields{Image: f.name, Server: f.serverID, Definition: f.definition, Code: imageErrCode(err)})
 		case code != "" && code != CopyReasonAlreadyPresent && code != CopyReasonAlreadyRunning:
-			slog.Info("workload image: the first copy of a definition's image was not queued", "definition", f.definition, "server", f.serverID, "code", code)
+			logImageStep(ctx, slog.LevelInfo, "the first copy of a definition's image was not queued", imageLogFields{Image: f.name, Server: f.serverID, Definition: f.definition, Code: code})
 		}
 	}
 	return errors.Join(errs...)
@@ -661,7 +661,7 @@ func (s *Service) queueImageSwitchCopy(ctx context.Context, id string, now time.
 		if err := s.routes.UpdateWorkloadImageSwitch(ctx, cur); err != nil {
 			return errors.Join(queueErr, err)
 		}
-		logImageSwitch("workload image: switch failed, its copy could not be queued", cur)
+		logImageSwitch(ctx, "switch failed, its copy could not be queued", cur)
 		return queueErr
 	}
 	if code == cur.ErrorCode {
@@ -671,7 +671,7 @@ func (s *Service) queueImageSwitchCopy(ctx context.Context, id string, now time.
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, cur); err != nil {
 		return err
 	}
-	logImageSwitch("workload image: switch waits for its copy", cur)
+	logImageSwitch(ctx, "switch waits for its copy", cur)
 	return nil
 }
 
@@ -735,18 +735,20 @@ func (s *Service) cancelOpenImageSwitches(ctx context.Context, containerID strin
 	s.imageSwitchMu.Lock()
 	defer s.imageSwitchMu.Unlock()
 	if err := s.endOpenImageSwitches(ctx, containerID, "", routing.WorkloadImageSwitchCancelled, s.clock().UTC()); err != nil {
-		slog.Warn("workload image: cancelling the switches of a deleted definition failed", "definition", containerID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "cancelling the switches of a deleted definition failed", imageLogFields{Definition: containerID, Code: imageErrCode(err)})
 	}
 }
 
 // logImageSwitch logs one state change of sw.
-func logImageSwitch(msg string, sw routing.WorkloadImageSwitch) {
+func logImageSwitch(ctx context.Context, step string, sw routing.WorkloadImageSwitch) {
 	name, digest, _ := routing.ParseImageReference(sw.ToImage)
 	if name == "" {
 		name = sw.ImageName
 	}
-	slog.Info(msg, "image", name, "version", digest, "server", sw.ServerID, "definition", sw.ContainerID,
-		"switch", sw.ID, "state", sw.State, "code", sw.ErrorCode)
+	logImageStep(ctx, slog.LevelInfo, step, imageLogFields{
+		Image: name, Version: digest, Server: sw.ServerID,
+		Definition: sw.ContainerID, Switch: sw.ID, State: sw.State, Code: sw.ErrorCode,
+	})
 }
 
 // imageSwitchDTO is sw with the catalog versions of its images.
@@ -765,7 +767,7 @@ func imageSwitchDTO(sw routing.WorkloadImageSwitch, versions map[string][]*workl
 func (s *Service) imageSwitchDTOOf(ctx context.Context, sw routing.WorkloadImageSwitch) WorkloadImageSwitchDTO {
 	versions, err := s.allImageVersions(ctx)
 	if err != nil {
-		slog.Warn("workload image: reading the catalog for a switch failed", "switch", sw.ID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "reading the catalog for a switch failed", imageLogFields{Switch: sw.ID, Code: imageErrCode(err)})
 	}
 	return imageSwitchDTO(sw, versions)
 }
@@ -853,14 +855,14 @@ func (s *Service) recordRollbackLocked(ctx context.Context, sw routing.WorkloadI
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, back); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
-	logImageSwitch("workload image: rollback recorded", back)
+	logImageSwitch(ctx, "rollback recorded", back)
 	if !ready {
 		return back, true, nil
 	}
 	applied, _, err := s.applyImageSwitchLocked(ctx, back.ID, routing.WorkloadImageSwitchQueued, now)
 	if err != nil {
 		if _, _, endErr := s.endImageSwitch(ctx, back, routing.WorkloadImageSwitchCancelled, now); endErr != nil {
-			slog.Warn("workload image: cancelling a failed rollback failed", "switch", back.ID, "err", endErr)
+			logImageStep(ctx, slog.LevelWarn, "cancelling a failed rollback failed", imageLogFields{Switch: back.ID, Code: imageErrCode(endErr)})
 		}
 		return routing.WorkloadImageSwitch{}, false, err
 	}
@@ -1031,7 +1033,7 @@ func (s *Service) applyImageSwitchGatedLocked(ctx context.Context, sw routing.Wo
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
 		return sw, err
 	}
-	logImageSwitch("workload image: switch waits for the definition to be idle", sw)
+	logImageSwitch(ctx, "switch waits for the definition to be idle", sw)
 	return sw, nil
 }
 
@@ -1091,7 +1093,7 @@ func (s *Service) advanceImageSwitches(ctx context.Context, open []routing.Workl
 			err = s.queueImageSwitchCopy(ctx, sw.ID, now)
 		}
 		if err != nil {
-			slog.Warn("workload image: advancing a switch failed", "switch", sw.ID, "definition", sw.ContainerID, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "advancing a switch failed", imageLogFields{Switch: sw.ID, Definition: sw.ContainerID, Code: imageErrCode(err)})
 			errs = append(errs, fmt.Errorf("switch %s: %w", sw.ID, err))
 		}
 	}
@@ -1197,7 +1199,7 @@ func (e editorImageChange) written() string {
 func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, change editorImageChange, firstCopy bool) imageSwitchCopies {
 	var copies imageSwitchCopies
 	warn := func(err error) {
-		slog.Warn("workload image: recording an editor image change failed", "definition", c.ID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "recording an editor image change failed", imageLogFields{Definition: c.ID, Code: imageErrCode(err)})
 	}
 	if change.from != change.to {
 		now := s.clock().UTC()
@@ -1234,7 +1236,7 @@ func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c
 // went through.
 func (s *Service) queueEditorImageCopies(ctx context.Context, copies imageSwitchCopies) {
 	if err := s.queueImageSwitchCopies(ctx, copies, s.clock().UTC()); err != nil {
-		slog.Warn("workload image: queueing the copy of an editor image change failed", "err", err)
+		logImageStep(ctx, slog.LevelWarn, "queueing the copy of an editor image change failed", imageLogFields{Code: imageErrCode(err)})
 	}
 }
 
@@ -1254,7 +1256,7 @@ func (s *Service) recordEditorImageSwitch(ctx context.Context, sw routing.Worklo
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, sw); err != nil {
 		return err
 	}
-	logImageSwitch("workload image: editor switch recorded", sw)
+	logImageSwitch(ctx, "editor switch recorded", sw)
 	return nil
 }
 

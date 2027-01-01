@@ -6,7 +6,11 @@ package gateway
 import (
 	"context"
 	"log/slog"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/tracing"
 	"time"
+
+	"go.opentelemetry.io/otel/codes"
 )
 
 // workloadImageRolloutInterval is how often the workload image rollout loop
@@ -74,10 +78,25 @@ func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := p.run(ctx, now); err != nil {
-			slog.Warn("workload image rollout: a pass failed", "pass", p.name, "err", err)
+		if err := s.tracedRolloutPass(ctx, p.name, now, p.run); err != nil {
+			portal.LogImageStep(ctx, slog.LevelWarn, "rollout pass failed", portal.ImageLogFields{Code: p.name})
 		}
 	}
+}
+
+// tracedRolloutPass runs one pass under its own span, named after the pass
+// (gateway.WorkloadImageRollout.<name>), so every pass, the reference import
+// that is no portal.API method included, has one span whose children are the
+// spans of the portal calls it makes. A failed pass is recorded on it.
+func (s *Server) tracedRolloutPass(ctx context.Context, name string, now time.Time, run func(context.Context, time.Time) error) error {
+	ctx, span := tracing.Start(ctx, "gateway.WorkloadImageRollout."+name)
+	defer span.End()
+	err := run(ctx, now)
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "pass failed")
+	}
+	return err
 }
 
 // AgentSwitchWhenIdle is the portal's agent idle switch gate: it runs apply,

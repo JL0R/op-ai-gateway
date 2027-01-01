@@ -102,7 +102,7 @@ func (p *referenceImagePoller) current(dir string, force bool) (m portal.Referen
 		return portal.ReferenceImageManifest{}, false, err
 	}
 	p.loaded, p.bad, p.modTime, p.manifest = true, false, mtime, m
-	slog.Info("workload image import: build manifest read", "built_at", m.BuiltAt, "git_revision", m.GitRevision, "images", len(m.Images))
+	portal.LogImageStep(context.Background(), slog.LevelInfo, "import: build manifest read", portal.ImageLogFields{})
 	return m, true, nil
 }
 
@@ -178,7 +178,7 @@ func loadReferenceImageManifest(dir string) (portal.ReferenceImageManifest, time
 		}
 		files, err := layoutFiles(filepath.Join(dir, referenceImagesDir, img.Dir))
 		if err != nil {
-			slog.Warn("workload image import: an image layout cannot be read", "image", img.Name, "err", err)
+			portal.LogImageStep(context.Background(), slog.LevelWarn, "import: an image layout cannot be read", portal.ImageLogFields{Image: img.Name, Code: "layout_unreadable"})
 			continue
 		}
 		img.TarSize = layoutTarSize(files)
@@ -380,7 +380,7 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	m, ok, err := s.refImages.current(s.agentBinaryDir, force)
 	if err != nil {
 		s.Portal.NoteReferenceManifestInvalid(s.refImages.badModTime())
-		slog.Warn("workload image import: the build manifest cannot be read", "code", portal.ErrReferenceManifestInvalid.Error(), "err", err)
+		portal.LogImageStep(ctx, slog.LevelWarn, "import: the build manifest cannot be read", portal.ImageLogFields{Code: portal.ErrReferenceManifestInvalid.Error()})
 		return
 	}
 	if !ok {
@@ -388,7 +388,7 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	}
 	imports, err := s.Portal.PlanReferenceImageImports(ctx, m, now)
 	if err != nil {
-		slog.Warn("workload image import: planning failed", "err", err)
+		portal.LogImageStep(ctx, slog.LevelWarn, "import: planning failed", portal.ImageLogFields{Code: "planning_failed"})
 		return
 	}
 	for _, imp := range imports {

@@ -4,6 +4,7 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"op-ai-gateway/internal/routing"
 	"slices"
@@ -518,8 +519,8 @@ func TestDriftExhaustedLogForgetsServers(t *testing.T) {
 	x := newSwitchFixture(t)
 	a := imageServerKey{IndexDigest: imageDigest("9"), ServerID: x.wl1.ID}
 	b := imageServerKey{IndexDigest: imageDigest("9"), ServerID: x.wl2.ID}
-	x.e.svc.noteDriftExhausted(map[imageServerKey]string{a: testImageName, b: testImageName}, nil)
-	x.e.svc.noteDriftExhausted(map[imageServerKey]string{}, map[string]bool{x.wl2.ID: true})
+	x.e.svc.noteDriftExhausted(context.Background(), map[imageServerKey]string{a: testImageName, b: testImageName}, nil)
+	x.e.svc.noteDriftExhausted(context.Background(), map[imageServerKey]string{}, map[string]bool{x.wl2.ID: true})
 	if got := x.e.svc.imageHealth.exhausted; got[a] || !got[b] || len(got) != 1 {
 		t.Fatalf("logged pairs = %+v, want only wl2's (its judgement failed)", got)
 	}

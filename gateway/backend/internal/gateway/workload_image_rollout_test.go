@@ -6,7 +6,12 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/tracing"
 	"slices"
 	"testing"
 	"time"
@@ -121,5 +126,45 @@ func TestAgentSwitchWhenIdleWithoutHub(t *testing.T) {
 	applied, err := s.AgentSwitchWhenIdle("wlc_1", func() error { ran = true; return nil })
 	if err != nil || !applied || !ran {
 		t.Fatalf("applied %v, err %v, ran %v", applied, err, ran)
+	}
+}
+
+// TestRolloutPassesHaveSpans: one loop pass, with the tracing installed
+// through tracing.Setup and its in-memory log mirror, ends one span per
+// pass method, from ApplyQueuedImageSwitches to DetectWorkloadImageStalls,
+// including the import and the heal passes, whether or not a pass fails.
+func TestRolloutPassesHaveSpans(t *testing.T) {
+	logs := logbuffer.NewBuffer(64, logbuffer.LevelTrace)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs.Handler(io.Discard)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	p, err := tracing.Setup(tracing.Options{Enabled: true, SampleRatio: 1}, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+
+	fp := &fakeRolloutPortal{calls: make(chan rolloutPassCall, 16)}
+	s := &Server{Portal: fp}
+	s.workloadImageRolloutPass(context.Background(), time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC))
+
+	var got []string
+	for _, r := range logs.Snapshot() {
+		if r.Msg == "span" {
+			got = append(got, fmt.Sprint(r.Attrs["span"]))
+		}
+	}
+	want := []string{
+		"gateway.WorkloadImageRollout.apply_queued",
+		"gateway.WorkloadImageRollout.auto_switch",
+		"gateway.WorkloadImageRollout.confirm_idle",
+		"gateway.WorkloadImageRollout.rollback_failed",
+		"gateway.WorkloadImageRollout.reference_import",
+		"gateway.WorkloadImageRollout.pre_copy",
+		"gateway.WorkloadImageRollout.detect_stalls",
+		"gateway.WorkloadImageRollout.heal_drift",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("spans = %v\nwant %v", got, want)
 	}
 }

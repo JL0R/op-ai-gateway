@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"context"
+	"log/slog"
+	"op-ai-gateway/internal/routing"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// imageLogRecords is a slog handler that keeps the records of the
+// "workload image" lines.
+type imageLogRecords struct {
+	mu   sync.Mutex
+	recs []slog.Record
+}
+
+func (h *imageLogRecords) Enabled(context.Context, slog.Level) bool { return true }
+func (h *imageLogRecords) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *imageLogRecords) WithGroup(string) slog.Handler            { return h }
+func (h *imageLogRecords) Handle(_ context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "workload image") {
+		h.mu.Lock()
+		h.recs = append(h.recs, r.Clone())
+		h.mu.Unlock()
+	}
+	return nil
+}
+
+// captureImageLogs routes slog's default logger to a recorder until the test
+// ends.
+func captureImageLogs(t *testing.T) *imageLogRecords {
+	t.Helper()
+	h := &imageLogRecords{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(h))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return h
+}
+
+// take returns the records since the last take, as message -> attributes,
+// and fails on a repeated message.
+func (h *imageLogRecords) take(t *testing.T) map[string]map[string]string {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := map[string]map[string]string{}
+	for _, r := range h.recs {
+		if _, dup := out[r.Message]; dup {
+			t.Fatalf("line %q logged twice", r.Message)
+		}
+		attrs := map[string]string{}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.String()
+			return true
+		})
+		out[r.Message] = attrs
+	}
+	h.recs = nil
+	return out
+}
+
+// stableImageLogKeys are the only attribute names an image line may carry.
+var stableImageLogKeys = map[string]bool{
+	"image": true, "version": true, "server": true, "job": true, "switch": true,
+	"definition": true, "state": true, "code": true,
+}
+
+// wantImageLine fails unless lines holds msg with exactly the attributes
+// want, and every value of every line is free of a path or a registry URL.
+func wantImageLine(t *testing.T, lines map[string]map[string]string, msg string, want map[string]string) {
+	t.Helper()
+	got, ok := lines[msg]
+	if !ok {
+		t.Fatalf("no line %q in %v", msg, lines)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("line %q attributes = %v, want %v", msg, got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("line %q attributes = %v, want %v", msg, got, want)
+		}
+	}
+	for line, attrs := range lines {
+		for k, v := range attrs {
+			if !stableImageLogKeys[k] {
+				t.Fatalf("line %q has attribute %q", line, k)
+			}
+			if strings.Contains(strings.ReplaceAll(v, "op-images.invalid", ""), "/") {
+				t.Fatalf("line %q attribute %s = %q holds a path or URL", line, k, v)
+			}
+		}
+	}
+}
+
+// TestImageLogLinesCarryStableFields: a switch, a copy queue, a self-heal and
+// an import plan each log their step once, with the stable attributes and no
+// path, registry URL or error text.
+func TestImageLogLinesCarryStableFields(t *testing.T) {
+	logs := captureImageLogs(t)
+
+	t.Run("switch and copy queue", func(t *testing.T) {
+		x := newSwitchFixture(t)
+		x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+		logs.take(t)
+		out := x.apply(t, x.owner, "2.17.0", "wlc_gen")
+		if len(out) != 1 {
+			t.Fatalf("switch = %+v", out)
+		}
+		lines := logs.take(t)
+		wantImageLine(t, lines, "workload image: switch recorded", map[string]string{
+			"image": testImageName, "version": imageDigest("9"), "server": x.wl1.ID, "definition": "wlc_gen",
+			"switch": out[0].ID, "state": routing.WorkloadImageSwitchQueued,
+		})
+		jobs := x.switchJobs(t, x.wl1.ID)
+		if len(jobs) != 1 {
+			t.Fatalf("copies = %+v", jobs)
+		}
+		wantImageLine(t, lines, "workload image: copy queued", map[string]string{
+			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "job": jobs[0].ID, "code": ImageCopyReasonSwitch,
+		})
+	})
+
+	t.Run("self-heal", func(t *testing.T) {
+		x := newSwitchFixture(t)
+		x.definition(t, "wlc_a", x.wl1.ID, testImageRef("9"))
+		x.preCopyJobAt(t, "sjb_done_wl1", x.wl1.ID, "9", ImageCopyReasonRollout, routing.StorageJobDone, "", x.e.now.Add(-10*time.Minute))
+		x.reportMissing(x.wl1.ID, "9")
+		logs.take(t)
+		x.healPass(t, x.e.now)
+		lines := logs.take(t)
+		wantImageLine(t, lines, "workload image: missing on the server, copying it again", map[string]string{
+			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "state": WorkloadImageStateMissing,
+			"job": lines["workload image: missing on the server, copying it again"]["job"],
+		})
+	})
+
+	t.Run("import plan", func(t *testing.T) {
+		f := newRefImportFixture(t)
+		logs.take(t)
+		imports := f.plan(t, refManifest(refBuiltAt, "1"), f.e.now, false)
+		if len(imports) != 1 {
+			t.Fatalf("imports = %+v", imports)
+		}
+		lines := logs.take(t)
+		wantImageLine(t, lines, "workload image: import: upload started", map[string]string{
+			"image": "agent-codex", "version": "2.16.1-" + hexOf("1")[:12], "server": f.st.ID, "job": imports[0].JobID,
+		})
+	})
+}

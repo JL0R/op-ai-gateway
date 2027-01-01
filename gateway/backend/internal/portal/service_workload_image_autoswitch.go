@@ -110,7 +110,7 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 			continue
 		}
 		if err := s.autoSwitchCandidate(ctx, c, versions, switchesOn, now); err != nil {
-			slog.Warn("workload image: auto-switching a definition failed", "definition", c.ID, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "auto-switching a definition failed", imageLogFields{Definition: c.ID, Code: imageErrCode(err)})
 			errs = append(errs, err)
 		}
 	}
@@ -270,7 +270,7 @@ func (s *Service) recordAutoImageSwitch(ctx context.Context, c routing.WorkloadC
 	if err := s.routes.CreateWorkloadImageSwitch(ctx, sw); err != nil {
 		return err
 	}
-	logImageSwitch("workload image: auto switch recorded", sw)
+	logImageSwitch(ctx, "auto switch recorded", sw)
 	return nil
 }
 
@@ -322,7 +322,7 @@ func (s *Service) advanceAutoImageSwitch(ctx context.Context, id string, states 
 		if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
 			return false, err
 		}
-		logImageSwitch("workload image: switch failed, the agent cannot apply it when idle", sw)
+		logImageSwitch(ctx, "switch failed, the agent cannot apply it when idle", sw)
 		return false, nil
 	}
 	return false, s.writeIdleImageSwitchLocked(ctx, sw, now)
@@ -343,7 +343,7 @@ func (s *Service) writeIdleImageSwitchLocked(ctx context.Context, sw routing.Wor
 		return err
 	}
 	if !waited {
-		logImageSwitch("workload image: switch waits for the container to be idle", sw)
+		logImageSwitch(ctx, "switch waits for the container to be idle", sw)
 	}
 	err := s.applyImageSwitch(ctx, sw)
 	switch {
@@ -381,7 +381,7 @@ func (s *Service) ConfirmIdleImageSwitches(ctx context.Context, now time.Time) e
 			continue
 		}
 		if err := s.confirmIdleImageSwitch(ctx, sw.ID, now); err != nil {
-			slog.Warn("workload image: confirming an idle switch failed", "switch", sw.ID, "definition", sw.ContainerID, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "confirming an idle switch failed", imageLogFields{Switch: sw.ID, Definition: sw.ContainerID, Code: imageErrCode(err)})
 			errs = append(errs, err)
 		}
 	}
@@ -426,7 +426,7 @@ func (s *Service) confirmIdleImageSwitch(ctx context.Context, id string, now tim
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, sw); err != nil {
 		return err
 	}
-	logImageSwitch("workload image: switch applied", sw)
+	logImageSwitch(ctx, "switch applied", sw)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil
 }
@@ -508,7 +508,7 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 			continue
 		}
 		if err := s.rollBackFailedImageSwitch(ctx, c, waiting, values, settingsOK, now); err != nil {
-			slog.Warn("workload image: rolling back a failed auto switch failed", "definition", c.ID, "err", err)
+			logImageStep(ctx, slog.LevelWarn, "rolling back a failed auto switch failed", imageLogFields{Definition: c.ID, Code: imageErrCode(err)})
 			errs = append(errs, err)
 		}
 	}
@@ -665,7 +665,7 @@ func (s *Service) rollBackAutoImageSwitchLocked(ctx context.Context, id, code st
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, done); err != nil {
 		return none, none, false, err
 	}
-	logImageSwitch("workload image: auto switch rolled back, its start failed", done)
+	logImageSwitch(ctx, "auto switch rolled back, its start failed", done)
 	return sw, back, queued, nil
 }
 
@@ -685,10 +685,10 @@ func (s *Service) settleAutoImageSwitchLocked(ctx context.Context, orig routing.
 		return
 	}
 	if err := s.routes.UpdateWorkloadImageSwitch(ctx, want); err != nil {
-		slog.Warn("workload image: settling an auto switch after its rollback failed failed", "switch", orig.ID, "definition", orig.ContainerID, "err", err)
+		logImageStep(ctx, slog.LevelWarn, "settling an auto switch after its rollback failed failed", imageLogFields{Switch: orig.ID, Definition: orig.ContainerID, Code: imageErrCode(err)})
 		return
 	}
-	logImageSwitch("workload image: auto switch settled after its rollback failed", want)
+	logImageSwitch(ctx, "auto switch settled after its rollback failed", want)
 }
 
 // reopenAutoImageSwitch puts the auto switch orig back as it was, under

@@ -855,8 +855,9 @@ func (s *Service) DismissWorkloadImageProblem(ctx context.Context, principal aut
 	if err := s.routes.DismissWorkloadImageProblem(ctx, key, principal.UserID, s.clock().UTC()); err != nil {
 		return err
 	}
-	slog.Info("workload image: problem dismissed", "kind", p.Kind, "code", p.Code, "image", p.Image, "version", p.Version,
-		"server_id", p.ServerID, "job_id", p.JobID, "switch_id", p.SwitchID, "user_id", principal.UserID)
+	logImageStep(ctx, slog.LevelInfo, "problem dismissed", imageLogFields{
+		Image: p.Image, Version: p.Version, Server: p.ServerID, Job: p.JobID, Switch: p.SwitchID, State: p.Kind, Code: p.Code,
+	})
 	return nil
 }
 
@@ -946,8 +947,9 @@ func (s *Service) retryImageCopy(ctx context.Context, principal auth.Token, p im
 		return imageRetryRefused(code)
 	}
 	s.startImageCopies(ctx, []routing.StorageJob{job})
-	slog.Info("workload image: problem retried", "kind", p.Kind, "code", p.Code, "image", p.Image, "version", p.Version,
-		"server_id", p.ServerID, "job_id", p.JobID, "retry_job_id", job.ID, "user_id", principal.UserID)
+	logImageStep(ctx, slog.LevelInfo, "problem retried", imageLogFields{
+		Image: p.Image, Version: p.Version, Server: p.ServerID, Job: job.ID, Switch: p.SwitchID, State: p.Kind, Code: p.Code,
+	})
 	return nil
 }
 
@@ -972,8 +974,9 @@ func (s *Service) retryImageDrift(ctx context.Context, principal auth.Token, p i
 	if err := s.routes.DismissWorkloadImageProblem(ctx, driftResetKey(p.ServerID, p.digest), principal.UserID, s.clock().UTC()); err != nil {
 		return err
 	}
-	slog.Info("workload image: self-heal bound reset", "image", p.Image, "version", p.Version, "index_digest", p.digest,
-		"server_id", p.ServerID, "user_id", principal.UserID)
+	logImageStep(ctx, slog.LevelInfo, "self-heal bound reset", imageLogFields{
+		Image: p.Image, Version: p.Version, Server: p.ServerID, Code: p.Code,
+	})
 	job, code, err := s.insertImageCopy(ctx, imageRolloutPrincipal, plan, dst, ImageCopyReasonSelfHeal, "")
 	if err != nil {
 		return err
@@ -981,8 +984,9 @@ func (s *Service) retryImageDrift(ctx context.Context, principal auth.Token, p i
 	if code != "" {
 		return imageRetryRefused(code)
 	}
-	slog.Info("workload image: missing on the server, copying it again", "image", p.Image, "version", p.Version,
-		"index_digest", p.digest, "server_id", p.ServerID, "state", WorkloadImageStateMissing, "job_id", job.ID)
+	logImageStep(ctx, slog.LevelInfo, "missing on the server, copying it again", imageLogFields{
+		Image: p.Image, Version: p.Version, Server: p.ServerID, Job: job.ID, State: WorkloadImageStateMissing,
+	})
 	s.startImageCopies(ctx, []routing.StorageJob{job})
 	return nil
 }
