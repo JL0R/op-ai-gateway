@@ -4831,6 +4831,8 @@ const de = {
   vendorAccountSharedBy: 'Geteilt von',
   vendorAccountDeleted: 'gelöscht',
   vendorAccountDeletedTooltip: 'Dieser Anbieter wurde gelöscht; Werte Stand {date}.',
+  // The same without a date, for a row whose deletion time is missing or unreadable.
+  vendorAccountDeletedTooltipNoDate: 'Dieser Anbieter wurde gelöscht.',
   vendorAccountShareTitle: 'Freigabe',
   vendorAccountShareIntro:
     'Legt fest, wie weit dieses Anbieter-Konto mit den Mitverwaltern seiner Verwaltungsgruppen geteilt wird.',
@@ -11702,6 +11704,8 @@ const en: PortalMessages = {
   vendorAccountSharedBy: 'Shared by',
   vendorAccountDeleted: 'deleted',
   vendorAccountDeletedTooltip: 'This provider has been deleted; figures are as of {date}.',
+  // The same without a date, for a row whose deletion time is missing or unreadable.
+  vendorAccountDeletedTooltipNoDate: 'This provider has been deleted.',
   vendorAccountShareTitle: 'Sharing',
   vendorAccountShareIntro:
     'Sets how far this provider account is shared with the co-managers of its management groups.',

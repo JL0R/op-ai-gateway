@@ -136,6 +136,26 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       ).toEqual({ text: `${t.vendorOpenAI} · Team key`, deleted: true, title: tooltip });
     });
 
+    it('uses the date-less tooltip when the deletion time is missing or invalid', () => {
+      for (const account_deleted_at of [undefined, '', 'not-a-date']) {
+        expect(
+          serverLabel(
+            t,
+            row({
+              account_id: FULL_ID,
+              account_name: 'Team key',
+              account_deleted: true,
+              account_deleted_at,
+            }),
+          ),
+        ).toEqual({
+          text: `${t.vendorOpenAI} · Team key`,
+          deleted: true,
+          title: t.vendorAccountDeletedTooltipNoDate,
+        });
+      }
+    });
+
     it('prefixes the tooltip with the full id when the deleted account name is withheld', () => {
       const label = serverLabel(
         t,

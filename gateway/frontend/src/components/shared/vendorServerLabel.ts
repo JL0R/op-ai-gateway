@@ -79,9 +79,11 @@ export function serverLabel(t: Translation, row: ServerLabelRow): ServerLabel {
 
   if (!deleted) return idTitle ? { text, title: idTitle } : { text };
 
-  const tooltip = t.vendorAccountDeletedTooltip.replace(
-    '{date}',
-    formatDate(row.account_deleted_at, ''),
-  );
+  // A missing or unreadable deletion time gets the date-less wording rather
+  // than "figures are as of ."
+  const date = formatDate(row.account_deleted_at, '');
+  const tooltip = date
+    ? t.vendorAccountDeletedTooltip.replace('{date}', date)
+    : t.vendorAccountDeletedTooltipNoDate;
   return { text, deleted: true, title: idTitle ? `${idTitle}\n${tooltip}` : tooltip };
 }
