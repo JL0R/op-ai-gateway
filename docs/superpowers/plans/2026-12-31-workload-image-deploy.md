@@ -2460,7 +2460,7 @@ the storage's byte for byte.
   func (s *Service) WorkloadImageProblems(ctx context.Context, principal auth.Token) ([]WorkloadImageProblemDTO, error)
   func (s *Service) RetryWorkloadImageProblem(ctx context.Context, principal auth.Token, key string) error
   func (s *Service) DismissWorkloadImageProblem(ctx context.Context, principal auth.Token, key string) error
-  // routes: GET /api/portal/workload-images/problems; POST …/problems/{key}/retry; POST …/problems/{key}/dismiss
+  // routes: GET /api/portal/workload-image-problems; POST …/problems/{key}/retry; POST …/problems/{key}/dismiss
   ```
 - **The kinds and codes** (key = `kind|server|digest|code|job-or-switch id`, so a recurrence after
   a dismissal shows again):

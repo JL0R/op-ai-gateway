@@ -550,7 +550,7 @@ manages.
 - `POST /api/portal/workload-images/switches/{id}/rollback`.
 - `PUT /api/portal/workload-containers/{id}` and the agent template update gain
   `image_auto_update`.
-- `GET /api/portal/workload-images/problems`: the problems list, which also feeds the badge.
+- `GET /api/portal/workload-image-problems`: the problems list, which also feeds the badge.
 - System settings: `workload_images_auto_import`, `workload_images_retention`.
 
 ### 5.13 Portal sketch
