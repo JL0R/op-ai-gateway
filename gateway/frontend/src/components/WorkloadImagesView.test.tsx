@@ -22,6 +22,7 @@ const LIST: WorkloadImage[] = [
     versions: 3,
     platforms: ['linux/amd64', 'linux/arm64'],
     in_use: 2,
+    problems: 2,
   },
   {
     name: 'worker',
@@ -243,6 +244,9 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
         applied_at: null,
       })),
       forceWorkloadImageSwitch: vi.fn(),
+      listWorkloadImageProblems: vi.fn(async () => []),
+      retryWorkloadImageProblem: vi.fn(),
+      dismissWorkloadImageProblem: vi.fn(),
     } as unknown as WorkloadImagesApi;
     render(
       <ToastProvider>
@@ -251,6 +255,34 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     );
     return api;
   }
+
+  it('shows the problem count per image in the Status column and the problems panel', async () => {
+    renderView();
+    expect(await screen.findByText(t.workloadImagesColStatus)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageProblemsCount(2))).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageNoProblems)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: t.workloadImageProblemsTitle })).toBeInTheDocument();
+    expect(await screen.findByText(t.workloadImageProblemsNone)).toBeInTheDocument();
+  });
+
+  it('labels the missing and stalled matrix states', async () => {
+    const api = renderView();
+    const cell = DETAIL.versions[0].servers[0];
+    const version = {
+      ...DETAIL.versions[0],
+      servers: [
+        { ...cell, state: 'missing' },
+        { ...DETAIL.versions[0].servers[1], state: 'stalled' },
+      ],
+    };
+    (api.getWorkloadImage as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ...DETAIL,
+      versions: [version],
+    });
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    expect(await screen.findByText(t.workloadImageStateMissing)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageStateStalled)).toBeInTheDocument();
+  });
 
   it('lists reference builds with their state and next attempt', async () => {
     renderView();

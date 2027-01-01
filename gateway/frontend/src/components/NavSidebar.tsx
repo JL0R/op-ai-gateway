@@ -2,7 +2,7 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { Fragment } from 'react';
-import { Box, ListItemButton, ListItemIcon, ListItemText, Tooltip } from '@mui/material';
+import { Badge, Box, ListItemButton, ListItemIcon, ListItemText, Tooltip } from '@mui/material';
 import AdminPanelSettingsIcon from '@mui/icons-material/AdminPanelSettings';
 import type { CurrentUser } from '../api';
 import type { NavItem, Translation, View } from './shared/types';
@@ -28,6 +28,7 @@ export function NavSidebar({
   filesEnabled = false,
   mirrorEnabled = false,
   systemAdminMode = false,
+  attentionCounts,
   t,
 }: Readonly<{
   navItems: NavItem[];
@@ -66,6 +67,9 @@ export function NavSidebar({
   // (system scope withheld) until it elevates. The system/netbird/certificates/
   // logs items require the ELEVATED capability, not just the role -- see App.tsx.
   systemAdminMode?: boolean;
+  // An attention count per view (a badge on its entry, hidden at zero): the open
+  // workload image problems on "workloadImages".
+  attentionCounts?: Partial<Record<View, number>>;
   t: Translation;
 }>) {
   // Safe outside a ChatStoreProvider (returns false); when a background chat
@@ -162,7 +166,10 @@ export function NavSidebar({
         const label = t[item.labelKey];
         const isActive = item.id === view;
         const isStreaming = item.id === 'chat' && chatStreaming;
-        const ariaLabel = isStreaming ? `${label} · ${t.chatStreamingIndicator}` : label;
+        const attention = attentionCounts?.[item.id] ?? 0;
+        let ariaLabel = label;
+        if (isStreaming) ariaLabel = `${label} · ${t.chatStreamingIndicator}`;
+        else if (attention > 0) ariaLabel = `${label} · ${t.workloadImageProblemsBadge(attention)}`;
         const button = (
           <ListItemButton
             component="a"
@@ -191,7 +198,9 @@ export function NavSidebar({
             }}
           >
             <ListItemIcon sx={{ minWidth: 0, color: 'inherit' }}>
-              <Icon aria-hidden="true" size={19} strokeWidth={2.1} />
+              <Badge badgeContent={attention} color="error" max={99}>
+                <Icon aria-hidden="true" size={19} strokeWidth={2.1} />
+              </Badge>
             </ListItemIcon>
             {expanded && (
               <ListItemText

@@ -24,6 +24,8 @@ export interface WorkloadImage {
   versions: number;
   platforms: string[];
   in_use: number;
+  // Open problems (severity "problem") of the image's versions; info rows are not counted.
+  problems?: number;
 }
 
 // One copy of a version: the image package on a storage server.
@@ -250,7 +252,32 @@ export interface WorkloadImageImports {
   images?: ReferenceImageImport[];
 }
 
+// The actions a problem offers (portal.ProblemAction*).
+export type WorkloadImageProblemAction = 'retry' | 'switch_now' | 'dismiss';
+
+// One open problem of the workload images (portal.WorkloadImageProblemDTO).
+// key names the problem and its occurrence (kind|server|subject|code|id, with
+// "|"); remedy is a fixed English text; severity "info" rows are listed but not
+// counted. switch_id is set for the switch_now action.
+export interface WorkloadImageProblem {
+  key: string;
+  kind: string;
+  severity: 'problem' | 'info' | string;
+  code: string;
+  server_id?: string;
+  server_name?: string;
+  image?: string;
+  version?: string;
+  definition_id?: string;
+  job_id?: string;
+  switch_id?: string;
+  remedy: string;
+  since: string;
+  actions: WorkloadImageProblemAction[];
+}
+
 const switchesPath = '/api/portal/workload-images/switches';
+const problemsPath = '/api/portal/workload-image-problems';
 
 export function workloadImagesApi(fetcher: Fetcher) {
   return {
@@ -334,6 +361,22 @@ export function workloadImagesApi(fetcher: Fetcher) {
     // live work. 404 workload_image.switch_not_found, 409 workload_image.switch_not_waiting.
     forceWorkloadImageSwitch: (id: string) =>
       request<WorkloadImageSwitch>(fetcher, `${switchesPath}/${encodeURIComponent(id)}/force`, {
+        method: 'POST',
+      }),
+    // The open problems of the workload images the caller sees (problems first,
+    // then info rows; the server orders them).
+    listWorkloadImageProblems: async (): Promise<WorkloadImageProblem[]> => {
+      const res = await request<{ data: WorkloadImageProblem[] }>(fetcher, problemsPath);
+      return res.data;
+    },
+    // Retry / dismiss a problem by its key (204). 404 workload_image.problem_not_found,
+    // 409 workload_image.problem_action_unavailable or workload_image.retry_refused.
+    retryWorkloadImageProblem: (key: string): Promise<void> =>
+      requestNoContent(fetcher, `${problemsPath}/${encodeURIComponent(key)}/retry`, {
+        method: 'POST',
+      }),
+    dismissWorkloadImageProblem: (key: string): Promise<void> =>
+      requestNoContent(fetcher, `${problemsPath}/${encodeURIComponent(key)}/dismiss`, {
         method: 'POST',
       }),
   };

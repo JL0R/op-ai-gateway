@@ -37,6 +37,12 @@ const navItems: NavItem[] = [
     href: '/workload-containers',
     icon: Warehouse,
   },
+  {
+    id: 'workloadImages',
+    labelKey: 'workloadImages',
+    href: '/workload-images',
+    icon: Warehouse,
+  },
   { id: 'mcpServers', labelKey: 'mcpServers', href: '/mcp-servers', icon: Plug },
   { id: 'mirror', labelKey: 'mirrorNav', href: '/mirror', icon: Warehouse },
   { id: 'tools', labelKey: 'tools', href: '/tools', icon: Wrench },
@@ -86,6 +92,44 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       );
       expect(screen.getByRole('link', { name: t.chat })).toBeInTheDocument();
       expect(screen.queryByText(t.chat)).not.toBeInTheDocument();
+    });
+
+    it('shows the badge count from the attention counts', () => {
+      render(
+        <NavSidebar
+          navItems={navItems}
+          view="dashboard"
+          onSelect={vi.fn()}
+          currentUser={asUser('admin')}
+          expanded
+          storageEnabled
+          workloadEnabled
+          attentionCounts={{ workloadImages: 3 }}
+          t={t}
+        />,
+      );
+      const link = screen.getByRole('link', {
+        name: `${t.workloadImages} · ${t.workloadImageProblemsBadge(3)}`,
+      });
+      expect(link).toHaveTextContent('3');
+    });
+
+    it('hides the badge at zero', () => {
+      render(
+        <NavSidebar
+          navItems={navItems}
+          view="dashboard"
+          onSelect={vi.fn()}
+          currentUser={asUser('admin')}
+          expanded
+          storageEnabled
+          workloadEnabled
+          attentionCounts={{ workloadImages: 0 }}
+          t={t}
+        />,
+      );
+      const link = screen.getByRole('link', { name: t.workloadImages });
+      expect(link).not.toHaveTextContent(/\d/);
     });
 
     it('hides the system and logs items from non system-admins and fires onSelect', () => {

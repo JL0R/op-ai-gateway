@@ -41,6 +41,10 @@ import {
   type WorkloadImageImportApi,
 } from './WorkloadImageImportPanel';
 import {
+  WorkloadImageProblemsPanel,
+  type WorkloadImageProblemsApi,
+} from './WorkloadImageProblemsPanel';
+import {
   WorkloadImageRolloutDialog,
   type WorkloadImageRolloutApi,
 } from './WorkloadImageRolloutDialog';
@@ -62,7 +66,8 @@ export type WorkloadImagesApi = Pick<PortalApi, 'listWorkloadImages' | 'getWorkl
   WorkloadImageRolloutApi &
   WorkloadImageSwitchApi &
   WorkloadImageStorageApi &
-  WorkloadImageImportApi;
+  WorkloadImageImportApi &
+  WorkloadImageProblemsApi;
 
 // What the switch dialog of the detail panel is open for.
 type SwitchTarget =
@@ -82,7 +87,7 @@ export function shortIndexDigest(digest: string): string {
 
 function stateBadge(state: string) {
   if (state === 'ready') return 'active';
-  if (state === 'failed') return 'error';
+  if (state === 'failed' || state === 'missing' || state === 'stalled') return 'error';
   return 'standby';
 }
 
@@ -94,6 +99,8 @@ const STATE_LABEL: Record<string, MessageKey> = {
   preparing: 'workloadImageStatePreparing',
   ready: 'workloadImageStateReady',
   failed: 'workloadImageStateFailed',
+  missing: 'workloadImageStateMissing',
+  stalled: 'workloadImageStateStalled',
 };
 
 // The matrix cell's state text; an unknown state shows as it came.
@@ -523,11 +530,26 @@ export function WorkloadImagesView({
       value: (r) => String(r.versions),
       numeric: true,
     },
+    {
+      id: 'status',
+      label: t.workloadImagesColStatus,
+      value: (r) => String(r.problems ?? 0),
+      numeric: true,
+      render: (r) =>
+        r.problems ? (
+          <StatusChip status="error" label={t.workloadImageProblemsCount(r.problems)} />
+        ) : (
+          t.workloadImageNoProblems
+        ),
+    },
   ];
 
   return (
     <>
       <PageTitle title={t.workloadImages} subtitle={t.workloadImagesIntro} />
+      <Box sx={{ mb: 3 }}>
+        <WorkloadImageProblemsPanel t={t} api={api} onChanged={() => void reload()} />
+      </Box>
       <Panel
         titleId="workload-images-heading"
         title={t.workloadImagesListTitle}

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkloadImageProblem } from '../api';
+import { messages } from '../i18n';
+import { ToastProvider } from './shared/ToastProvider';
+import {
+  WorkloadImageProblemsPanel,
+  type WorkloadImageProblemsApi,
+} from './WorkloadImageProblemsPanel';
+
+afterEach(cleanup);
+
+const COPY_FAILED: WorkloadImageProblem = {
+  key: 'copy_failed|w1|sha256:abc|image.copy_stalled|job_1',
+  kind: 'copy_failed',
+  severity: 'problem',
+  code: 'image.copy_stalled',
+  server_id: 'w1',
+  server_name: 'Docker host',
+  image: 'web-app',
+  version: '20261230-1000',
+  job_id: 'job_1',
+  remedy: 'check the network path, then retry',
+  since: '2026-12-30T10:00:00Z',
+  actions: ['retry', 'dismiss'],
+};
+const WAITING: WorkloadImageProblem = {
+  key: 'waiting_idle|w1||image.switch_waiting_idle|sw_1',
+  kind: 'waiting_idle',
+  severity: 'problem',
+  code: 'image.switch_waiting_idle',
+  server_id: 'w1',
+  server_name: 'Docker host',
+  image: 'web-app',
+  switch_id: 'sw_1',
+  remedy: 'switch now or wait',
+  since: '2026-12-29T10:00:00Z',
+  actions: ['switch_now', 'dismiss'],
+};
+const NOT_ALLOWED: WorkloadImageProblem = {
+  key: 'predicted_refusal|w2|sha256:abc|image.not_allowed|',
+  kind: 'predicted_refusal',
+  severity: 'problem',
+  code: 'image.not_allowed',
+  server_id: 'w2',
+  server_name: 'Arm box',
+  image: 'worker',
+  remedy: 'add the entry',
+  since: '2026-12-30T10:00:00Z',
+  actions: ['dismiss'],
+};
+const INFO: WorkloadImageProblem = {
+  key: 'old_version|w1||image.newer_version_available|c1',
+  kind: 'old_version',
+  severity: 'info',
+  code: 'image.newer_version_available',
+  server_id: 'w1',
+  server_name: 'Docker host',
+  image: 'web-app',
+  remedy: 'switch to the latest',
+  since: '2026-12-30T10:00:00Z',
+  actions: ['dismiss'],
+};
+
+describe.each(['de', 'en'] as const)('WorkloadImageProblemsPanel [%s]', (locale) => {
+  const t = messages[locale];
+
+  function setup(rows: WorkloadImageProblem[], onChanged?: () => void) {
+    let current = rows;
+    const api = {
+      listWorkloadImageProblems: vi.fn(async () => current),
+      retryWorkloadImageProblem: vi.fn(async () => undefined),
+      dismissWorkloadImageProblem: vi.fn(async (key: string) => {
+        current = current.filter((p) => p.key !== key);
+      }),
+      forceWorkloadImageSwitch: vi.fn(async () => ({})),
+    } as unknown as WorkloadImageProblemsApi;
+    render(
+      <ToastProvider>
+        <WorkloadImageProblemsPanel t={t} api={api} onChanged={onChanged} />
+      </ToastProvider>,
+    );
+    return api;
+  }
+
+  it('lists problems with remedy and actions', async () => {
+    setup([COPY_FAILED, WAITING]);
+    expect(await screen.findByText(t.errorImageCopyStalled)).toBeInTheDocument();
+    expect(
+      screen.getByText(`${t.workloadImageProblemRemedy}: check the network path, then retry`),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/Docker host/).length).toBeGreaterThan(0);
+    expect(screen.getByText(t.workloadImageProblemsCount(2))).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {
+        name: `${t.workloadImageProblemRetry}: Docker host · web-app · 20261230-1000`,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', {
+        name: `${t.workloadImageProblemSwitchNow}: Docker host · web-app`,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('retry calls the endpoint and refreshes', async () => {
+    const onChanged = vi.fn();
+    const api = setup([COPY_FAILED], onChanged);
+    fireEvent.click(
+      await screen.findByRole('button', { name: new RegExp(`^${t.workloadImageProblemRetry}`) }),
+    );
+    await waitFor(() =>
+      expect(api.retryWorkloadImageProblem).toHaveBeenCalledWith(COPY_FAILED.key),
+    );
+    await waitFor(() => expect(api.listWorkloadImageProblems).toHaveBeenCalledTimes(2));
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('switch now forces the switch', async () => {
+    const api = setup([WAITING]);
+    fireEvent.click(
+      await screen.findByRole('button', {
+        name: new RegExp(`^${t.workloadImageProblemSwitchNow}`),
+      }),
+    );
+    await waitFor(() => expect(api.forceWorkloadImageSwitch).toHaveBeenCalledWith('sw_1'));
+    await waitFor(() => expect(api.listWorkloadImageProblems).toHaveBeenCalledTimes(2));
+  });
+
+  it('dismiss removes the row', async () => {
+    const api = setup([COPY_FAILED, WAITING]);
+    fireEvent.click(
+      (
+        await screen.findAllByRole('button', {
+          name: new RegExp(`^${t.workloadImageProblemDismiss}`),
+        })
+      )[0],
+    );
+    await waitFor(() =>
+      expect(api.dismissWorkloadImageProblem).toHaveBeenCalledWith(COPY_FAILED.key),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(t.errorImageCopyStalled)).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText(t.errorImageSwitchWaitingIdle)).toBeInTheDocument();
+  });
+
+  it('info rows are folded and not counted', async () => {
+    setup([COPY_FAILED, INFO]);
+    expect(await screen.findByText(t.workloadImageProblemsCount(1))).toBeInTheDocument();
+    expect(screen.queryByText(t.errorImageNewerVersionAvailable)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: t.workloadImageProblemsInfoTitle(1) }));
+    expect(screen.getByText(t.errorImageNewerVersionAvailable)).toBeInTheDocument();
+    expect(screen.getByText(t.workloadImageProblemsCount(1))).toBeInTheDocument();
+  });
+
+  it('offers the allowlist entry for a refused image and copies it', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    setup([NOT_ALLOWED]);
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageRolloutCopyEntry }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('op-images.invalid/worker'));
+  });
+
+  it('says so when there are no problems', async () => {
+    setup([]);
+    expect(await screen.findByText(t.workloadImageProblemsNone)).toBeInTheDocument();
+  });
+});
