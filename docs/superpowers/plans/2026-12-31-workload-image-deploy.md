@@ -1315,6 +1315,15 @@ the storage's byte for byte.
     (`ImageStatus()`), like `workloadHostCPU`;
   - the disk telemetry adds Docker's data root as `docker_root` when `Info` gave a readable
     `DockerRootDir`.
+- **The startup reconcile** (after step 3 of the wiring): every ledger record of kind `image`
+  whose job ID no store entry holds, and whose job is not in the current document, is removed
+  through `inst.RemoveImage`. This is the record a restart between commit and hand-over leaves
+  behind once the gateway drops the job. It runs on the startup goroutine, never on one that
+  `BinariesInUse` waits on.
+- **The shared space tracker** in `main.go` also covers the image root, so storage, install and
+  image copies reserve from one tracker.
+- **The VM adapter** maps the VM backend's `not_found` on `RemoveImage` to nil, so a VM image that
+  was never prepared does not block collection.
 
 - [ ] **Step 1: Write the failing tests.**
   - `TestFeatureRegistry` passes with the new entry (Since `0.43.0`, Version unchanged).
@@ -1323,6 +1332,9 @@ the storage's byte for byte.
     non-nil.
   - `TestSampleCarriesWorkloadImages`: a fake runtime with `ImageStatus` → `s.Workload.Images` is
     set; a runtime without it leaves no `images` key.
+  - `TestStartupReconcileRemovesOrphanImageRecords`: a ledger image record whose job no store entry
+    holds and that is absent from the document is removed at startup; one the document still
+    names is kept.
 - [ ] **Step 2: Run them to see them fail.** Command: `cd server-agent && go test . ./internal/agent/
   -run 'FeatureRegistry|ImageCheck|WiresImageStore|SampleCarriesWorkloadImages'`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
