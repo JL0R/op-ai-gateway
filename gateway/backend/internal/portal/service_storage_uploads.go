@@ -849,8 +849,9 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		}
 	}
 	var err error
+	retainImage := ""
 	if !rejected {
-		err = s.settleIngestPackageLocked(ctx, job, out)
+		retainImage, err = s.settleIngestPackageLocked(ctx, job, out)
 		var refusal *ingestRefusal
 		switch {
 		case errors.Is(err, routing.ErrStoragePackageExists):
@@ -879,6 +880,10 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		return err
 	}
 	s.transferDocumentChanged(job.SourceServerID)
+	if retainImage != "" && !rejected {
+		// The retention deletes take catalogMu themselves.
+		s.retainWorkloadImages(context.WithoutCancel(ctx), job.SourceServerID, retainImage)
+	}
 	return nil
 }
 
@@ -906,12 +911,14 @@ func (s *Service) lateIngestRacedLocked(ctx context.Context, job routing.Storage
 
 // settleIngestPackageLocked gives the package of a settling upload or import
 // its state. A job that is already terminal (a cancel won the race) and a
-// package that is gone or no longer ingesting are left alone. Call with
-// catalogMu held.
-func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+// package that is gone or no longer ingesting are left alone. retainImage
+// is the name of an image package it made ready: the caller runs the image
+// retention of that name (retainWorkloadImages) once catalogMu is released
+// and the job is finished. Call with catalogMu held.
+func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) (retainImage string, err error) {
 	pkg, ok, err := s.ingestPackageToSettleLocked(ctx, job)
 	if err != nil || !ok {
-		return err
+		return "", err
 	}
 	if out.State != routing.StorageJobDone {
 		code := out.ErrorCode
@@ -921,7 +928,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 				code = StorageErrJobCancelled
 			}
 		}
-		return s.failIngestPackage(ctx, pkg, code)
+		return "", s.failIngestPackage(ctx, pkg, code)
 	}
 	hfPaths := map[string]string{}
 	if snap, ok := parseStorageSnapshot(job); ok {
@@ -936,7 +943,10 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		size += f.Size
 	}
 	if pkg.Kind == routing.StorageKindImage {
-		return s.settleImagePackageLocked(ctx, pkg, out.Result.Image, files, size)
+		if err := s.settleImagePackageLocked(ctx, pkg, out.Result.Image, files, size); err != nil {
+			return "", err
+		}
+		return pkg.Name, nil
 	}
 	entries, unpacked := "", int64(0)
 	descriptorJSON, platform := "", pkg.Platform
@@ -949,7 +959,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 			platform = descPlatform
 		}
 	}
-	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
+	return "", s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
 		Files:          files,
 		EntriesJSON:    entries,
 		DescriptorJSON: descriptorJSON,

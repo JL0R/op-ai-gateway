@@ -346,6 +346,8 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	ListWorkloadContainers(context.Context, auth.Token) ([]WorkloadContainerDTO, error)
+	WorkloadImages(context.Context, auth.Token) ([]WorkloadImageDTO, error)
+	WorkloadImage(context.Context, auth.Token, string) (WorkloadImageDetailDTO, error)
 	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
 	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
 	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)

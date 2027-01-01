@@ -6057,6 +6057,30 @@ func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.T
 	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) WorkloadImage(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageDetailDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImage(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) WorkloadImages(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImages(ctx, t1)
+}
+
 func (_d *APIWithTracing) WorkloadInstanceLost(ctx context.Context, serverID string, containerID string) (b1 bool) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadInstanceLost")
 	defer span.End()

@@ -2179,6 +2179,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers+"/", s.handlePortalWorkloadContainerItem)
+	s.mux.HandleFunc(pathPortalWorkloadImages, s.handlePortalWorkloadImages)
+	s.mux.HandleFunc(pathPortalWorkloadImages+"/", s.handlePortalWorkloadImageItem)
 	s.mux.HandleFunc("/api/portal/storage-servers/", s.handlePortalStorageServerItem)
 	s.mux.HandleFunc("/api/portal/mirror/", s.handlePortalMirror)
 	s.mux.HandleFunc("/api/portal/storage-jobs/", s.handlePortalStorageJobItem)

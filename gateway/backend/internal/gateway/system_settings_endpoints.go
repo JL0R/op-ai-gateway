@@ -140,6 +140,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.mcp_call_retention_days_invalid", "MCP call retention must be 1-3650 days", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrWorkloadImagesRetentionInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.workload_images_retention_invalid", "workload image retention must be 1-100 versions", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrTotpModeInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.totp_mode_invalid", "totp mode must be off, optional or required", ""))
 				return
