@@ -7891,6 +7891,23 @@ container logs) and the settings `workload_docker_allowed_images`,
 agent without the feature is pushed nothing and its containers read `agent_unsupported`, so no upgrade
 order is needed ([Workload Containers](workload-containers.md)).
 
+**`0.42.1` → `0.43.0` (workload image deploy) is MINOR, and one bump for the whole branch.**
+`agent.Features` gained `storage_images` and `workload_images` (§7, both declared unconditionally,
+constant `sinceStorageImages`). With `storage_images` a storage server accepts upload jobs of the
+package kind `image` and installs them as a verified canonical OCI image layout. With
+`workload_images` a workload server takes image copies into its image root
+(`workload_image_dir`, file and environment only, no flag form), imports them into Docker (with an
+identity check) or prepares them for the VM backend, starts `op-images.invalid` references only
+from that store and never pulls them, keeps the workload document's `held_images` and collects
+what nothing names. The sample gained the `workload` block's `images` (the image states, the
+allowlist verdict per image name, the Docker image store), a container entry's `running_image`,
+the `install` block's `images_dir` and the disk kinds `workload_images` and `docker_root`; the
+transfer report gained the phases `importing` and `preparing`. The gateway gained migration 172 and
+sends image uploads, image copies and the new document keys only to an agent that declares the
+matching feature, so no upgrade order is needed
+([Workload Images](workload-images.md), [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid),
+[ADR-199](../09-architecture-decisions.md#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)).
+
 **`0.42.0` → `0.42.1` (Docker API floor) is PATCH.** No `agent.Features` entry changed and no wire
 shape changed; what an operator and the gateway observe did. The workload Docker client speaks the
 lowest Engine API version an engine accepts, at least 1.41, with no upper bound

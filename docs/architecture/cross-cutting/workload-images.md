@@ -5,18 +5,31 @@ that image had to come from a registry the operator runs or trusts, reachable fr
 workload server. **Workload images** keep the image on the **storage servers** instead: an
 image is a storage package of the kind `image` (a multi-platform OCI image, kept as a
 canonical OCI image layout), filled from an uploaded OCI archive, listed in a portal catalog
-and referenced by a name under a reserved host that never resolves.
+and referenced by a name under a reserved host that never resolves. From the catalog an operator
+**rolls an image out** onto workload servers: a copy job moves the host's platform of it onto
+the server, and the server's agent imports it into its local Docker daemon or prepares it for
+its VM backend. A definition that names the image then starts from that local copy; the
+reserved host is never pulled.
 
-This chapter describes what the first stage of that feature does: the reference form, the
-storage kind and its on-disk layout, the upload and its verification, the catalog and its
-"latest", retention, the API and the portal view. The later stages (copies to workload servers
-and the local import, switching, the reference build and the monitoring) are listed in
-[§10](#10-later-phases); nothing in them is described as behaviour here.
+This chapter describes what the first two stages of that feature do. The first: the reference
+form, the storage kind and its on-disk layout, the upload and its verification, the catalog and
+its "latest", retention ([§1](#1-the-reference-form) to [§5](#5-retention)). The second: the
+rollout and its predicted refusals ([§8](#8-rollout-to-workload-servers)), the copy onto the
+workload server ([§9](#9-the-copy-on-the-workload-server)), the image store and the local import
+([§10](#10-the-image-store-and-the-local-import)), the start of a delivered image
+([§11](#11-starting-a-delivered-image)), the held images and the collection
+([§12](#12-held-images-and-collection)) and the states and the matrix
+([§13](#13-states-and-the-matrix)); the API and the portal view cover both. The later stages
+(switching, the reference build and the monitoring) are listed in
+[§17](#17-later-phases); nothing in them is described as behaviour here.
 
-Decision record: [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid).
+Decision records: [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
+(the storage kind and the reference form) and
+[ADR-199](../09-architecture-decisions.md#adr-199--images-reach-workload-servers-as-storage-copies-with-a-local-import-never-by-a-pull-of-the-reserved-host)
+(the copy and the local import).
 Related chapters: [Storage Servers](storage-servers.md) (the catalog, uploads, ledger and
 copy jobs this builds on) and [Workload Containers](workload-containers.md) (the definitions
-that pin an image and the agent's local image policy).
+that pin an image, the agent's local image policy and the VM backend).
 
 ## Intent, guarantees and the approaches taken
 
@@ -27,7 +40,7 @@ every workload server. That registry is the last external dependency of an other
 self-contained deployment, and the place where versions drift between servers. The images
 move onto the storage servers, which the deployment already has.
 
-**Guarantees** (the first stage):
+**Guarantees** (the first stage, the upload and the catalog):
 
 - A stored image is exactly the image the archive declared: every blob is verified against
   its digest, and the catalog's digest is the digest of a canonical index the storage agent
@@ -43,12 +56,30 @@ move onto the storage servers, which the deployment already has.
 - The catalog shows a caller only what the caller may read: the images of the storage servers
   whose catalog the caller may read, and the definitions the caller manages.
 
-**Not in scope of this stage:** moving an image onto a workload server or running it there,
-changing any agent-local image policy (the allowlist
-`workload_docker_allowed_images` stays the only gate, [Workload Containers](workload-containers.md)),
-building images inside the gateway, pulling images from a registry into storage, and
-signatures or attestations (the trust root is the operator's own build plus the authenticated
-upload; digests bind every step after that).
+**Guarantees** (the second stage, the rollout and the local import):
+
+- An image on the reserved host is **never pulled** by a workload server, by Docker or by the VM
+  backend: it starts only from the copy the agent imported, else it waits as
+  `image_not_delivered`.
+- The agent's allowlist stays the agent's decision: the gateway predicts its verdict from the
+  agent's own report and names the entry to add, but never sends or widens an allowlist.
+- A workload server receives only its own platform of an image (the index, that platform's
+  manifest, config and layers), each blob verified against its digest; the gateway checks the
+  done report against the platform it asked for.
+- What the agent imports is checked after the import: the Docker image ID must be the digest the
+  catalog names for that platform, else the image is removed again (`image.import_mismatch`).
+- The agent removes only images its image store imported, and only once no current entry, no
+  running instance and no held image names them; the gateway holds a delivered version until it
+  is superseded, so a fresh delivery is not collected before anything runs it.
+- An agent without the feature `workload_images` receives a byte-identical workload document
+  and is never sent an image copy.
+
+**Not in scope of these stages:** moving a definition onto another version (switching),
+changing any agent-local image policy (the allowlist `workload_docker_allowed_images` stays the
+only gate, [Workload Containers](workload-containers.md)), building images inside the gateway,
+pulling images from a registry into storage, re-copying an image a server lost (drift and
+self-heal), and signatures or attestations (the trust root is the operator's own build plus the
+authenticated upload; digests bind every step after that).
 
 | Question | Chosen | Rejected, and why |
 |---|---|---|
@@ -58,6 +89,11 @@ upload; digests bind every step after that).
 | How bytes enter | **The existing chunked upload** of one OCI archive ([§3](#3-uploads-and-their-codes)), verified by the storage agent | A dedicated image protocol: a second upload path to secure and keep in step |
 | What "newest" means | **Build time, else first catalogued**, never import order ([§4](#4-the-catalog-and-latest)) | Upload order: an older build uploaded later would become "latest" |
 | What retention keeps | **The newest N ready versions per storage server plus anything pinned** ([§5](#5-retention)) | Keeping everything: the volume fills. A plain age cut: it could remove a pinned version |
+| How an image reaches a workload server | **A copy job of the image package** onto the workload server, then a **local import** by its agent ([§8](#8-rollout-to-workload-servers) to [§10](#10-the-image-store-and-the-local-import)) | The storage server serving the catalog as a registry through the storage mirror's OCI adapter, pulled at start: the reference would be rewritten per server (so allowlist entries and definitions would differ per server), every server would need a mirror profile, and VM hosts would wait for the mirror's VM path |
+| What a workload server pulls | **Only its own platform**: the index, that platform's manifest, config and layers ([§9](#9-the-copy-on-the-workload-server)) | The whole multi-platform package: up to twice the bytes, for layers the host can never run |
+| How Docker learns the image | **`POST /images/load` of a tar the agent streams from the verified layout**, then an identity check by ID ([§10](#10-the-image-store-and-the-local-import)) | A pull from a local registry the agent would run: a second server on the host, and Docker's pull keeps no record the agent can collect by |
+| When a delivered image may be removed | **When no entry, no running instance and no held image names it**; the gateway holds every delivery until a newer one supersedes it ([§12](#12-held-images-and-collection)) | Removing what no entry names: a rollout of a version nothing pins yet would be collected before anything used it. Holding every delivery forever: the image root fills, and storage retention could no longer remove old versions |
+| What the preview says about refusals | **The verdict the agent would give, predicted** from the agent's own sample (its allowlist verdict per image name, its image root, its free space) in a fixed order ([§8](#8-rollout-to-workload-servers)) | Letting the copy fail on the agent: the operator learns of a missing allowlist entry only after the job ran |
 
 ## 1. The reference form
 
@@ -72,7 +108,7 @@ op-images.invalid/<name>@sha256:<index digest>
 - `<name>` is an image name: 1 to 63 lower-case letters, digits, `.`, `_` or `-`, starting with a
   letter or digit, and a valid storage segment (`routing.ValidImageName`).
 - The digest is the **index digest**, so one reference works on `linux/amd64` and `linux/arm64`
-  hosts alike; each target will resolve its own platform.
+  hosts alike; each target resolves its own platform.
 - The digest pin stays the rule of [Workload Containers §3](workload-containers.md): tags and
   version labels only help to find a digest.
 
@@ -84,9 +120,11 @@ definition requires the canonical form. The catalog's used-by list and the reten
 definitions leniently: any reference on the reserved host that ends in `@sha256:<digest>`, with
 or without a tag, pins that digest.
 
-In this stage no agent acts on the reserved host yet (the agent's handling of it arrives with
-the copy stage, [§10](#10-later-phases)); the form is validated and catalogued so that
-definitions can already name a catalogued image.
+**On the agent**, an image whose host is `op-images.invalid` (`ociimage.RegistryHost`) in any
+spelling (compared without case and without a port) is never pulled. Only the canonical form
+can be delivered; another spelling of the host, or a malformed name or digest, is refused as
+`not_permitted` with the reason `image_ref_invalid` before any start
+([§11](#11-starting-a-delivered-image)).
 
 ## 2. The storage kind `image`
 
@@ -136,7 +174,7 @@ is needed, as for every upload.
 
 **The archive** is a tar of an OCI image layout: from `docker buildx build --output
 type=oci,dest=image.tar`, or from `docker save` on Docker 25 and later, which writes an OCI
-layout ([§8](#8-operator-notes)). The storage agent reads it in one streaming pass and builds
+layout ([§15](#15-operator-notes)). The storage agent reads it in one streaming pass and builds
 the canonical layout in the job's staging directory:
 
 - an index may be an OCI index, a Docker manifest list or a single manifest (wrapped in an
@@ -235,29 +273,57 @@ stay.
   the ingest. If the system settings cannot be read, nothing is deleted.
 
 Rollback targets and copies prepared for an upcoming switch are added to the protected set in
-the switching stage ([§10](#10-later-phases)).
+the switching stage ([§17](#17-later-phases)); the copies on workload servers are protected on
+those servers by the held images, not by storage retention ([§12](#12-held-images-and-collection)).
 
 ## 6. API
 
-Both routes need `gateway:use`, the workload module **and** the storage module on
-(`409 workload.module_disabled`, `409 storage.module_disabled`), and only answer `GET`.
+The catalog routes answer `GET` only, the rollout route `POST` only. All need `gateway:use`,
+the workload module **and** the storage module on (`409 workload.module_disabled`,
+`409 storage.module_disabled`).
 
 | Route | Answer |
 |---|---|
 | `GET /api/portal/workload-images` | `{"data":[…]}`, one item per image name, ordered by name: `name`, `latest_version` (empty while none is ready), `latest_index_digest`, `versions`, `platforms` (of the latest version), `in_use` |
-| `GET /api/portal/workload-images/{name}` | One image: `name`, `latest_version` and `versions[]` newest first, each with `version`, `reference`, `index_digest`, `image` (the package's image metadata), `created_at`, `storage[]` (`server_id`, `server_name`, `package_id`, `state`) and `used_by[]` (`container_id`, `name`, `workload_type`, `server_id`, `server_name`) |
+| `GET /api/portal/workload-images/{name}` | One image: `name`, `latest_version` and `versions[]` newest first, each with `version`, `reference`, `index_digest`, `image` (the package's image metadata), `created_at`, `storage[]` (`server_id`, `server_name`, `package_id`, `state`), `used_by[]` (`container_id`, `name`, `workload_type`, `server_id`, `server_name`) and `servers[]`, the version's row of the matrix ([§13](#13-states-and-the-matrix)) |
+| `POST /api/portal/workload-images/{name}/versions/{version}/rollouts` | Body `{"server_ids":[…]}`, 1 to 32 workload servers (each a safe segment; a repeated id counts once, request order kept). Answers `{"data":[…]}`, one row per server: `server_id`, `server_name`, `platform` (the image platform the server would receive, empty when its host platform is unknown), `bytes` (that platform's bytes), `eligible`, `reason` (the refusal code), `remedy` (what to do about it) and `job_id`. Without a query it is a **preview**; with `?confirm=1` every eligible row gets its queued copy job ([§8](#8-rollout-to-workload-servers)) |
+
+**A matrix cell** (`servers[]`) is `{server_id, server_name, source_server_id?, state, code,
+job_id, bytes_done, bytes_total, since}`: the version's state on one workload server the caller
+has the workload right on, sorted by server name, then id. `source_server_id` is the storage server
+the cell's copy job came from, where that job is listed. It is present **only when the caller may
+read that storage server** (`authorizeStorageCatalog`); otherwise the cell has no source, and the
+portal shows no link.
 
 An image name the caller sees no version of, an unknown name and an invalid name are all
-`404 workload_image.not_found` (no existence leak); a path with more than one segment is a plain
-404. Any other fault is `500 workload_image.request_failed` without request values. The
-image **upload** is the storage upload route ([§3](#3-uploads-and-their-codes)); the
-retention count is a system setting (`PUT /api/system/settings`, `system` right).
+`404 workload_image.not_found` (no existence leak); a path of another shape is a plain 404. The
+rollout's `{version}` is the `version` of one of the version's storage copies. A version that
+is unknown, invalid, invisible to the caller or without readable metadata is
+`404 workload_image.not_found` too. A rollout body that is no JSON object is
+`400 request.invalid_json`, one over 16 KiB `413 request.body_too_large`. No server, more than 32, or an id that is no safe segment is
+`400 workload_image.rollout_invalid`, with a message naming the rule. Any other fault is
+`500 workload_image.request_failed` without request values. The image **upload** is the storage
+upload route ([§3](#3-uploads-and-their-codes)). The retention count is a system setting
+(`PUT /api/system/settings`, `system` right).
+
+**A storage catalog copy refuses images.** `GET …/packages/{pkg}/copy-targets` and `POST
+…/packages/{pkg}/copies` ([Storage Servers §16.1](storage-servers.md#161-creating-copies)) answer
+`400 storage.copy_invalid` ("images are rolled out from the Workload images view") for a package
+of the kind `image`. Images reach workload servers only through the rollout route.
 
 **Rights.** Seeing an image needs the storage catalog read right on at least one storage server
 that holds it (`authorizeStorageCatalog`); a server the caller cannot read contributes nothing.
 The used-by list is limited to definitions the caller manages. Uploading needs the storage
-right on the target server. The automatic and the workload-server side (copies, switches) carry
-their own rights in the later stages.
+right on the target server. A rollout needs:
+
+- the **workload right** on each target (`authorizeWorkloadServer`, never the AI right: a
+  workload-only server has no `ai` role). A target without it is the row `server.not_found`,
+  without a name, and its refusal does not stop the others;
+- the storage catalog read right on the **source**: the source of a copy is the first ready
+  package of the version on a storage server the caller may read, by server id.
+
+The queued job records the caller as its initiator. The automatic steps of later stages act as
+the principal `system:image-rollout` (system scope), which no request can name.
 
 A future problems list will live at `/api/portal/workload-image-problems`, deliberately not
 under `/workload-images/`, so an image can never be named `problems`.
@@ -270,11 +336,22 @@ storage module are on) has:
 - **The list**: one row per image with its latest version and the first 12 hex digits of the
   latest index digest, its platforms, how many definitions use one of its versions and how many
   versions exist; a row opens the detail.
-- **The detail**: one card per version, newest first, with the version, the version label when it
-  differs, the origin, the date, a chip that copies the pinned reference, the platforms with
-  their size and layer count, the copies on the storage servers with their state, and the
-  definitions that use it. A version without metadata shows a pending note instead of a
-  reference.
+- **The detail**: the **matrix** first, then one card per version, newest first. The matrix has
+  one row per version and one column per workload server that has a state for any version. A
+  cell shows the state, the code's text for a failure, and the bytes: moved of total while a copy
+  runs, the size once ready. A cell whose copy job names its source storage server links to
+  `/storage-servers?server=<source id>&job=<job id>`. That page then opens the source's job list
+  once, and the list highlights the job. A version card shows the version, the version label
+  when it differs, the origin, the date, a chip that copies the pinned reference, the platforms
+  with their size and layer count, the copies on the storage servers with their state, and the
+  definitions that use it. A version without metadata shows a pending note instead of a reference
+  and has no rollout.
+- **The Roll out dialog** (a **Roll out** button per version card). It lists the workload servers
+  the caller manages, the first 32 preselected. **Preview** then shows one row per server: the
+  server, the platform it would receive, the size and the verdict. The verdict is eligible, or the
+  refusal's text with its remedy; for `image.not_allowed` the exact allowlist entry
+  `op-images.invalid/<name>` has a copy button. **Roll out** confirms and shows the queued jobs.
+  The detail reloads once a job was queued.
 - **The upload dialog**: the storage server (only servers the caller manages whose agent
   declares `storage_images`), the image name, the version (default the local time as
   `YYYYMMDD-HHMM`) and the archive file. It streams the file in chunks through the storage
@@ -284,9 +361,377 @@ storage module are on) has:
   aborts the upload and cancels the job; once all bytes are sent the verification is not
   cancelled.
 
-Every string exists in German and English ([Theming & i18n](theming-and-i18n.md)).
+The storage catalog offers no **Copy** action for an image package, and the storage job list
+names the phases `importing` and `preparing`. The performance view labels the disk kinds
+`workload_images` and `docker_root` ([§9](#9-the-copy-on-the-workload-server)). Every string
+exists in German and English ([Theming & i18n](theming-and-i18n.md)).
 
-## 8. Operator notes
+## 8. Rollout to workload servers
+
+A rollout copies one version onto workload servers as **copy jobs** of the image package, the
+existing copy job of [Storage Servers §16](storage-servers.md#16-copy-jobs)
+([ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)):
+the workload server pulls the bytes straight from the storage server's listener, never through
+the gateway. The gateway decides which platform each server gets and refuses what the server
+would refuse.
+
+**The verdict** (`planImageCopy`). For each target, the first refusal that applies wins:
+
+| # | Refusal | When |
+|---|---|---|
+| 1 | `image.server_offline` | The target's agent is not online, or its feature declaration is unknown in this gateway process |
+| 2 | `copy.agent_too_old` | The agent does not declare `workload_images` (agent older than 0.43.0) |
+| 3 | `copy.kind_not_configured` | The agent's `install` block does not report `images_dir` (no image root, or no Docker or VM backend to import into, [§9](#9-the-copy-on-the-workload-server)) |
+| 4 | `image.no_platform` | The image does not offer the host's platform (`linux-x86_64` is `linux/amd64`, `linux-aarch64` is `linux/arm64`; any other or an unknown host platform offers nothing) |
+| 5 | `image.not_allowed` | The agent's own allowlist verdict for the image name is `false`. The remedy is `add op-images.invalid/<name> to workload_docker_allowed_images`. An unknown verdict (none reported yet) refuses nothing |
+| 6 | `install.no_space` | The newest known free space of the volume holding the image root (disk kind `workload_images`) is below **3 ×** the platform's bytes: the staged blobs plus Docker's unpacked estimate. An unknown free space refuses nothing |
+| 7 | `image.no_source` | No ready copy of the version, on a storage server the caller may read, has a network path to the target (a storage server is never its own source) |
+| 8 | `copy.already_present` / `copy.already_running` | The version is `ready` on the target, or a copy of it is on its way (`queued`, `copying`, `verifying`, `importing`, `preparing`, [§13](#13-states-and-the-matrix)) |
+
+The preview runs exactly this verdict, so it predicts the refusals the copy would meet. The
+agent still decides at admission ([§9](#9-the-copy-on-the-workload-server)); the gateway reads
+the allowlist verdict off the agent's sample and never sees, sends or widens the allowlist
+itself ([Workload Containers §3.2](workload-containers.md#32-the-local-image-policy)).
+
+**Queueing** (`queueImageCopy`, `insertImageCopy`). An eligible target gets a copy job from the
+chosen source, natively (no WSL target), through the same insert as a storage catalog copy:
+
+- the job's snapshot is the package's plus the platform variant it delivers: `image`
+  (`index_digest`, `platform`, `manifest_digest`, `config_digest`, `bytes` of that platform),
+  `image_layers` (the platform's layer count), `image_other_blobs` (the manifest and config
+  digests of the image's other platforms) and `reason` (`rollout`; `switch`, `pre_copy` and
+  `self_heal` are reserved for the later stages). The package platform of the snapshot is the
+  image platform;
+- `bytes_total` is the platform's bytes plus `oci-layout`, `index.json` and the index blob;
+- a package that changed or became busy since the verdict is that row's code
+  (`storage.package_not_ready`, `storage.package_busy`), and a store failure on one target is
+  `storage.copy_failed` for that row only.
+
+After the inserts the storage policy pass runs, the queued jobs of each source are released,
+and each target's **workload document is pushed**, so its held images name the copy before the
+import ends ([§12](#12-held-images-and-collection)). The transfer document's copy entry carries the
+snapshot's `image` object, set exactly for a package of the kind `image`
+([Storage Servers §8](storage-servers.md#8-the-transfer-document-and-reports)).
+
+**Document pushes.** The gateway pushes a workload server's workload document when an image copy
+onto it is queued, when one ends (done, failed or cancelled) and, for every server whose agent
+declares `workload_images`, when a new catalog version becomes ready (an image ingest that
+settles as ready): each of these changes the document's held images or image names.
+
+**The done report** (`imageCopyResultMismatch`). The target pulls only its platform, so it
+reports a subset of the package's layout. The gateway accepts a done copy only when:
+
+- every reported file is a file of the snapshot, reported once, with the snapshot's size and
+  SHA-256;
+- `oci-layout`, `index.json`, the index blob and the platform's manifest and config blobs are
+  among them;
+- no reported blob is another platform's manifest or config (`image_other_blobs`);
+- the other blobs number **from 1 up to the platform's layer count**. A manifest may name one
+  layer twice, and a repeated layer is pulled once, so the count is a bound, not an equality;
+  a platform without layers has no other blob.
+
+Anything else fails the job `copy.result_invalid` ([Storage Servers §16.5](storage-servers.md#165-outcomes-cancel-and-progress)).
+The bound cannot prove that every layer arrived; the agent can: it pulls every layer the manifest
+names, verifies each blob and re-verifies the layout before its import, and reports `done` only
+after the import.
+
+## 9. The copy on the workload server
+
+The workload server's agent takes image copies through its installer, the same copy target as
+for binaries and models ([Storage Servers §16.4](storage-servers.md#164-the-target-pulls-verifies-and-installs)),
+into its own **image root**.
+
+**The image root** is `workload_image_dir` (file or environment `OP_AGENT_WORKLOAD_IMAGE_DIR`,
+no flag form; [config](../reference/config-env.md)). It defaults to `images` next to the runtime
+cache file while `workload_allow_docker` or `workload_allow_qemu` is set, and is empty
+otherwise. An explicit value must be absolute and must not overlap another managed directory
+or hold the install ledger (a startup error). A derived default that collides with one turns
+images off with one warning instead, so an upgraded agent still starts. Copies stage in
+`<image root>/.staging/<job>/` and install at `<image root>/<name>/<version>/`. The image store's
+index is `server-agent-images.json` next to the runtime cache (mode `0600`). The image root is
+reported in the disk telemetry as the kind `workload_images`, and Docker's data root as
+`docker_root` when the daemon names one the agent can read as a directory
+([Storage Servers §5](storage-servers.md#5-disk-telemetry)). The install ledger opens, and the
+installer starts, when an install directory **or** an image root is configured.
+
+**The image store exists** only with an image root and at least one backend that can import
+(the Docker client or the VM backend). A host **without an image store** sets no image root in
+its installer: an image copy fails `copy.kind_not_configured` at once, before any allowlist
+verdict. The sample's `install` block reports `images_dir: true` only while the image root is
+open, which is what the gateway's verdict reads.
+
+**The entry.** An image copy must carry `image` with one accepted platform, equal to the
+package's platform, a valid image name, version and digests (the index, manifest and config
+distinct), a size within the image limit (64 GiB), no category, variant, shared-package fields or
+WSL target, and files that are only `oci-layout`, `index.json` and `blobs/sha256/<64 hex>`
+(each blob's SHA-256 its name), including the layout files and the index, manifest and config
+blobs. Otherwise it is `copy.invalid_job`; `image` on a copy of another kind is too.
+
+**Admission**, before any byte moves, in this order:
+
+1. the **image check**:
+   - the agent's allowlist must admit `op-images.invalid/<name>`
+     (`workload_docker_allowed_images`, or `workload_docker_allow_gateway_images`), else
+     `image.not_allowed`;
+   - the copy's platform must be the host's (`linux/amd64` or `linux/arm64`), else
+     `image.no_platform`;
+   - `workload_allow_docker` or `workload_allow_qemu` must be set, else
+     `copy.kind_not_configured`;
+2. the final path `<image root>/<name>/<version>` (`copy.kind_not_configured` without an image
+   root or an image store, `install.ledger_unavailable` without the ledger);
+3. the final path must be free. A layout of another job already there is
+   `install.target_exists`;
+4. the space: the bytes it pulls plus Docker's unpacked estimate of twice the platform's bytes,
+   reserved on the image root's volume, else `install.no_space`. On a host that is also a
+   storage server the storage transfers, the installs and the image copies reserve from one
+   shared space tracker, so none overcommits a volume another writes to.
+
+**The pull** takes `oci-layout`, `index.json` and the index blob first. The index must list the
+copy's `manifest_digest` for its platform (the gateway's digest is not taken on trust), else
+`image.manifest_invalid`. Then it takes the manifest blob, parses it, and pulls its config and
+layers in manifest order. A config other than the copy's `config_digest`, or a size other than
+the manifest's, is `image.manifest_invalid`; a layer the package does not hold is
+`image.blob_missing`. Every other file of the package (the other platforms' blobs) is skipped,
+and the job's byte total becomes the sum of the pulled files. Every file is verified against its
+SHA-256 as for any copy.
+
+**Install and hand-over.** The pulled files are installed like a model's (rename into the final
+path, a ledger record) as a record of the kind `image` whose files are the pulled ones; hard-link
+deduplication never applies. The job then reports the phase **`importing`** and hands the record
+to the workload runtime's image store ([§10](#10-the-image-store-and-the-local-import)), which may
+report **`preparing`**. The job is `done` only once the import returned, and its result lists the
+pulled files. A failed import removes the record and its files and fails the job with the
+import's code (`image.import_failed` when it has none).
+
+**Image records are no installed packages.** They are left out of the installed inventory
+([Storage Servers §19](storage-servers.md#19-installed-packages-and-their-deletion)); a document
+delete naming one fails `install.image_not_deletable`. Their lifetime belongs to the image store,
+which removes a record when it collects the image ([§12](#12-held-images-and-collection)).
+
+**Restarts.** The agent can stop between the commit and the end of the hand-over:
+
+- A committed image record of the job itself at admission skips the pull. It reserves only the
+  unpacked estimate and hands the record over again; the ledger alone never makes an image job
+  `done`. A cancel while the installer closes keeps the record for the next start; a cancel of a
+  job that left the document removes it.
+- The **startup reconcile** removes every committed image record whose job no image store entry
+  holds and that the **cached** transfer document does not name. It reads only the cached
+  document and removes nothing when there is none. It runs on the startup goroutine, after the
+  installer exists.
+- A **second reconcile** runs once, on its own goroutine, after the first live transfer document
+  (a 200, a 304 or a push) reached the installer: the cached document may still name a job the
+  gateway dropped while the agent was down.
+
+## 10. The image store and the local import
+
+The image store (`internal/wlrt/images`) imports the installed layouts into the host's backends
+and keeps a persisted index of what it imported.
+
+**Import.** The store first re-verifies the layout at its path below the image root
+(`ociimage.OpenPlatform`: the index blob, then only the platform's manifest, config and
+layers, each re-hashed) and checks that it is the image the copy names (index, manifest and
+config digest), else `image.import_mismatch` or the layout's own `image.*` code. It then
+imports into **each** backend present:
+
+- **Docker.** The store reads the daemon's image store from `GET /info`: a `DriverStatus` value
+  `io.containerd.snapshotter.v1` is the **containerd** image store, anything else the
+  **classic** store. It streams a tar through `POST /images/load?quiet=1` from the staged blobs
+  (the layers as stored, compressed or not) and reads the whole answer stream, since a failed
+  load can answer HTTP 200 with the error only in the stream. It then checks the identity:
+  - **classic:** a docker-archive (`manifest.json` with `Config`, `Layers` and `RepoTags`).
+    The image inspected as `sha256:<config digest>` must have the **config digest** as its ID;
+  - **containerd:** the OCI layout with an `index.json` narrowed to the platform's manifest,
+    annotated `io.containerd.image.name`. The image inspected by its tag must have the
+    **platform manifest digest** as its ID. That store does not address an image by its config
+    digest, so the config is checked through the layout the store verified itself.
+  The tag is `op-images.invalid/<name>:<version>`, or `op-images.invalid/<name>:idx-<index hex>`
+  for a version Docker's tag grammar refuses. It only names the image for collection: starts and
+  checks go by ID. A load and its check are bounded by 15 minutes (`image.import_timeout`); any
+  other daemon failure is `image.import_failed`, with the reason class logged, never the daemon's
+  text. A failed check removes what the load produced and is `image.import_mismatch`.
+- **VM.** The store reports **`preparing`** and asks the VM backend to prepare the image's rootfs
+  ahead ([§11](#11-starting-a-delivered-image)), bounded by 6 minutes (`image.prepare_timeout`;
+  any other failure `image.prepare_failed`), so the first start waits for neither a download
+  nor a preparation.
+
+An import is **idempotent**: a backend that already holds the reference (a Docker image that
+still inspects under its ID, a prepared VM image) is not asked again, so the installer may hand
+the same record over after every restart. The job joins the entry's jobs. A reference whose
+platform manifest changed is imported anew, and its earlier Docker image is removed afterwards.
+Every state change writes one log line with the image, the version, the job and the code, never a
+path. The code `image.docker_store_unsupported` is reserved: both Docker image stores keep a
+checkable identity, so no daemon produces it.
+
+**The index** (`server-agent-images.json`) keeps, per reference
+(`op-images.invalid/<name>@<index digest>`), the name, version, platform, manifest and config
+digests, the copy jobs that delivered it, the Docker store, image ID and tag, whether the VM
+prepared it, and when it was imported. It is written through a synced temp file and a rename. A
+file that cannot be read or decoded, or that holds a malformed entry, is renamed aside to
+`<index>.corrupt-<unix seconds>` and logged without its path; the well-formed entries are kept
+and written back. Only finished imports are persisted; an import in flight or a failure lives in
+memory.
+
+**Re-verification.** The store re-reads the daemon (`GET /info`) and inspects every Docker image it
+holds at start and **before every sample**, bounded by the sample interval. An image whose ID is
+gone (a prune) or that lives in another image store than the daemon's now reads `missing`, and
+one found again reads `present`; an unreachable daemon changes nothing. The check at start is
+bounded to about **5 s** (a daemon that accepts connections but does not answer delays the
+start by that much at most, logged once).
+
+## 11. Starting a delivered image
+
+The local image policy runs first, on the reference as named: the digest pin and the allowlist
+of [Workload Containers §3.2](workload-containers.md#32-the-local-image-policy) apply unchanged
+(`image_digest_required`, `image_not_allowed`). An image on the reserved host in another
+spelling, or without a valid name and digest, is then `not_permitted` with
+`image_ref_invalid`.
+
+- **Docker:** the container is created from the Docker image ID the store holds
+  (`CreateConfig.Image = <ID>`); Docker is **never asked to pull** the reserved host. An image the
+  store does not hold, or one Docker lost since, is `backoff` with the reason
+  **`image_not_delivered`**. A request waiting for such a start is answered at once with that
+  reason instead of after the backoff or the startup timeout. A request that arrives once the
+  image is delivered cancels the backoff and starts the container at once.
+- **VM:** the VM backend resolves the reference through its **disk source**, which hands every
+  other host to the OCI pull unchanged. For the reserved host it asks the image store for the
+  platform image (config and layers re-read and re-verified from the layout). It hard-links each
+  layer into the VM backend's blob store (a copy across file systems, a temporary file renamed
+  into place), and prepares the rootfs as after a pull. The blob store and the image root then
+  share the layer **inodes**; the bytes stay until both links are gone. No registry request is
+  made and no `pulling` state is shown. An image the store does not give, or a layer without its
+  file, is `image_not_delivered`; a link that fails otherwise, or a start that gives up, is
+  `rootfs_prepare_failed`. The OCI pull's per-layer size check (`too_large`) does not apply to a
+  delivered image: a layer too large for `workload_vm_rootfs_max_mb` fails the preparation as
+  `rootfs_prepare_failed`.
+
+A container entry's status carries `running_image`, the reference its running instance was
+started from ([Workload Containers §3.7](workload-containers.md#37-status-in-the-telemetry-sample)).
+
+## 12. Held images and collection
+
+**The document keys.** The workload document of an agent that declares `workload_images` gains
+two keys ([Workload Containers §2](workload-containers.md#2-the-workload-document-and-its-delivery)):
+
+- `held_images`: `[{image, reason}]`, sorted by image, then reason, the storage-delivered
+  references the agent must keep although no container entry names them. The reason is `next`
+  in this stage; `rollback` is reserved for switching;
+- `image_names`: the image names the server's definitions pin first, sorted, then every other
+  catalogued name, sorted, at most 64 in all. The agent reports its allowlist verdict for each.
+
+Neither key enters any `spec_hash`; both enter the ETag, so a change is pushed. An agent without
+`workload_images` gets neither key, and its document is **byte for byte** what it was before the
+feature. A server without an enabled kind still gets both keys (and no containers), so a
+feature agent keeps what is delivered and pinned there. A catalog read that fails fails the
+document's derivation (`500 workload_config.read_failed`), never an empty hold list. The
+document's size budget counts both keys.
+
+**What the gateway holds** (`heldImagesIn`), each as `next`:
+
+- a reference a definition on the server pins that **no entry of the document names** (the
+  server runs no kind, or the entry needs a feature the agent lacks). The agent keeps only what the
+  document names, so without it the image would be gone once the definition runs again;
+- for each pinned image, the **latest** catalogued version when it ranks newer than the pinned
+  one (the retention ranking of [§5](#5-retention)); a pin the catalog does not know holds nothing;
+- every **queued or running** image copy onto the server, unless a definition pins its version;
+- per image name, the **single newest-ranked done copy** onto the server, while its version is
+  still catalogued and ranks newer than every catalogued version of that name a definition on
+  the server pins.
+
+**Failed and cancelled copies are never held.** The bound on done copies lets the agent collect a
+superseded delivery (an older done copy, or one a newer pin overtook), so the image root does not
+fill with every version ever delivered.
+
+**What the agent keeps.** The runtime's keep set is every current spec's image, every image an
+instance is held with (running, or being stopped) and every held image. The image store
+**collects** every reference outside it that no import is working on:
+
+1. its Docker image. The store removes its own tag; Docker deletes the image once no other tag
+   holds it. When the tag is already gone, the image is removed by ID, unless other tags now
+   name it (then it is left to them). It never forces, and never touches another repository's tag or an image another entry holds. An image
+   a container uses refuses, and the entry waits for the next run;
+2. its prepared VM image. `image_in_use` keeps the entry; an image the VM backend does not hold
+   counts as removed;
+3. the install record (and files) of every job that delivered it. The entry goes only once all
+   are gone.
+
+Each finished step is persisted, so a kept entry resumes where it stopped; a stuck entry is
+logged at warning level once per step and code. Images the store did not import are never
+touched. A collection runs after every applied document, after an instance stopped and after
+the startup adoption, one at a time and off the runtime's owner (it may wait for the installer's
+lock). Nothing is collected before the first document is applied; the cached document is applied
+at start before the gateway's, so the **startup collection already keeps the cached held
+images**.
+
+**The VM collector** keeps the held images too: besides the current VM entries and the held VMs,
+every image `held_images` names stays in the rootfs cache, also at the startup sweep
+([Workload Containers §14.3](workload-containers.md#143-images-and-the-rootfs)).
+
+## 13. States and the matrix
+
+**The agent's report.** The sample's `workload` block gains `images`
+([Workload Servers §5.4](workload-servers.md#54-the-sample-block)):
+
+```json
+"images": {
+  "entries":  [{"image": "op-images.invalid/agent-codex@sha256:…", "state": "present"}],
+  "verdicts": [{"name": "agent-codex", "allowed": true}],
+  "store": "classic"
+}
+```
+
+- `entries`: one per reference of the keep set, sorted. The state is `present`, `importing`,
+  `preparing`, `missing` (not held, or found gone) or `failed` with the import's `code`;
+- `verdicts`: the agent's allowlist verdict per image name of `image_names` and of the keep set.
+  The allowlist itself is never reported;
+- `store`: `classic`, `containerd`, or absent without Docker.
+
+The gateway keeps the block in memory with the rest of the workload block. It drops an invalid
+entry alone (an image that is no canonical reference, an unknown state, a repeat), as it drops a
+verdict whose name is no image name; a malformed code loses only itself, an unknown store reads
+as none, and at most 256 entries and 256 verdicts are kept.
+
+**The state of a version on a server** (`imageServerStatesFor`) comes from the **newest image
+copy job** of that version onto the server that was not cancelled (a cancelled copy leaves what
+was there):
+
+| Job | Agent's entry | State |
+|---|---|---|
+| queued | | `queued` |
+| running | the phase the target last reported: `queued` | `queued` |
+| running | `transferring`, or no phase known | `copying` |
+| running | `verifying`, `installing` | `verifying` |
+| running | `importing`, `preparing` | `importing`, `preparing` |
+| failed | | `failed`, with the job's code |
+| done | `present` | `ready` |
+| done | `failed` | `failed`, with the agent's code |
+| done | `importing`, `preparing` | `importing`, `preparing` |
+| done | none, and no sample of the server arrived after the job finished (gateway receive time) | `importing` |
+| done | none in a later sample, or `missing` | no state |
+
+A done copy the agent has **not reported yet** reads `importing` until a sample received after
+the job finished says otherwise: the agent reports an image's status only with its next sample.
+Until then the verdict counts the copy as on its way (`copy.already_running`), so a second copy
+is not queued. `since` is the job's creation, start or end; a running copy's bytes are its live
+progress.
+
+**The matrix** is, per version, the states on the workload servers the caller has the workload
+right on ([§6](#6-api)).
+
+## 14. Failure and restart behaviour
+
+| Event | Behaviour |
+|---|---|
+| Agent stopped between the commit and the end of the import | The record stays; the job, still in the document, hands it over again at start ([§9](#9-the-copy-on-the-workload-server)). A job the gateway dropped meanwhile loses its record at the startup reconcile or after the first live document |
+| Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample |
+| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout, but while the image is still kept (pinned or held) its earlier layout occupies `<name>/<version>` on the image root, so the new copy fails `install.target_exists`. No automatic re-copy in this stage |
+| Docker image store switched (classic to containerd) | The entries of the old store read `missing` |
+| Image in use at collection | Docker refuses the removal; the entry is kept and retried at the next collection |
+| Index unreadable | Moved aside to `<index>.corrupt-<time>`; the well-formed entries are kept. Images of lost entries stay in Docker untracked |
+| Source storage server offline | The verdict finds another readable source with a network path, else `image.no_source`; a running copy behaves like any copy ([Storage Servers §22](storage-servers.md#22-failure-and-restart-behaviour)) |
+| Copy cancelled | The target removes its staging; the version keeps the state of the copy before it |
+| Catalog read fails while deriving a document | The document is not served or pushed (`500 workload_config.read_failed`); the agent keeps its last one |
+
+## 15. Operator notes
 
 **Building an archive.** Any of these produces a tar this stage accepts:
 
@@ -301,16 +746,33 @@ adds beside the layout (`manifest.json`, `repositories`) are read and ignored. A
 archive are skipped; an archive with no `linux/amd64` or `linux/arm64` image is
 `image.no_platform`.
 
-**Allowlist.** A workload server's agent runs an image only when its repository is in the
-agent-local `workload_docker_allowed_images`. The entry for a catalogued image is the
+**Allowlist.** A workload server's agent runs, and accepts a copy of, an image only when its
+repository is in the agent-local `workload_docker_allowed_images` (or
+`workload_docker_allow_gateway_images` is on). The entry for a catalogued image is the
 repository `op-images.invalid/<name>`, added **once per server and image name** and valid for
-every later version of it. The gateway never changes that list. (The copy stage reports a
-missing entry with the exact text to add, [§10](#10-later-phases).)
+every later version of it. The gateway never changes that list. The rollout preview names a
+missing entry with the exact text to add ([§8](#8-rollout-to-workload-servers)), and the portal
+copies it.
 
 **The digest to use.** Pin the `reference` shown in the catalog, not the digest `docker` prints
 for the archive: the catalog's digest is of the canonical index the storage agent writes.
 
-## 9. Error codes
+**A workload server** needs `workload_allow_docker` or `workload_allow_qemu`, which also set the
+image root's default. It needs free space on the image root for about three times the platform's
+bytes per version in flight. In Docker the image appears as `op-images.invalid/<name>:<version>`.
+Do not remove it by hand: it then reads `missing`, and while a definition pins it or the gateway
+holds it, a new rollout of the same version fails `install.target_exists` (its earlier layout is
+still on the image root, [§14](#14-failure-and-restart-behaviour)).
+
+**Known limitation: `docker_root` on Docker Desktop for Linux.** The agent reports Docker's data
+root as the daemon names it (`DockerRootDir`) when a directory of that path exists on the host.
+Docker Desktop runs its daemon in a VM, so the name is a path inside that VM. When the host has a
+directory of the same name, the disk telemetry attributes `docker_root` to the host's disk, which
+is the wrong disk. The image root (`workload_images`) is not affected.
+
+## 16. Error codes
+
+**The upload and the catalog** (stage one):
 
 | Where | Code | Meaning |
 |---|---|---|
@@ -318,8 +780,8 @@ for the archive: the catalog's digest is of the canonical index the storage agen
 | 409 | `storage.images_unsupported` | The storage server's agent does not declare `storage_images`; update it |
 | 400 | `container.image_reference_invalid` | A definition's image on `op-images.invalid` is not exactly `op-images.invalid/<name>@sha256:<64 hex>` |
 | 400 | `system.workload_images_retention_invalid` | `workload_images_retention` outside 1 to 100 |
-| 404 | `workload_image.not_found` | The image name is unknown, invalid or not visible to the caller |
-| 500 | `workload_image.request_failed` | Any other fault reading the catalog |
+| 404 | `workload_image.not_found` | The image name is unknown, invalid or not visible to the caller; for a rollout also the version |
+| 500 | `workload_image.request_failed` | Any other fault reading the catalog or queueing a rollout |
 | job error | `upload.result_mismatch` | The agent's done report does not match the image upload (files, layout, platforms or the metadata bounds of [§3](#3-uploads-and-their-codes)); the package is removed |
 | job error | `image.duplicate` | The image's index digest is already a ready package of the same name on this storage server; the message names that version |
 | job error | `image.archive_corrupt` | The tar is unreadable or damaged |
@@ -336,16 +798,45 @@ for the archive: the catalog's digest is of the canonical index the storage agen
 | job error | `upload.no_space` | The binaries volume cannot hold the layout |
 | job error | `upload.io_failed` | The archive or layout could not be read or written (the agent log has the cause) |
 
-A refused archive's code never carries a request value, path or registry text.
+**The rollout, the copy and the import** (stage two). A rollout row's `reason` is one of the
+verdict codes; the same codes, and the agent's own, are a copy job's error code:
 
-## 10. Later phases
+| Where | Code | Meaning and remedy |
+|---|---|---|
+| 400 | `workload_image.rollout_invalid` | No server, more than 32, or a server id that is no safe segment |
+| 400 | `storage.copy_invalid` | A storage catalog copy (or its targets) of an image package: roll it out from the Workload images view |
+| rollout row | `server.not_found` | The caller lacks the workload right on the server, or it does not exist |
+| rollout row | `image.server_offline` | The server's agent is offline or its features are not yet known; retry when it reports |
+| rollout row, job error | `copy.agent_too_old` | The agent does not declare `workload_images`; update it to 0.43.0 or later |
+| rollout row, job error | `copy.kind_not_configured` | The server has no image root or no Docker or VM backend: set `workload_allow_docker` or `workload_allow_qemu` (and `workload_image_dir` when the default collides) |
+| rollout row, job error | `image.no_platform` | The image does not offer the server's platform (gateway), or the copy is not for the host's platform (agent); upload an archive with that platform |
+| rollout row, job error | `image.not_allowed` | The server's allowlist does not admit `op-images.invalid/<name>`; the remedy names the entry to add to `workload_docker_allowed_images` |
+| rollout row, job error | `install.no_space` | The image root's volume lacks about 3 × the platform's bytes (gateway), or the pulled bytes plus twice the platform's bytes (agent); free space |
+| rollout row | `image.no_source` | No ready copy of the version on a storage server the caller may read has a network path to the server |
+| rollout row | `copy.already_present` | The version is ready on the server |
+| rollout row | `copy.already_running` | A copy of the version onto the server is on its way, or done and not yet reported |
+| rollout row | `storage.package_not_ready`, `storage.package_busy`, `storage.copy_failed` | The source package changed or became busy since the verdict, or the store failed for this row |
+| job error | `copy.result_invalid` | The done report is not the platform's subset of the layout ([§8](#8-rollout-to-workload-servers)) |
+| job error | `copy.invalid_job` | The copy entry's image fields or files are not a valid image copy |
+| job error | `install.target_exists` | Another job's layout holds `<name>/<version>` on the image root |
+| job error | `image.manifest_invalid`, `image.blob_missing`, `image.digest_mismatch` | The index names another manifest for the platform, the manifest's config or a size differs, a layer is not in the package, or a blob fails its digest |
+| job error | `image.import_mismatch` | The imported image's ID is not the digest the copy names (classic: the config digest; containerd: the platform manifest digest), or the layout is not the image the copy names; the image was removed again |
+| job error | `image.import_timeout` | The Docker load and its check took longer than 15 minutes |
+| job error | `image.import_failed` | The Docker daemon or the image store failed otherwise (the agent log has the reason class) |
+| job error | `image.prepare_failed`, `image.prepare_timeout` | The VM backend could not prepare the rootfs ahead, or took longer than 6 minutes |
+| container reason | `image_not_delivered` | A definition names a reserved-host image the store does not hold; roll the version out to the server |
+| container reason | `image_ref_invalid` | A reserved-host image in another spelling, or with a malformed name or digest |
+| document delete | `install.image_not_deletable` | A document delete named an image record; images are removed by the image store |
 
-Phases 2 to 5 of the same feature add, in this order (none of it is behaviour of this stage):
+Codes never carry a request value, a path, a registry URL or daemon text.
 
-- **Copies to workload servers and the local import:** image copy jobs onto workload servers,
-  the allowlist and disk pre-checks, and the import into Docker or the VM store.
-- **Switching:** moving a definition to another version with a preview and a rollback, and an
-  auto-update switch.
+## 17. Later phases
+
+Phases 3 to 5 of the same feature add, in this order (none of it is behaviour of these stages):
+
+- **Switching:** moving a definition to another version with a preview and a rollback (the held
+  reason `rollback`), and an auto-update switch.
 - **The reference build:** building the reference image with the `agent-builder` and importing
-  it into storage automatically.
-- **Monitoring:** drift detection with self-heal, stall detection and a problems overview.
+  it into storage automatically, with a pre-copy to the servers that use it.
+- **Monitoring:** drift detection (`missing`) with self-heal, stall detection and a problems
+  overview.

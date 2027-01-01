@@ -1,8 +1,8 @@
 # Implementation status: workload image deploy (#591)
 
 Branch `feat/591-workload-image-deploy`. Branch-local handoff state; removed before the pull
-request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md` and
-ADR-198.
+request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md`,
+ADR-198 and ADR-199.
 
 ## Phase 1: the storage kind `image` and upload (Tasks 1 to 8): done
 
@@ -21,7 +21,57 @@ ADR-198.
 - The only failures: the two pre-existing vendor-cost-standing gateway tests (below), which fail
   on `origin/main` too.
 
-## Phase 2: copies to workload servers and the local import (started)
+## Phase 2: copies to workload servers and the local import (Tasks 10 to 20): done
+
+- Agent (0.43.0, no second bump): feature `workload_images`; the image copy target
+  (`workload_image_dir`, only the host's platform pulled, record kind `image`, hand-over with the
+  phases `importing` and `preparing`); the image store `internal/wlrt/images` (Docker classic and
+  containerd import with an identity check, VM prepared ahead, persisted index, re-verification
+  before each sample and a boot check bounded to about 5 s, collection by the keep set); the
+  reserved host never pulled (`image_not_delivered`, `image_ref_invalid`); the VM disk source
+  (hard links into the blob store); the startup reconcile of image records (cached transfer
+  document) and a second one after the first live document; the sample's `images`,
+  `running_image`, `images_dir` and the disk kinds `workload_images` and `docker_root`.
+- Gateway: `held_images` and `image_names` for feature agents only (byte-identical otherwise);
+  bounded done-copy holds; the rollout route with the predicted verdict order; the image copy
+  snapshot and its done-report check (1 to Layers other blobs, foreign manifest/config refused);
+  per-server states with the unreported-done window as `importing`; the matrix with
+  `source_server_id` only for readable sources; document pushes on copy queue, copy end and a
+  new catalog version; storage catalog copies refuse images.
+- Portal: the Roll out dialog, the matrix with job deep links, phase and disk-kind labels, no
+  Copy action for image packages.
+- Docs (Task 20): the chapter's stage-two sections (§8 to §14, API, portal, operator notes,
+  codes), ADR-199, Workload Containers §2/§3.2/§3.4/§3.7/§14.3/§14.11 and the operator table,
+  Workload Servers §5.4, Storage Servers (feature, install block, disk kinds, phases, copy entry),
+  config-env (`OP_AGENT_WORKLOAD_IMAGE_DIR`), API surface and OpenAPI (the rollouts route, the
+  matrix, the document keys, the copy refusal), the agent version log entry 0.42.1 to 0.43.0,
+  the architecture tests (`ociimage`, `wlrt/images` and their edges) and the building-block
+  view. The agent feature count (fifty-one agent-only, 57 in the registry) was checked.
+
+Open findings from the Task 20 code read (not fixed; docs describe the code as it is or leave
+the point out):
+
+- The storage job sweeper (`sweepServersVerdict`) fails a copy whose target lacks the `ai` role
+  with `server.not_found`. The rollout admits workload-only servers (no `ai` role), so an image
+  copy onto such a server is failed by the next sweep. The canonical docs do not describe this.
+- A Docker image removed by hand reads `missing`; while it stays kept (pinned or held) its
+  layout and record stay at `<name>/<version>`, so a new rollout of the same version fails
+  `install.target_exists` on the agent. Documented as a known gap in Workload Images §14/§15.
+- The doc comment of `planImageCopy` says steps 4 to 6 are skipped without metadata; step 5
+  (the allowlist verdict) is not. No effect on the rollout, which requires metadata.
+
+### Phase 2 checks still pending (live or hardware)
+
+- A real Docker 20.10 host (the classic store at its own API 1.41).
+- A real Docker 29 host with the containerd image store, above all for the in-use protection of
+  collection (Docker's 409 on removing an image a container uses); the containerd leg ran only in
+  `docker:29-dind`.
+- A real KVM host for the VM path (the disk source, the rootfs prepared ahead, the collector
+  keeping `held_images`).
+- Real `docker buildx build --output type=oci` and `docker save` (Docker 25+) tars end to end
+  (upload, rollout, import, start); only synthetic archives were tested.
+- A live rollout through the portal onto a workload server.
+
 
 ### Task 10 spike: Docker load identity in both image stores (2027-01-01): proceed
 
@@ -87,18 +137,14 @@ the image. New facts:
 
 ## Next
 
-- Task 11: wire types for image copies, held images and image status; `ociimage` platform
-  helpers. Then Tasks 12 to 20 of Phase 2, then Phases 3 to 5, ADR-199 to ADR-202.
+- The Phase 2 code checkpoint (the controller runs it), then Phase 3 (switching, Task 21 on),
+  then Phases 4 and 5, ADR-200 onwards.
 
-## Checks still pending (live or hardware)
+## Phase 1 checks still pending (live or hardware)
 
 - Real `docker buildx build --output type=oci` and `docker save` (Docker 25+) tars parsing on
   the agent; only synthetic archives were tested.
 - A real storage server upload end to end (portal, gateway, agent, retention).
-- Docker 20.10 (the classic store at its own API 1.41) and a real Docker 29 host with the
-  containerd store; the spike ran on Docker Desktop 29 (classic) and `docker:29-dind`
-  (containerd) only.
-- KVM (the VM path).
 
 ## Known pre-existing failure
 

@@ -19443,3 +19443,73 @@ have several names); merging a duplicate upload silently (the operator asked for
 none; an explicit refusal names the identical one).
 → [Workload Images](cross-cutting/workload-images.md),
 [Storage Servers §7](cross-cutting/storage-servers.md#7-the-storage-catalog).
+
+## ADR-199 — Images reach workload servers as storage copies with a local import, never by a pull of the reserved host
+
+**Context:** with images catalogued as storage packages under `op-images.invalid`
+([ADR-198](#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)),
+a definition can name one, but no workload server can run it: the host never resolves, and Docker
+and the VM backend only know how to pull from a registry. The second stage of #591 has to get the
+bytes onto each workload server, into Docker's image store or the VM backend's rootfs cache, keep
+them there exactly as long as something may run them, and let the operator see, before anything
+moves, which servers would refuse the image and why. The agent's allowlist
+(`workload_docker_allowed_images`) has to stay the only gate for running an image.
+
+**Decision:**
+
+- **A rollout is a copy job of the image package** ([ADR-135](#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically))
+  onto a workload server whose agent declares `workload_images` (agent 0.43.0). The copy entry
+  carries the host's platform variant, and the target pulls only the index and that platform's
+  manifest, config and layers from the storage listener, each verified against its digest, into
+  its own image root (`workload_image_dir`). The gateway accepts the done report as a subset of
+  the layout: the layout files, the index, the platform's manifest and config, 1 up to the
+  platform's layer count of other blobs (a repeated layer is pulled once), and never another
+  platform's manifest or config. The storage catalog's own copy refuses image packages.
+- **The target imports locally.** The installer hands the installed layout to the workload
+  runtime's image store, and the job is done only once the import is through. Docker gets a tar
+  the agent streams from the verified blobs through `POST /images/load`: a docker-archive for
+  the classic image store, whose image ID is the config digest, or the OCI layout narrowed to the
+  platform's manifest for the containerd image store, whose image ID is that manifest's digest
+  (both measured on real daemons). The ID is checked after the load, and a mismatch removes the
+  image again. The VM backend prepares the rootfs ahead from a disk source that hard-links the
+  verified layers into its blob store.
+- **The reserved host is never pulled.** A Docker container of a delivered image is created from
+  the image ID the store recorded; the VM backend resolves it from the disk source. An image the
+  store does not hold is `image_not_delivered`, never a registry request. The allowlist and the
+  digest pin run first, on the reference as named.
+- **The gateway predicts the agent's refusals and never widens its policy.** The rollout preview
+  runs the verdict the agent would give, in a fixed order: offline, agent too old, no image root,
+  no platform, not allowed (from the allowlist verdict the agent itself reports per image name,
+  with the exact entry to add as the remedy), no space (3 × the platform's bytes), no source,
+  already present or running. The agent decides again at admission.
+- **The document says what to keep, and the agent collects the rest.** The workload document of
+  a feature agent gains `held_images` (as `next`: pinned images no entry names, the latest version
+  newer than a pin, every queued or running copy, and the single newest done copy per image name
+  while it is newer than every pin) and `image_names`. The image store removes every image it
+  imported that no entry, no running instance and no held image names, and never an image it did
+  not import. An agent without the feature gets a byte-identical document.
+
+**Consequence:** a workload server needs no registry, no mirror profile and no rewritten
+reference: the same `op-images.invalid/<name>@<digest>` and the same allowlist entry
+`op-images.invalid/<name>` work on every server, and a delivered image starts without a download.
+The copy path keeps its properties (bytes go storage to target, a per-job secret, digests checked
+on arrival). A done copy is held boundedly, so the image root does not fill with every delivered
+version, and a fresh rollout of a version nothing pins yet survives until something runs it.
+Docker removals never force, so an image a container still uses waits for the next collection. A
+version lost on the server (a manual prune) reads `missing` and needs a new rollout until the
+monitoring stage heals it. The containerd store accepts incomplete content at load, so its
+identity check proves which manifest was loaded, not that every blob arrived; the agent streams
+only blobs it verified. Each server needs the allowlist entry once per image name, and the
+gateway can only point at it.
+
+**Rejected:** the storage server serving the catalog as a registry through the storage mirror's
+OCI adapter, pulled at start (Docker's own pull path, but the reference would be rewritten per
+server to `127.0.0.1:<port>/…`, so allowlist entries and definitions would differ per server; every
+server would need a mirror profile; and VM hosts would wait for the mirror's VM path); copying the
+whole multi-platform package (up to twice the bytes, for layers the host cannot run); a local
+registry on each workload server that Docker pulls from (a second server per host, and a pull
+leaves no record to collect by); collecting every image no entry names (a rollout of a version
+nothing pins yet would vanish before use); holding every delivered version (the image root fills).
+→ [Workload Images §8 to §13](cross-cutting/workload-images.md#8-rollout-to-workload-servers),
+[Workload Containers §3.2](cross-cutting/workload-containers.md#32-the-local-image-policy),
+[Storage Servers §16](cross-cutting/storage-servers.md#16-copy-jobs).

@@ -268,7 +268,11 @@ entries present:
 ```
 
 `require_vm` is `workload_require_vm` and is omitted while false; the runtime adds `containers` and
-`host_cpu_busy_nanos` ([Workload Containers §3.7](workload-containers.md#37-status-in-the-telemetry-sample)).
+`host_cpu_busy_nanos` ([Workload Containers §3.7](workload-containers.md#37-status-in-the-telemetry-sample)),
+and, with an image store, `images`: the state of each storage-delivered image it keeps, its
+allowlist verdict per image name and the Docker image store in use
+([Workload Images §13](workload-images.md#13-states-and-the-matrix)). The gateway validates `images`
+entry by entry; an invalid entry or verdict is dropped alone, never the block.
 
 With no opt-in set the block is **omitted**, so a non-workload agent's sample is unchanged. The
 agent **declares `workload_role` unconditionally**, like `storage_role`: whether an opt-in is

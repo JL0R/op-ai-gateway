@@ -4357,7 +4357,9 @@ paths:
         platform_warning, eligible, reason, fits, free_bytes, required_bytes,
         distro_stopped, keep}]}: one row per copy target (native, plus wsl:<distro>
         per WSL install root of an agent declaring install_wsl_targets) of
-        every AI server the caller manages except the source. platform_warning
+        every AI server the caller manages except the source. A package of the
+        kind image is 400 storage.copy_invalid: images are rolled out from the
+        Workload images view. platform_warning
         marks a binary offered without a platform match (a legacy package, or
         a target that reports no platform); distro_stopped marks a WSL target
         whose distro is stopped, which the copy starts; keep marks an eligible
@@ -4385,6 +4387,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/packages/{pkg}/copies:
@@ -4399,7 +4402,8 @@ paths:
         or wsl:<distro>) or the older {target_server_ids: [...]}, which copies
         natively; 1 to 32 well-formed targets after a repeated target is
         collapsed into its first occurrence, else 400 storage.copy_invalid
-        (also for both fields at once). Answers 200 {"data":
+        (also for both fields at once, and for a package of the kind image,
+        which is rolled out from the Workload images view). Answers 200 {"data":
         [{target_server_id, target, job, error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
@@ -8048,13 +8052,58 @@ paths:
         {name, latest_version, versions: [{version, reference, index_digest,
         image, created_at, storage: [{server_id, server_name, package_id,
         state}], used_by: [{container_id, name, workload_type, server_id,
-        server_name}]}]}, versions newest first. reference is
-        op-images.invalid/<name>@<index digest>. 404 workload_image.not_found
-        for an unknown or invalid name and for one the caller sees no version of;
-        409 workload.module_disabled or storage.module_disabled.
+        server_name}], servers: [{server_id, server_name, source_server_id,
+        state, code, job_id, bytes_done, bytes_total, since}]}]}, versions
+        newest first. reference is op-images.invalid/<name>@<index digest>.
+        servers is the version's row of the matrix: its state (queued,
+        copying, verifying, importing, preparing, ready, failed) on each
+        workload server the caller has the workload right on, from the newest
+        image copy job there; source_server_id (the storage server listing
+        that job) is present only when the caller may read that storage
+        server. 404 workload_image.not_found for an unknown or invalid name
+        and for one the caller sees no version of; 409
+        workload.module_disabled or storage.module_disabled.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-images/{name}/versions/{version}/rollouts:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+      - { name: version, in: path, required: true, schema: { type: string } }
+      - { name: confirm, in: query, required: false, schema: { type: string, enum: ['1'] } }
+    post:
+      tags: [portal]
+      summary: Preview or queue the rollout of a workload image version onto workload servers
+      description: >
+        Body {server_ids: [...]}, 1 to 32 safe-segment ids (a repeat counts
+        once), else 400 workload_image.rollout_invalid; a body that is no JSON
+        object is 400 request.invalid_json, one over 16 KiB 413
+        request.body_too_large. Answers 200 {data: [{server_id, server_name,
+        platform, bytes, eligible, reason, remedy, job_id}]}, one row per
+        server in request order: the image platform the server would receive
+        and its bytes, and the verdict. Without confirm it is a preview; with
+        confirm=1 every eligible row gets a queued copy job of the version
+        (reason rollout, initiated by the caller) and its job_id. A target
+        without the workload right reads reason server.not_found. The other
+        refusals, first match wins: image.server_offline,
+        copy.agent_too_old, copy.kind_not_configured, image.no_platform,
+        image.not_allowed (remedy "add op-images.invalid/<name> to
+        workload_docker_allowed_images"), install.no_space (3 times the
+        platform's bytes), image.no_source, copy.already_present or
+        copy.already_running; a confirmed row may also read
+        storage.package_not_ready, storage.package_busy or
+        storage.copy_failed. The source is the first ready copy of the version
+        on a storage server the caller may read, with a network path. 404
+        workload_image.not_found for an unknown, invalid or invisible name or
+        version (or one without metadata); 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/workload/enabled:
@@ -9770,7 +9819,11 @@ paths:
         role with the docker or the vm kind enabled. A container entry is
         listed while docker is enabled, a vm entry (isolation "vm") while vm is
         enabled and the agent declares workload_vm; isolation_policy is "vm"
-        on a vm-only server; both are omitted otherwise. ETag-conditional; the validator appears in the
+        on a vm-only server; both are omitted otherwise. An agent that
+        declares workload_images also gets held_images [{image, reason}]
+        (the storage-delivered references to keep, reason next) and
+        image_names; no other agent's document carries either key, and
+        neither enters a spec_hash. ETag-conditional; the validator appears in the
         ETag header and as the in-body etag, because the same document is
         pushed as a workload_config WebSocket frame. Held as 503
         workload_config.agent_features_pending with Retry-After 1 while the
