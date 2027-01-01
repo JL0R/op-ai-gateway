@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -46,16 +48,66 @@ var autoRollbackStates = []string{"start_failed", "crashed", "backoff"}
 // admission wait among others) does not count.
 var autoRollbackInstanceStates = []string{"start_failed", "crashed"}
 
+// autoRollbackReasons are the reasons of a reported container state that
+// count against the new version (spec §5.8: a start or image reason): the
+// image could not be delivered, pulled, loaded, found or prepared, or the
+// container did not come up (its startup timeout, an exit, out of memory,
+// no port). Any other reason is not the image's: an operator's or the idle
+// policy's stop, an admission wait, a volume, area or lease problem, Docker
+// or the VM backend not usable.
+var autoRollbackReasons = []string{
+	"image_not_delivered", "image_pull_failed", "image_load_failed", "image_ref_invalid", "image_not_allowed",
+	"image_digest_required", "not_found", "rootfs_prepare_failed",
+	"start_timeout", "exited", "oom_killed", "no_port",
+}
+
+// autoSwitchStartedStates are the reported states of a container that show
+// a start attempt.
+var autoSwitchStartedStates = []string{"pulling", "starting", "running", "backoff", "start_failed", "crashed"}
+
 // autoSwitchCopyRetry is how long after an auto switch whose copy could not
 // be queued (CopyResultFailed) the definition gets no new auto switch to the
 // same version, so a store failing on the job insert does not record one
 // failed switch per definition and pass.
 const autoSwitchCopyRetry = 10 * time.Minute
 
-// autoRollbackIgnoredReasons are the reasons of a reported state that do
-// not count against the new version: the operator's or the idle policy's
-// own stops and an admission wait.
-var autoRollbackIgnoredReasons = []string{"admission_wait", "force_stopped", "manual", "idle"}
+// autoSwitchStartLog is the first start the auto-rollback saw of each
+// applied auto switch's new image, by switch id. It is memory only: after a
+// restart an agent definition's first start is read again from its
+// sessions, a generic or MCP definition's from the since of its reported
+// state.
+type autoSwitchStartLog struct {
+	mu sync.Mutex
+	at map[string]time.Time
+}
+
+// note records the earliest of seen as the first start of the switch id
+// unless an earlier one is known, and returns the first start; ok is false
+// while none is known.
+func (l *autoSwitchStartLog) note(id string, seen ...time.Time) (time.Time, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	first, ok := l.at[id]
+	for _, at := range seen {
+		if !ok || at.Before(first) {
+			first, ok = at, true
+		}
+	}
+	if ok {
+		if l.at == nil {
+			l.at = map[string]time.Time{}
+		}
+		l.at[id] = first
+	}
+	return first, ok
+}
+
+// keepOnly forgets every switch but those of ids.
+func (l *autoSwitchStartLog) keepOnly(ids map[string]bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	maps.DeleteFunc(l.at, func(id string, _ time.Time) bool { return !ids[id] })
+}
 
 // SetAgentIdleSwitchGate sets (or replaces) the agent hub's idle gate: fn
 // runs apply, the image switch of the agent definition containerID, only
@@ -395,10 +447,11 @@ func (s *Service) ConfirmIdleImageSwitches(ctx context.Context, now time.Time) e
 }
 
 // confirmIdleImageSwitch is ConfirmIdleImageSwitches for the switch id,
-// under imageSwitchMu. The switch's AppliedAt becomes now (the window of the
-// auto-rollback starts then); its UpdatedAt stays the time the new spec was
-// sent (writeIdleImageSwitchLocked), since the agent may have taken it, and
-// the new container failed, any time after that.
+// under imageSwitchMu. The switch's AppliedAt becomes now (from then on the
+// report's instances are the new image's, autoSwitchReport); its UpdatedAt
+// stays the time the new spec was sent (writeIdleImageSwitchLocked), since
+// the agent may have taken it, and the new container failed, any time after
+// that.
 func (s *Service) confirmIdleImageSwitch(ctx context.Context, id string, now time.Time) error {
 	s.imageSwitchMu.Lock()
 	defer s.imageSwitchMu.Unlock()
@@ -468,27 +521,34 @@ func (s *Service) addApplyWhenIdle(ctx context.Context, serverID string, doc *Ag
 
 // --- auto-rollback ----------------------------------------------------------------
 
-// RollBackFailedImageSwitches is one pass of the auto-rollback at now. A
-// definition is switched back when its report shows the start of an auto
-// switch's new image failing (autoSwitchFailure) since the switch sent the
-// new spec (autoSwitchSentAt), and either
-//   - the auto switch is its latest applied switch, still in effect, applied
-//     no longer ago than its startup timeout plus autoRollbackGrace, or
+// RollBackFailedImageSwitches is one pass of the auto-rollback at now (spec
+// §5.8): an auto switch whose new image fails at its first start is switched
+// back. A failure is judged from the definition's report
+// (autoSwitchFailure) and counts when either
+//   - the auto switch is the definition's latest applied switch, still in
+//     effect, and its new image first started (autoSwitchFirstStart) no
+//     longer ago than the definition's startup timeout plus
+//     autoRollbackGrace: an agent definition's first session since the
+//     switch, a generic or MCP definition's first reported start. An
+//     on-demand definition idle when it was switched is judged at its first
+//     use, however much later that comes; or
 //   - the auto switch of a generic or MCP definition still waits for idle
 //     with its image written, and the report shows the container running
 //     (or failing to run) the switch's target: the agent took the new spec
 //     before the confirmation pass saw it.
 //
-// A rollback switch to the auto switch's from-image is recorded and applied
-// at once, or queued with its copy when that version is not ready on the
-// server; a queued rollback is applied by ApplyQueuedImageSwitches once the
-// copy is done, through the idle gate for an agent definition like any
-// queued switch. Only then does the auto switch become rolled_back with the
-// reported state as its error code, which marks its version failed on the
-// server (imageFailedOnServer); a rollback that fails leaves it as it was,
-// for the next pass to try again. Both modules must be on, else the pass
-// does nothing. A failing definition is logged and left for the next pass;
-// the errors are joined.
+// A rollback switch to the auto switch's from-image is recorded
+// (recordRollbackLocked). An agent definition's goes through the idle gate
+// like every automatic switch of it: applied while no session is live, else
+// it waits in waiting_idle, and ApplyQueuedImageSwitches applies it once the
+// definition is idle, so a rollback never ends a session that still works.
+// A generic or MCP definition's is applied at once. Either is queued with
+// its copy when the from-image is not ready on the server. Only then does
+// the auto switch become rolled_back with the reported state as its error
+// code, which marks its version failed on the server (imageFailedOnServer);
+// a rollback that fails leaves it as it was, for the next pass to try again.
+// Both modules must be on, else the pass does nothing. A failing definition
+// is logged and left for the next pass; the errors are joined.
 func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time) error {
 	if s.requireWorkloadImageModules(ctx) != nil {
 		return nil
@@ -501,19 +561,26 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 	if err != nil {
 		return err
 	}
+	templates, err := s.agentTemplatesByContainer(ctx)
+	if err != nil {
+		return err
+	}
 	waiting := map[string]routing.WorkloadImageSwitch{}
 	for _, sw := range open {
 		if sw.Mode == routing.WorkloadImageSwitchAuto && sw.State == routing.WorkloadImageSwitchWaitingIdle {
 			waiting[sw.ContainerID] = sw
 		}
 	}
-	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	p := autoRollbackPass{
+		waiting: waiting, templates: templates, judged: map[string]bool{}, now: now,
+	}
+	p.values, p.settingsOK = s.systemSettingsSnapshot(ctx)
 	var errs []error
 	for _, c := range defs {
 		if _, _, catalog := routing.ParseImageReference(c.Image); !catalog {
 			continue
 		}
-		if err := s.rollBackFailedImageSwitch(ctx, c, waiting, values, settingsOK, now); err != nil {
+		if err := s.rollBackFailedImageSwitch(ctx, c, p); err != nil {
 			logImageStep(ctx, slog.LevelWarn, "rolling back a failed auto switch failed", imageLogFields{
 				Actor:      imageActorSystem,
 				Definition: c.ID, Code: imageErrCode(err),
@@ -521,33 +588,56 @@ func (s *Service) RollBackFailedImageSwitches(ctx context.Context, now time.Time
 			errs = append(errs, err)
 		}
 	}
+	s.autoSwitchStarts.keepOnly(p.judged)
 	return errors.Join(errs...)
 }
 
+// autoRollbackPass is what one auto-rollback pass shares: the auto switches
+// waiting for idle by definition, the agent templates by container id, the
+// system settings, and the applied auto switches it judged (their first
+// starts are kept, every other is forgotten).
+type autoRollbackPass struct {
+	waiting    map[string]routing.WorkloadImageSwitch
+	templates  map[string]routing.AgentTemplate
+	values     map[string]string
+	settingsOK bool
+	judged     map[string]bool
+	now        time.Time
+}
+
 // rollBackFailedImageSwitch is RollBackFailedImageSwitches for the
-// definition c; waiting are the auto switches waiting for idle by
-// definition.
-func (s *Service) rollBackFailedImageSwitch(ctx context.Context, c routing.WorkloadContainer, waiting map[string]routing.WorkloadImageSwitch, values map[string]string, settingsOK bool, now time.Time) error {
-	if w, ok := waiting[c.ID]; ok && autoSwitchWritten(w, c) {
-		code, failed, err := s.autoSwitchFailure(ctx, c, w, true, values, settingsOK)
+// definition c.
+func (s *Service) rollBackFailedImageSwitch(ctx context.Context, c routing.WorkloadContainer, p autoRollbackPass) error {
+	if w, ok := p.waiting[c.ID]; ok && autoSwitchWritten(w, c) {
+		r := s.readAutoSwitchReport(c, w)
+		r.needTarget = true
+		code, failed, err := s.autoSwitchFailure(ctx, c, w, r, p.values, p.settingsOK)
 		if err != nil || !failed {
 			return err
 		}
-		return s.rollBackAutoImageSwitch(ctx, w.ID, code, now)
+		return s.rollBackAutoImageSwitch(ctx, w.ID, code, p.now)
 	}
 	sw, ok, err := s.rollbackableImageSwitch(ctx, c)
 	if err != nil || !ok || sw.Mode != routing.WorkloadImageSwitchAuto || sw.AppliedAt == nil {
 		return err
 	}
+	p.judged[sw.ID] = true
+	r := s.readAutoSwitchReport(c, sw)
+	if t, ok := p.templates[c.ID]; ok && r.agent {
+		if r.sessions, r.firstSession, err = s.sessionStartsSince(ctx, t.ID, r.sent); err != nil {
+			return err
+		}
+	}
+	start, started := s.autoSwitchFirstStart(sw, r)
 	window := time.Duration(c.StartupTimeoutSeconds)*time.Second + autoRollbackGrace
-	if now.Sub(*sw.AppliedAt) > window {
+	if !started || p.now.Sub(start) > window {
 		return nil
 	}
-	code, failed, err := s.autoSwitchFailure(ctx, c, sw, false, values, settingsOK)
+	code, failed, err := s.autoSwitchFailure(ctx, c, sw, r, p.values, p.settingsOK)
 	if err != nil || !failed {
 		return err
 	}
-	return s.rollBackAutoImageSwitch(ctx, sw.ID, code, now)
+	return s.rollBackAutoImageSwitch(ctx, sw.ID, code, p.now)
 }
 
 // autoSwitchWritten reports whether sw, an auto switch waiting for idle, is
@@ -586,18 +676,121 @@ func autoSwitchSentAt(sw routing.WorkloadImageSwitch) time.Time {
 	return sw.UpdatedAt
 }
 
+// autoSwitchReport is what the auto-rollback reads of an auto switch's
+// definition: when the switch sent the new spec, the agent's latest report
+// of the definition (st, nil when none) when it was received at or after
+// that (fresh, at sampleAt), and for an agent definition the start of every
+// session created since, by instance key, with the first of them.
+type autoSwitchReport struct {
+	sent         time.Time
+	agent        bool
+	fresh        bool
+	sampleAt     time.Time
+	st           *WorkloadContainerStatus
+	sessions     map[string]time.Time
+	firstSession time.Time
+	// instances reports whether the report's instances are the new
+	// image's: an agent definition's count by their session
+	// (sessions), a generic or MCP definition's only in a report received
+	// at or after the switch's confirmation, which saw the agent take the
+	// new spec (an instance still on the old one keeps switch_pending).
+	instances bool
+	// needTarget: the container must be reported running the switch's
+	// target (an auto switch still waiting for idle), and its instances do
+	// not count.
+	needTarget bool
+}
+
+// readAutoSwitchReport reads the report of the definition c for its auto
+// switch sw (autoSwitchReport, without the sessions).
+func (s *Service) readAutoSwitchReport(c routing.WorkloadContainer, sw routing.WorkloadImageSwitch) autoSwitchReport {
+	r := autoSwitchReport{sent: autoSwitchSentAt(sw), agent: isAgentDefinition(c)}
+	at, seen := s.workloadSampleAt(c.ServerID)
+	if !seen || at.Before(r.sent) {
+		return r
+	}
+	r.fresh, r.sampleAt = true, at
+	r.st = reportedContainerStatus(s.workloadCapsOf(c.ServerID), c.ID)
+	r.instances = r.agent || (sw.AppliedAt != nil && !at.Before(*sw.AppliedAt))
+	return r
+}
+
+// sessionStartsSince are the sessions of the agent template templateID
+// created at or after sent, as their creation time by instance key, and the
+// first of them (zero when none). The store lists at most
+// routing.DefaultAgentSessionListLimit sessions, newest first: when every
+// one listed is that recent, an earlier one may be cut, and sent stands for
+// the first.
+func (s *Service) sessionStartsSince(ctx context.Context, templateID string, sent time.Time) (map[string]time.Time, time.Time, error) {
+	list, err := s.routes.AgentSessionsByTemplates(ctx, []string{templateID}, 0)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	starts := map[string]time.Time{}
+	var first time.Time
+	for _, a := range list {
+		if a.CreatedAt.Before(sent) {
+			continue
+		}
+		if a.InstanceKey != "" {
+			starts[a.InstanceKey] = a.CreatedAt
+		}
+		if first.IsZero() || a.CreatedAt.Before(first) {
+			first = a.CreatedAt
+		}
+	}
+	if len(list) >= routing.DefaultAgentSessionListLimit && !first.IsZero() && !list[len(list)-1].CreatedAt.Before(sent) {
+		first = sent
+	}
+	return starts, first, nil
+}
+
+// autoSwitchFirstStart is the first start of the applied auto switch sw's
+// new image (autoSwitchStarts), updated from r: an agent definition's first
+// session since the switch sent the new spec; a container reported in a
+// state that shows a start attempt (autoSwitchStartedStates) on the
+// switch's target (or an image not reported), at its since when that is no
+// earlier than the switch sent the new spec (the receive time when it has
+// none); and the receive time of a report that shows a generic or MCP
+// definition's instances on the new image. started is false while the new
+// image has not started.
+func (s *Service) autoSwitchFirstStart(sw routing.WorkloadImageSwitch, r autoSwitchReport) (time.Time, bool) {
+	var seen []time.Time
+	if !r.firstSession.IsZero() {
+		seen = append(seen, r.firstSession)
+	}
+	if st := r.st; r.fresh && st != nil {
+		if slices.Contains(autoSwitchStartedStates, st.State) && (st.RunningImage == "" || st.RunningImage == sw.ToImage) {
+			switch {
+			case st.Since.IsZero():
+				seen = append(seen, r.sampleAt)
+			case !st.Since.Before(r.sent):
+				seen = append(seen, st.Since)
+			}
+		}
+		if !r.agent && r.instances && len(st.Instances) > 0 {
+			seen = append(seen, r.sampleAt)
+		}
+	}
+	return s.autoSwitchStarts.note(sw.ID, seen...)
+}
+
 // autoSwitchFailure reports whether the start of the auto switch sw's new
-// image fails on the definition c, and the failing state as the code. The
-// gateway-side conditions are clear (an offline agent, Docker or the VM kind
-// not usable do not count), and the server's report arrived at or after the
-// switch sent the new spec (autoSwitchSentAt). The report shows the
+// image fails on the definition c, as its report r shows, and the failing
+// state as the code. The gateway-side conditions are clear (an offline
+// agent, Docker or the VM kind not usable do not count), and the report is
+// fresh (received at or after the switch sent the new spec). It shows the
 // container in start_failed, crashed or backoff, its since no earlier than
-// the switch sent the new spec and its reason not one of
-// autoRollbackIgnoredReasons, or one of its instances in start_failed or
-// crashed. A container reported running another image than the switch's
-// target fails with the old spec, which does not count; with needTarget the
-// container must be reported running the target.
-func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadContainer, sw routing.WorkloadImageSwitch, needTarget bool, values map[string]string, settingsOK bool) (string, bool, error) {
+// the switch sent the new spec and its reason a start or image reason
+// (autoRollbackReasons), or one of its instances of the new image
+// (autoSwitchReport.instances) in start_failed or crashed: for an agent
+// definition only the instance of a session created since the switch, so an
+// instance that crashed before it, and stays crashed while its stop runs,
+// does not count. A container reported running another image than the
+// switch's target fails with the old spec, which does not count; with
+// needTarget it must be reported running the target, and its instances do
+// not count.
+func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadContainer, sw routing.WorkloadImageSwitch, r autoSwitchReport, values map[string]string, settingsOK bool) (string, bool, error) {
 	srv, err := s.routes.AIServerByID(ctx, c.ServerID)
 	if err != nil {
 		return "", false, err
@@ -606,22 +799,25 @@ func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadConta
 	if err != nil || state != containerStateUnknown {
 		return "", false, err
 	}
-	sent := autoSwitchSentAt(sw)
-	if at, seen := s.workloadSampleAt(c.ServerID); !seen || at.Before(sent) {
+	st := r.st
+	if !r.fresh || st == nil || (st.RunningImage != sw.ToImage && (r.needTarget || st.RunningImage != "")) {
 		return "", false, nil
 	}
-	st := reportedContainerStatus(s.workloadCapsOf(c.ServerID), c.ID)
-	if st == nil || (st.RunningImage != sw.ToImage && (needTarget || st.RunningImage != "")) {
-		return "", false, nil
-	}
-	if slices.Contains(autoRollbackStates, st.State) && !slices.Contains(autoRollbackIgnoredReasons, st.Reason) &&
-		(st.Since.IsZero() || !st.Since.Before(sent)) {
+	if slices.Contains(autoRollbackStates, st.State) && slices.Contains(autoRollbackReasons, st.Reason) &&
+		(st.Since.IsZero() || !st.Since.Before(r.sent)) {
 		return st.State, true, nil
 	}
+	if r.needTarget || !r.instances {
+		return "", false, nil
+	}
 	for _, in := range st.Instances {
-		if slices.Contains(autoRollbackInstanceStates, in.State) {
-			return in.State, true, nil
+		if !slices.Contains(autoRollbackInstanceStates, in.State) {
+			continue
 		}
+		if _, since := r.sessions[in.Key]; r.agent && !since {
+			continue
+		}
+		return in.State, true, nil
 	}
 	return "", false, nil
 }
@@ -632,8 +828,10 @@ func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadConta
 // switch (rollbackableImageSwitch), and one waiting for idle must have its
 // image written (autoSwitchWritten), else nothing happens. A rollback switch
 // initiated by the image-rollout system is recorded (recordRollbackLocked):
-// applied at once, or queued (queued true) for the caller to queue its copy.
-// Only then does the auto switch become rolled_back with code. A rollback
+// an agent definition's through the idle gate (applied, or waiting_idle
+// while a session is live), any other's applied at once; or queued (queued
+// true) for the caller to queue its copy. Only then does the auto switch
+// become rolled_back with code. A rollback
 // that fails leaves the auto switch as it was (settleAutoImageSwitchLocked),
 // so the next pass tries again. auto is the switch as it was read.
 func (s *Service) rollBackAutoImageSwitchLocked(ctx context.Context, id, code string, now time.Time) (auto, back routing.WorkloadImageSwitch, queued bool, err error) {
@@ -664,7 +862,7 @@ func (s *Service) rollBackAutoImageSwitchLocked(ctx context.Context, id, code st
 	default:
 		return none, none, false, nil
 	}
-	back, queued, err = s.recordRollbackLocked(ctx, sw, imageRolloutPrincipal.UserID, now)
+	back, queued, err = s.recordRollbackLocked(ctx, sw, imageRolloutPrincipal.UserID, isAgentDefinition(c), now)
 	if err != nil {
 		s.settleAutoImageSwitchLocked(ctx, sw, code, now)
 		return none, none, false, err

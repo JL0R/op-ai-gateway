@@ -836,18 +836,20 @@ func (s *Service) rollbackImageSwitchLocked(ctx context.Context, principal auth.
 	if !ok || latest.ID != sw.ID {
 		return routing.WorkloadImageSwitch{}, false, ErrWorkloadImageRollbackNotLatest
 	}
-	return s.recordRollbackLocked(ctx, sw, principal.UserID, now)
+	return s.recordRollbackLocked(ctx, sw, principal.UserID, false, now)
 }
 
 // recordRollbackLocked records the rollback of the switch sw, initiated by
 // initiatedBy, at now; the caller holds imageSwitchMu. sw is applied, or an
 // auto switch waiting for idle whose image is written
 // (rollBackAutoImageSwitchLocked). It supersedes the definition's other open
-// switches (sw itself stays as it is) and applies the rollback at once
-// when its target (sw's from-image) is ready on the server; else it stays
-// queued (queued true) for the caller to queue its copy. A rollback whose
-// apply fails is cancelled.
-func (s *Service) recordRollbackLocked(ctx context.Context, sw routing.WorkloadImageSwitch, initiatedBy string, now time.Time) (back routing.WorkloadImageSwitch, queued bool, err error) {
+// switches (sw itself stays as it is). When its target (sw's from-image) is
+// ready on the server it is applied: through the idle gate with gated (the
+// auto-rollback of an agent definition, which waits in waiting_idle while a
+// session is live: applyImageSwitchGatedLocked), else at once. Otherwise it
+// stays queued (queued true) for the caller to queue its copy. A rollback
+// whose apply fails is cancelled.
+func (s *Service) recordRollbackLocked(ctx context.Context, sw routing.WorkloadImageSwitch, initiatedBy string, gated bool, now time.Time) (back routing.WorkloadImageSwitch, queued bool, err error) {
 	ready, err := s.imageReadyOn(ctx, sw.ServerID, sw.FromImage)
 	if err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
@@ -871,7 +873,12 @@ func (s *Service) recordRollbackLocked(ctx context.Context, sw routing.WorkloadI
 	if !ready {
 		return back, true, nil
 	}
-	applied, _, err := s.applyImageSwitchLocked(ctx, back.ID, routing.WorkloadImageSwitchQueued, now)
+	var applied routing.WorkloadImageSwitch
+	if gated {
+		applied, err = s.applyImageSwitchGatedLocked(ctx, back, now)
+	} else {
+		applied, _, err = s.applyImageSwitchLocked(ctx, back.ID, routing.WorkloadImageSwitchQueued, now)
+	}
 	if err != nil {
 		if _, _, endErr := s.endImageSwitch(ctx, back, routing.WorkloadImageSwitchCancelled, now); endErr != nil {
 			logImageStep(ctx, slog.LevelWarn, "cancelling a failed rollback failed", imageLogFields{

@@ -446,7 +446,14 @@ func TestAutoSwitchSkipsFailedOnServer(t *testing.T) {
 // 2.17.0 at x.e.now on a server whose Docker is usable.
 func autoSwitchedAgent(t *testing.T) (*switchFixture, routing.WorkloadImageSwitch) {
 	t.Helper()
-	x, _ := newAutoSwitchFixture(t)
+	x, sw, _ := autoSwitchedAgentGate(t)
+	return x, sw
+}
+
+// autoSwitchedAgentGate is autoSwitchedAgent with its idle gate.
+func autoSwitchedAgentGate(t *testing.T) (*switchFixture, routing.WorkloadImageSwitch, *fakeIdleGate) {
+	t.Helper()
+	x, g := newAutoSwitchFixture(t)
 	x.dockerUsable(t, x.wl1.ID)
 	x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
 	x.autoUpdate(t, "wlc_agent")
@@ -458,7 +465,19 @@ func autoSwitchedAgent(t *testing.T) (*switchFixture, routing.WorkloadImageSwitc
 		t.Fatalf("auto switch = %+v", sw)
 	}
 	x.dropped = nil
-	return x, sw
+	return x, sw, g
+}
+
+// session stores a session of the agent template of the definition wlc_agent
+// with the instance key key, created at at.
+func (x *switchFixture) session(t *testing.T, id, key string, at time.Time) {
+	t.Helper()
+	if _, err := x.e.routes.CreateAgentSession(x.e.ctx, routing.AgentSession{
+		ID: id, UserID: "usr_a", TemplateID: "agt_wlc_agent", InstanceKey: key,
+		State: routing.AgentStateReady, CreatedAt: at, LastActivityAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // report has the agent report the definition wlc_agent in state with
@@ -502,7 +521,7 @@ func TestAutoRollbackOnStartFailed(t *testing.T) {
 func TestAutoRollbackIgnoresAgentOffline(t *testing.T) {
 	t.Run("agent offline", func(t *testing.T) {
 		x, sw := autoSwitchedAgent(t)
-		x.report("crashed", "exit", x.e.now.Add(30*time.Second))
+		x.report("crashed", "exited", x.e.now.Add(30*time.Second))
 		x.e.svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
 		x.rollbackPass(t, x.e.now.Add(time.Minute))
 		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
@@ -517,14 +536,16 @@ func TestAutoRollbackIgnoresAgentOffline(t *testing.T) {
 	})
 	t.Run("after the window", func(t *testing.T) {
 		x, sw := autoSwitchedAgent(t)
-		// startup timeout 120 s + 5 min grace
-		x.report("crashed", "exit", x.e.now.Add(8*time.Minute))
+		// The first start at +30 s; startup timeout 120 s + 5 min grace.
+		x.report("running", "", x.e.now.Add(30*time.Second))
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.report("crashed", "exited", x.e.now.Add(8*time.Minute))
 		x.rollbackPass(t, x.e.now.Add(8*time.Minute))
 		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
 	})
 	t.Run("a failure from before the switch", func(t *testing.T) {
 		x, sw := autoSwitchedAgent(t)
-		x.report("crashed", "exit", x.e.now.Add(-time.Minute))
+		x.report("crashed", "exited", x.e.now.Add(-time.Minute))
 		x.rollbackPass(t, x.e.now.Add(time.Minute))
 		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
 	})
@@ -729,7 +750,7 @@ func TestAutoRollbackGenericFailsBeforeConfirmation(t *testing.T) {
 			t.Run(typ+" running "+running, func(t *testing.T) {
 				x, sw := autoSwitchedGeneric(t, typ)
 				failed := x.e.now.Add(30 * time.Second)
-				x.reportAt(failed, WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exit", Since: failed, RunningImage: running})
+				x.reportAt(failed, WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exited", Since: failed, RunningImage: running})
 				tick := x.e.now.Add(time.Minute)
 				x.confirmIdlePass(t, tick)
 				confirmed := x.switchRecord(t, sw.ID)
@@ -764,7 +785,7 @@ func TestAutoRollbackGenericIgnoresOldSpec(t *testing.T) {
 		for _, typ := range []string{routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp} {
 			t.Run(tc.name+" "+typ, func(t *testing.T) {
 				x, sw := autoSwitchedGeneric(t, typ)
-				st := WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exit", Since: x.e.now.Add(tc.since), RunningImage: tc.running}
+				st := WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exited", Since: x.e.now.Add(tc.since), RunningImage: tc.running}
 				x.reportAt(x.e.now.Add(30*time.Second), st)
 				tick := x.e.now.Add(time.Minute)
 				x.confirmIdlePass(t, tick)
@@ -779,7 +800,7 @@ func TestAutoRollbackGenericIgnoresOldSpec(t *testing.T) {
 	}
 	t.Run("sample from before the switch", func(t *testing.T) {
 		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
-		x.reportAt(x.e.now.Add(-time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exit", RunningImage: testImageRef("9")})
+		x.reportAt(x.e.now.Add(-time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exited", RunningImage: testImageRef("9")})
 		x.rollbackPass(t, x.e.now.Add(time.Minute))
 		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
 	})
@@ -793,7 +814,7 @@ func TestAutoRollbackWhileWaitingIdle(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeMcp)
 			at := x.e.now.Add(30 * time.Second)
-			x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: state, Reason: "exit", Since: at, RunningImage: testImageRef("9"), SwitchPending: true})
+			x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: state, Reason: "exited", Since: at, RunningImage: testImageRef("9"), SwitchPending: true})
 			x.rollbackPass(t, x.e.now.Add(time.Minute))
 			x.wantRolledBack(t, sw, state)
 			if auto := x.switchRecord(t, sw.ID); auto.AppliedAt != nil {
@@ -807,7 +828,7 @@ func TestAutoRollbackWhileWaitingIdle(t *testing.T) {
 	t.Run("target not reported", func(t *testing.T) {
 		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
 		at := x.e.now.Add(30 * time.Second)
-		x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exit", Since: at, SwitchPending: true})
+		x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exited", Since: at, SwitchPending: true})
 		x.rollbackPass(t, x.e.now.Add(time.Minute))
 		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
 	})
@@ -845,7 +866,7 @@ func TestAutoRollbackFailureKeepsAutoSwitch(t *testing.T) {
 		x, sw := autoSwitchedAgent(t)
 		store := &failingSwitchStore{Store: x.e.svc.routes, failContainer: true}
 		x.e.svc.routes = store
-		x.report("start_failed", "exit", x.e.now.Add(30*time.Second))
+		x.report("start_failed", "exited", x.e.now.Add(30*time.Second))
 		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
 			t.Fatalf("pass error = %v", err)
 		}
@@ -868,7 +889,7 @@ func TestAutoRollbackFailureKeepsAutoSwitch(t *testing.T) {
 	t.Run("rollback record fails after the write", func(t *testing.T) {
 		x, sw := autoSwitchedAgent(t)
 		x.e.svc.routes = &failingSwitchStore{Store: x.e.svc.routes, failApplied: true}
-		x.report("start_failed", "exit", x.e.now.Add(30*time.Second))
+		x.report("start_failed", "exited", x.e.now.Add(30*time.Second))
 		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
 			t.Fatalf("pass error = %v", err)
 		}
@@ -889,7 +910,7 @@ func TestAutoRollbackFailureKeepsAutoSwitch(t *testing.T) {
 		sw := x.onlySwitch(t, "wlc_agent")
 		probe := &lockProbeStore{Store: x.e.svc.routes, svc: x.e.svc, fail: errTestStore}
 		x.e.svc.routes = probe
-		x.report("crashed", "exit", x.e.now.Add(30*time.Second))
+		x.report("crashed", "exited", x.e.now.Add(30*time.Second))
 		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
 			t.Fatalf("pass error = %v", err)
 		}
@@ -921,8 +942,9 @@ func TestAutoRollbackFailureKeepsAutoSwitch(t *testing.T) {
 // no reason) does not roll the switch back; a crashed one does.
 func TestAutoRollbackInstanceBackoffIgnored(t *testing.T) {
 	x, sw := autoSwitchedAgent(t)
+	x.session(t, "ags_new", "ik_new", x.e.now.Add(10*time.Second))
 	for _, state := range []string{"backoff", "crashed"} {
-		x.statuses[x.wl1.ID] = []WorkloadContainerStatus{{ID: "wlc_agent", State: "running", Instances: []WorkloadInstanceStatus{{Key: "usr_a", State: state}}}}
+		x.statuses[x.wl1.ID] = []WorkloadContainerStatus{{ID: "wlc_agent", State: "stopped", Instances: []WorkloadInstanceStatus{{Key: "ik_new", State: state}}}}
 		x.noteCaps(x.wl1.ID)
 		x.rollbackPass(t, x.e.now.Add(time.Minute))
 		if state == "backoff" {
@@ -980,5 +1002,144 @@ func TestBudgetEntryApplyOnlyWhereItCanGo(t *testing.T) {
 	x.declare(x.wl1.ID, AgentFeatureWorkloadImageApplyWhenIdle)
 	if apply(gen) != workloadApplyWhenIdle || apply(agent) != "" {
 		t.Fatalf("budgeted apply: generic %q, agent %q", apply(gen), apply(agent))
+	}
+}
+
+// TestAutoRollbackJudgesTheFirstStart: the window of the auto-rollback runs
+// from the new image's first start, not from the switch: an agent definition
+// switched while idle fails at its first session hours later, a generic
+// on-demand one at its first start, and both are rolled back (final review
+// A-I1).
+func TestAutoRollbackJudgesTheFirstStart(t *testing.T) {
+	t.Run("agent definition", func(t *testing.T) {
+		x, sw := autoSwitchedAgent(t)
+		x.report("stopped", "idle", x.e.now.Add(30*time.Second))
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.rollbackPass(t, x.e.now.Add(2*time.Hour))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+		first := x.e.now.Add(6 * time.Hour)
+		x.session(t, "ags_first", "ik_first", first)
+		x.reportAt(first.Add(20*time.Second), WorkloadContainerStatus{
+			ID: "wlc_agent", State: "stopped", Instances: []WorkloadInstanceStatus{{Key: "ik_first", State: "start_failed"}},
+		})
+		x.rollbackPass(t, first.Add(time.Minute))
+		x.wantRolledBack(t, sw, "start_failed")
+	})
+	t.Run("generic on demand", func(t *testing.T) {
+		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+		x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "stopped", Reason: "idle", Since: x.e.now.Add(-time.Hour)})
+		x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		first := x.e.now.Add(3 * time.Hour)
+		x.reportAt(first, WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "image_load_failed", Since: first, RunningImage: testImageRef("9")})
+		x.rollbackPass(t, first.Add(time.Minute))
+		x.wantRolledBack(t, sw, "start_failed")
+	})
+	t.Run("a later start after a good first one", func(t *testing.T) {
+		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+		x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "running", Since: x.e.now.Add(20 * time.Second), RunningImage: testImageRef("9")})
+		x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		later := x.e.now.Add(3 * time.Hour)
+		x.reportAt(later, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exited", Since: later, RunningImage: testImageRef("9")})
+		x.rollbackPass(t, later.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+	})
+}
+
+// TestAutoRollbackCountsOnlyTheNewImage: an instance whose session began
+// before the switch (it crashed and stays crashed while its stop runs) and a
+// container failure with a reason that is not the image's do not roll an
+// auto switch back (final review A-I2).
+func TestAutoRollbackCountsOnlyTheNewImage(t *testing.T) {
+	t.Run("instance of an older session", func(t *testing.T) {
+		x, sw := autoSwitchedAgent(t)
+		x.session(t, "ags_old", "ik_old", x.e.now.Add(-time.Hour))
+		x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{
+			ID: "wlc_agent", State: "stopped", Instances: []WorkloadInstanceStatus{{Key: "ik_old", State: "crashed"}},
+		})
+		x.session(t, "ags_new", "ik_new", x.e.now.Add(40*time.Second))
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+	})
+	t.Run("instance without a session", func(t *testing.T) {
+		x, sw := autoSwitchedAgent(t)
+		x.session(t, "ags_new", "ik_new", x.e.now.Add(10*time.Second))
+		x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{
+			ID: "wlc_agent", State: "stopped", Instances: []WorkloadInstanceStatus{{Key: "ik_unknown", State: "start_failed"}},
+		})
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+	})
+	for _, reason := range []string{"volume_lease_lost", "area_sync_failed", "docker_unreachable", ""} {
+		t.Run("reason "+reason, func(t *testing.T) {
+			x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeMcp)
+			at := x.e.now.Add(30 * time.Second)
+			x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: reason, Since: at, RunningImage: testImageRef("9")})
+			x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+			x.rollbackPass(t, x.e.now.Add(time.Minute))
+			x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+		})
+	}
+	t.Run("generic instances before the confirmation", func(t *testing.T) {
+		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeMcp)
+		at := x.e.now.Add(30 * time.Second)
+		// The report the switch waits on still lists an instance of the old
+		// spec: it does not count, though the container runs the target.
+		x.reportAt(at, WorkloadContainerStatus{
+			ID: "wlc_gen", State: "running", Since: at, RunningImage: testImageRef("9"), SwitchPending: true,
+			Instances: []WorkloadInstanceStatus{{Key: "ik_user", State: "crashed"}},
+		})
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
+	})
+}
+
+// TestAutoRollbackOfAnAgentWaitsForIdle: the rollback of an auto-switched
+// agent definition goes through the idle gate: while a session still lives
+// on the new version, it waits (the auto switch is rolled back, nothing is
+// dropped), and it applies once the definition is idle (final review A-I2,
+// ADR-200: an automatic switch never ends a live session).
+func TestAutoRollbackOfAnAgentWaitsForIdle(t *testing.T) {
+	x, sw, g := autoSwitchedAgentGate(t)
+	x.session(t, "ags_fail", "ik_fail", x.e.now.Add(10*time.Second))
+	x.session(t, "ags_live", "ik_live", x.e.now.Add(20*time.Second))
+	x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{
+		ID: "wlc_agent", State: "stopped", Instances: []WorkloadInstanceStatus{
+			{Key: "ik_fail", State: "crashed"}, {Key: "ik_live", State: "running"},
+		},
+	})
+	g.setLive("wlc_agent", true)
+	x.rollbackPass(t, x.e.now.Add(time.Minute))
+	if auto := x.switchRecord(t, sw.ID); auto.State != routing.WorkloadImageSwitchRolledBack || auto.ErrorCode != "crashed" {
+		t.Fatalf("auto switch = %+v", auto)
+	}
+	list := x.switchesOf(t, "wlc_agent")
+	i := slices.IndexFunc(list, func(s routing.WorkloadImageSwitch) bool { return s.Mode == routing.WorkloadImageSwitchRollback })
+	if i < 0 || list[i].State != routing.WorkloadImageSwitchWaitingIdle {
+		t.Fatalf("switches = %+v", list)
+	}
+	back := list[i]
+	if c := x.container(t, "wlc_agent"); c.Image != testImageRef("9") || len(x.dropped) != 0 {
+		t.Fatalf("image %s, dropped %v while a session is live", c.Image, x.dropped)
+	}
+	// The next passes record nothing new while it waits.
+	x.rollbackPass(t, x.e.now.Add(2*time.Minute))
+	x.autoSwitchPass(t, x.e.now.Add(2*time.Minute))
+	if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	x.wantSwitchState(t, back.ID, routing.WorkloadImageSwitchWaitingIdle)
+	if list := x.switchesOf(t, "wlc_agent"); len(list) != 2 {
+		t.Fatalf("switches while waiting = %+v", list)
+	}
+	g.setLive("wlc_agent", false)
+	if err := x.e.svc.ApplyQueuedImageSwitches(x.e.ctx, x.e.now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	x.wantSwitchState(t, back.ID, routing.WorkloadImageSwitchApplied)
+	if c := x.container(t, "wlc_agent"); c.Image != testImageRef("1") || !slices.Equal(x.dropped, []string{"wlc_agent"}) {
+		t.Fatalf("image %s, dropped %v once idle", c.Image, x.dropped)
 	}
 }
