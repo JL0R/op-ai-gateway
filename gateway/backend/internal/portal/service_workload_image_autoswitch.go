@@ -136,11 +136,11 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 	var errs []error
 	for _, sw := range open {
 		if autoSwitchOutdated(sw, versions) {
-			superseded, err := s.supersedeOutdatedAutoSwitch(ctx, sw.ID, versions, now)
+			ended, err := s.supersedeOutdatedAutoSwitch(ctx, sw.ID, versions, now)
 			if err != nil {
 				errs = append(errs, err)
 			}
-			if superseded {
+			if ended {
 				continue
 			}
 		}
@@ -192,13 +192,22 @@ func autoSwitchOutdated(sw routing.WorkloadImageSwitch, versions map[string][]*w
 // supersedeOutdatedAutoSwitch supersedes the auto switch id at now, under
 // imageSwitchMu, when it is read again still queued and outdated
 // (autoSwitchOutdated): it never wrote its image, so nothing is undone, and
-// the pass records the switch to the latest version instead.
-func (s *Service) supersedeOutdatedAutoSwitch(ctx context.Context, id string, versions map[string][]*workloadImageVersion, now time.Time) (bool, error) {
+// the pass records the switch to the latest version instead. Its definition
+// is read again first (openImageSwitchDefinitionLocked): a switch whose
+// image was written but whose applied record was lost is recorded applied,
+// so it keeps its rollback and its hold, and one whose definition is gone
+// or changed ends as that says. ended reports that the switch is no longer
+// open.
+func (s *Service) supersedeOutdatedAutoSwitch(ctx context.Context, id string, versions map[string][]*workloadImageVersion, now time.Time) (ended bool, err error) {
 	s.imageSwitchMu.Lock()
 	defer s.imageSwitchMu.Unlock()
 	sw, err := s.routes.WorkloadImageSwitch(ctx, id)
 	if err != nil || !autoSwitchOutdated(sw, versions) {
 		return false, err
+	}
+	sw, _, open, err := s.openImageSwitchDefinitionLocked(ctx, sw, now)
+	if err != nil || !open {
+		return err == nil, err
 	}
 	if _, _, err := s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchSuperseded, now); err != nil {
 		return false, err

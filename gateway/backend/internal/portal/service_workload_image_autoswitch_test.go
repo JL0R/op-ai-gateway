@@ -1239,3 +1239,28 @@ func TestAutoRollbackFirstStartIsPersisted(t *testing.T) {
 		t.Fatalf("switch after the later crash = %+v", got)
 	}
 }
+
+// TestAutoSwitchOutdatedRecoversALostAppliedRecord: a queued auto switch
+// whose image was written but whose applied record was lost is recorded
+// applied, not superseded, when a newer latest appears before the next pass
+// (fix wave re-review N4); the definition then switches on from there.
+func TestAutoSwitchOutdatedRecoversALostAppliedRecord(t *testing.T) {
+	x, _ := newAutoSwitchFixture(t)
+	x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("9"), nil)
+	x.autoUpdate(t, "wlc_agent")
+	if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, routing.WorkloadImageSwitch{
+		ID: "wis_lost", ContainerID: "wlc_agent", ServerID: x.wl1.ID, ImageName: testImageName,
+		FromImage: testImageRef("1"), ToImage: testImageRef("9"), Mode: routing.WorkloadImageSwitchAuto,
+		State: routing.WorkloadImageSwitchQueued, InitiatedBy: imageRolloutPrincipal.UserID, CreatedAt: x.e.now, UpdatedAt: x.e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	x.version(t, "spk_img5", "2.18.0", "5", x.e.now.Add(2*time.Hour))
+	x.readyOn(t, x.wl1.ID, "5")
+	x.autoSwitchPass(t, x.e.now.Add(time.Minute))
+	x.wantSwitchState(t, "wis_lost", routing.WorkloadImageSwitchApplied)
+	list := x.switchesOf(t, "wlc_agent")
+	if len(list) != 2 || list[0].FromImage != testImageRef("9") || list[0].ToImage != testImageRef("5") {
+		t.Fatalf("switches = %+v", list)
+	}
+}
