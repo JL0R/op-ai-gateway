@@ -366,6 +366,17 @@ type Config struct {
 	// WorkloadVMRootfsMaxMB caps one built rootfs image, in MiB (default
 	// 8192, minimum 64).
 	WorkloadVMRootfsMaxMB int
+	// WorkloadImageDir is the absolute image root of a workload server: image
+	// copies are staged and installed below it (<dir>/<name>/<version>) and
+	// handed to the workload runtime's image store from there. Default:
+	// "images" next to the runtime cache file when workload_allow_docker or
+	// workload_allow_qemu is on; empty (no image copies) otherwise. File or
+	// environment only, no flag form.
+	WorkloadImageDir string
+	// workloadImageDirDerived is set when Load derived WorkloadImageDir from
+	// the runtime cache path, so its errors can say where the value came
+	// from.
+	workloadImageDirDerived bool
 	// InstallAllowScripts is the operator's opt-in for install scripts: a
 	// binary package whose op-package.json names one is installed only while
 	// it is on, and the script then runs at the package's final path (never
@@ -713,6 +724,7 @@ type fileConfig struct {
 	WorkloadVMScratchMB              *int     `json:"workload_vm_scratch_mb"`
 	WorkloadVMOverheadMB             *int     `json:"workload_vm_overhead_mb"`
 	WorkloadVMRootfsMaxMB            *int     `json:"workload_vm_rootfs_max_mb"`
+	WorkloadImageDir                 string   `json:"workload_image_dir"`
 	// InstallAllowScripts: a pointer bool so env > file > default works.
 	InstallAllowScripts *bool `json:"install_allow_scripts"`
 	// InstallDedupHardlinks: a pointer bool for the same reason.
@@ -906,6 +918,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		WorkloadVMScratchMB:              resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_SCRATCH_MB"), file.WorkloadVMScratchMB, DefaultWorkloadVMScratchMB),
 		WorkloadVMOverheadMB:             resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_OVERHEAD_MB"), file.WorkloadVMOverheadMB, DefaultWorkloadVMOverheadMB),
 		WorkloadVMRootfsMaxMB:            resolveOptInt(getenv("OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB"), file.WorkloadVMRootfsMaxMB, DefaultWorkloadVMRootfsMaxMB),
+		WorkloadImageDir:                 resolveTrimmed(getenv("OP_AGENT_WORKLOAD_IMAGE_DIR"), file.WorkloadImageDir),
 		StorageBinariesDir:               resolveTrimmed(getenv("OP_AGENT_STORAGE_BINARIES_DIR"), file.StorageBinariesDir),
 		StorageModelsDir:                 resolveTrimmed(getenv("OP_AGENT_STORAGE_MODELS_DIR"), file.StorageModelsDir),
 		StorageAreasDir:                  resolveTrimmed(getenv("OP_AGENT_STORAGE_AREAS_DIR"), file.StorageAreasDir),
@@ -980,6 +993,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 	if cfg.WorkloadVMGuestDir == "" {
 		cfg.WorkloadVMGuestDir = DefaultWorkloadVMGuestDir
+	}
+	if cfg.WorkloadImageDir == "" && (cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU) {
+		cfg.WorkloadImageDir = filepath.Join(filepath.Dir(cfg.RuntimeCachePath), DefaultWorkloadImageDirName)
+		cfg.workloadImageDirDerived = true
 	}
 	// Absent values were defaulted above, so a zero here was set explicitly
 	// (file or env) and is refused whatever the role state.
@@ -1592,6 +1609,9 @@ const (
 	// DefaultWorkloadVMDirName is the directory next to the runtime cache
 	// file that holds the VM state when workload_vm_dir is not set.
 	DefaultWorkloadVMDirName = "vm"
+	// DefaultWorkloadImageDirName is the directory next to the runtime cache
+	// file that is the image root when workload_image_dir is not set.
+	DefaultWorkloadImageDirName = "images"
 	// DefaultWorkloadVMGuestDir is where the packaged guest bundle lives.
 	DefaultWorkloadVMGuestDir    = "/usr/lib/op-ai-server-agent/guest"
 	DefaultWorkloadVMScratchMB   = 512
@@ -1692,6 +1712,13 @@ func (c Config) MirrorClientEnabled() bool {
 // can then act as a copy target.
 func (c Config) InstallConfigured() bool {
 	return c.InstallBinariesDir != "" || c.InstallModelsDir != ""
+}
+
+// ImagesConfigured reports whether an image root is set (workload_image_dir,
+// explicit or derived from a Docker or QEMU opt-in): the agent can then take
+// image copies into it.
+func (c Config) ImagesConfigured() bool {
+	return c.WorkloadImageDir != ""
 }
 
 // WSLInstallTarget is one configured WSL install root with its distro's
@@ -1812,6 +1839,12 @@ func (c Config) InstallLedgerPath() string {
 	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-install-ledger.json")
 }
 
+// WorkloadImageIndexPath is where the workload runtime's image store keeps
+// its index of imported images, beside the runtime cache.
+func (c Config) WorkloadImageIndexPath() string {
+	return filepath.Join(filepath.Dir(c.RuntimeCachePath), "server-agent-images.json")
+}
+
 // DiskDir is a configured storage/install directory (see sample.DiskDir).
 type DiskDir = sample.DiskDir
 
@@ -1826,6 +1859,7 @@ func (c Config) DiskDirs() []DiskDir {
 		{Kind: sample.DiskKindInstallBinaries, Path: c.InstallBinariesDir},
 		{Kind: sample.DiskKindInstallModels, Path: c.InstallModelsDir},
 		{Kind: sample.DiskKindStorageMirror, Path: c.MirrorDir},
+		{Kind: sample.DiskKindWorkloadImages, Path: c.WorkloadImageDir},
 	} {
 		if d.Path != "" {
 			dirs = append(dirs, d)
@@ -1845,7 +1879,10 @@ func (c Config) DiskDirs() []DiskDir {
 // mirror dir is a role of its own with one dir: the mirror store owns its
 // whole tree, so it must not equal or nest with any storage or install dir.
 // The workload areas dir is one too: agent instances write their working
-// copies there, so it must stay apart from every other managed tree.
+// copies there, so it must stay apart from every other managed tree. So is
+// the image root: it stages and installs image copies (its .staging is swept
+// like an install dir's) in a <name>/<version> layout that would collide with
+// a binary's, so it must not equal or nest with any other managed dir.
 func (c Config) validateDirOverlap() error {
 	type dir struct{ key, value, role string }
 	dirs := []dir{
@@ -1856,6 +1893,7 @@ func (c Config) validateDirOverlap() error {
 		{"install_binaries_dir", c.InstallBinariesDir, "install"},
 		{"install_models_dir", c.InstallModelsDir, "install"},
 		{"mirror_dir", c.MirrorDir, "mirror"},
+		{"workload_image_dir", c.WorkloadImageDir, "workload_images"},
 	}
 	if c.WorkloadAllowQEMU {
 		dirs = append(dirs, dir{"workload_vm_dir", c.WorkloadVMDir, "workload_vm"})
@@ -1885,9 +1923,9 @@ func (c Config) validateDirOverlap() error {
 // storage server) could forge the ledger that decides what may run. The error
 // names the setting, never a path.
 func (c Config) validateLedgerPath() error {
-	if c.InstallConfigured() && c.RuntimeCachePath != "" && !filepath.IsAbs(c.InstallLedgerPath()) {
+	if (c.InstallConfigured() || c.ImagesConfigured()) && c.RuntimeCachePath != "" && !filepath.IsAbs(c.InstallLedgerPath()) {
 		// A relative path cannot be compared with the (absolute) directories.
-		return fmt.Errorf("install ledger path (derived from runtime_cache) must be absolute when an install directory is configured: set runtime_cache to an absolute path")
+		return fmt.Errorf("install ledger path (derived from runtime_cache) must be absolute when an install or image directory is configured: set runtime_cache to an absolute path")
 	}
 	ledger := normalizeDir(c.InstallLedgerPath())
 	for _, d := range []struct{ key, value string }{
@@ -1898,6 +1936,7 @@ func (c Config) validateLedgerPath() error {
 		{"storage_areas_dir", c.StorageAreasDir},
 		{"workload_areas_dir", c.WorkloadAreasDir},
 		{"mirror_dir", c.MirrorDir},
+		{"workload_image_dir", c.WorkloadImageDir},
 	} {
 		if d.value != "" && dirWithin(ledger, normalizeDir(d.value)) {
 			return fmt.Errorf("install ledger path (derived from runtime_cache) lies inside %s: keep runtime_cache outside the install, storage and mirror directories", d.key)
@@ -2002,6 +2041,13 @@ func (c Config) Validate() error {
 	if c.WorkloadVMOverheadMB < 0 {
 		return fmt.Errorf("workload_vm_overhead_mb must not be negative, got %d", c.WorkloadVMOverheadMB)
 	}
+	if c.WorkloadImageDir != "" && !filepath.IsAbs(c.WorkloadImageDir) {
+		key, hint := "workload_image_dir", ""
+		if c.workloadImageDirDerived {
+			key, hint = "workload_image_dir (derived from runtime_cache)", ": set workload_image_dir, or move runtime_cache"
+		}
+		return fmt.Errorf("%s must be an absolute path, got %q%s", key, c.WorkloadImageDir, hint)
+	}
 	if c.WorkloadVMRootfsMaxMB != 0 && c.WorkloadVMRootfsMaxMB < 64 {
 		return fmt.Errorf("workload_vm_rootfs_max_mb must be at least 64, got %d", c.WorkloadVMRootfsMaxMB)
 	}
@@ -2029,7 +2075,7 @@ func (c Config) Validate() error {
 			return fmt.Errorf("storage_listen_port must be 1..65535, got %d", c.StorageListenPort)
 		}
 	}
-	if c.StorageConfigured() || c.InstallConfigured() || c.StorageMaxConcurrentTransfers != 0 {
+	if c.StorageConfigured() || c.InstallConfigured() || c.ImagesConfigured() || c.StorageMaxConcurrentTransfers != 0 {
 		if c.StorageMaxConcurrentTransfers < 1 || c.StorageMaxConcurrentTransfers > 16 {
 			return fmt.Errorf("storage_max_concurrent_transfers must be 1..16, got %d", c.StorageMaxConcurrentTransfers)
 		}

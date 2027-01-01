@@ -14,9 +14,12 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"op-ai-server-agent/internal/ociimage"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -126,6 +129,9 @@ func (j *copyJob) pull(ctx context.Context) error {
 	j.mu.Lock()
 	j.progress.Phase = "transferring"
 	j.mu.Unlock()
+	if j.spec.Package.Kind == pkgfmt.KindImage {
+		return j.pullImage(ctx, &ep)
+	}
 	var before int64
 	for i, f := range j.spec.Package.Files {
 		if err := j.pullFile(ctx, &ep, i, before); err != nil {
@@ -137,6 +143,120 @@ func (j *copyJob) pull(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// pullImage pulls an image copy's files: only its platform's. First the
+// layout files and the index and manifest blobs; then the staged manifest is
+// read (ociimage.ParseManifestBlobs) and its config and layers are pulled. A
+// config other than the copy's ConfigDigest, or a config or layer whose size
+// is not the manifest's, is image.manifest_invalid; a layer the package does
+// not hold is image.blob_missing. Every other file of the package (another
+// platform's blobs) is skipped, and BytesTotal becomes the sum of the pulled
+// files. pullSet names them for the install.
+func (j *copyJob) pullImage(ctx context.Context, ep **endpoint) error {
+	img := j.spec.Image
+	byRel := make(map[string]int, len(j.spec.Package.Files))
+	for i, f := range j.spec.Package.Files {
+		byRel[f.RelPath] = i
+	}
+	// validateImageSpec made sure these four are files of the package. Each
+	// file is pulled once, whatever names it twice.
+	seen := map[int]bool{}
+	var head []int
+	for _, rel := range []string{imageLayoutFile, imageIndexFile, blobRel(img.IndexDigest), blobRel(img.ManifestDigest)} {
+		if i := byRel[rel]; !seen[i] {
+			seen[i] = true
+			head = append(head, i)
+		}
+	}
+	var before int64
+	pull := func(idx []int) error {
+		for _, i := range idx {
+			if err := j.pullFile(ctx, ep, i, before); err != nil {
+				return err
+			}
+			before += j.spec.Package.Files[i].Size
+			if j.afterFile != nil {
+				j.afterFile(before)
+			}
+		}
+		return nil
+	}
+	if err := pull(head); err != nil {
+		return err
+	}
+	tail, err := j.platformBlobs(byRel, seen)
+	if err != nil {
+		return err
+	}
+	set := slices.Concat(head, tail)
+	var total int64
+	for _, i := range set {
+		total += j.spec.Package.Files[i].Size
+	}
+	j.mu.Lock()
+	j.progress.BytesTotal = total
+	j.mu.Unlock()
+	if err := pull(tail); err != nil {
+		return err
+	}
+	j.pullSet = set
+	return nil
+}
+
+// platformBlobs reads the staged manifest blob and returns the manifest
+// indexes of its config and layers in manifest order, each once and none
+// already in seen (which it extends).
+func (j *copyJob) platformBlobs(byRel map[string]int, seen map[int]bool) ([]int, error) {
+	img := j.spec.Image
+	raw, err := j.readStaged(byRel[blobRel(img.ManifestDigest)], ociimage.DefaultLimits.MaxDocBytes)
+	if err != nil {
+		return nil, err
+	}
+	config, layers, err := ociimage.ParseManifestBlobs(raw, ociimage.DefaultLimits)
+	if err != nil {
+		var ie *ociimage.ImageError
+		if errors.As(err, &ie) {
+			return nil, &Error{Code: ie.Code, Err: err}
+		}
+		return nil, &Error{Code: ociimage.CodeManifestInvalid, Err: err}
+	}
+	if config.Digest != img.ConfigDigest {
+		return nil, &Error{Code: ociimage.CodeManifestInvalid, Err: errors.New("the manifest names another config than the copy")}
+	}
+	var out []int
+	for _, d := range append([]ociimage.Descriptor{config}, layers...) {
+		i, ok := byRel[blobRel(d.Digest)]
+		if !ok {
+			return nil, &Error{Code: ociimage.CodeBlobMissing, Err: errors.New("a layer of the manifest is not a file of the package")}
+		}
+		if j.spec.Package.Files[i].Size != d.Size {
+			return nil, &Error{Code: ociimage.CodeManifestInvalid, Err: errors.New("a blob size differs from the manifest")}
+		}
+		if !seen[i] {
+			seen[i] = true
+			out = append(out, i)
+		}
+	}
+	return out, nil
+}
+
+// readStaged reads the complete, verified staged file of manifest index i,
+// at most limit bytes (a larger file is image.too_large).
+func (j *copyJob) readStaged(i int, limit int64) ([]byte, error) {
+	if j.spec.Package.Files[i].Size > limit {
+		return nil, &Error{Code: ociimage.CodeTooLarge, Err: errors.New("the manifest is larger than allowed")}
+	}
+	f, err := j.root.Open(j.stagedRel(i))
+	if err != nil {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("a staged file could not be opened")}
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(raw)) != j.spec.Package.Files[i].Size {
+		return nil, &Error{Code: CodeIOFailed, Err: errors.New("a staged file could not be read")}
+	}
+	return raw, nil
 }
 
 // endpoint is a source endpoint and the HTTP client built for it.

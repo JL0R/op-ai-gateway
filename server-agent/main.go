@@ -202,9 +202,10 @@ func main() {
 	// lives in the agent's state directory (Validate keeps it out of the
 	// install/storage dirs). A corrupt file is an empty ledger. It is opened
 	// before the local policy because, under runtime_allow_installed_binaries,
-	// the policy verifies installed binaries against it.
+	// the policy verifies installed binaries against it. An image root alone
+	// opens it too: image copies are recorded in it like any package.
 	var ledger *install.Ledger
-	if cfg.InstallConfigured() {
+	if cfg.InstallConfigured() || cfg.ImagesConfigured() {
 		ledger = install.OpenLedger(cfg.InstallLedgerPath(), ledgerDirs(cfg),
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
@@ -833,10 +834,11 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 }
 
 // ledgerDirs are the install directories the ledger validates its records
-// against: the native install dirs and every install_wsl_roots entry by
-// distro (a WSL record must lie in its distro's root).
+// against: the native install dirs, the image root and every
+// install_wsl_roots entry by distro (a WSL record must lie in its distro's
+// root).
 func ledgerDirs(cfg config.Config) install.LedgerDirs {
-	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir}
+	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir, Images: cfg.WorkloadImageDir}
 	for _, r := range cfg.InstallWSLTargets() {
 		if dirs.WSLRoots == nil {
 			dirs.WSLRoots = map[string]string{}

@@ -171,6 +171,10 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	if !ok {
 		return done, true
 	}
+	if first.Kind == pkgfmt.KindImage {
+		// Its lifetime belongs to the image store (RemoveImage).
+		return failedReport(st.id, &Error{Code: CodeImageNotDeletable}), true
+	}
 	if first.Target != "" {
 		return in.runWSLDelete(ctx, st, first)
 	}
@@ -190,6 +194,28 @@ func (in *Installer) runDelete(ctx context.Context, st *deleteState) (transfer.J
 	}
 	in.removeUnneededShared(rec)
 	return done, true
+}
+
+// RemoveImage removes the committed image record of jobID: its files and
+// then its empty directories, then the record (deleteLocked, under
+// installMu). No record is nil (idempotent); a record of another kind is
+// copy.invalid_job. The image store calls it once nothing needs the image any
+// more, and a failed hand-over does (handOver).
+func (in *Installer) RemoveImage(jobID string) error {
+	led := in.opts.Ledger
+	if led == nil {
+		return &Error{Code: CodeLedgerUnavailable}
+	}
+	in.installMu.Lock()
+	defer in.installMu.Unlock()
+	rec, ok := led.Committed(jobID)
+	if !ok {
+		return nil
+	}
+	if rec.Kind != pkgfmt.KindImage || rec.Target != "" {
+		return &Error{Code: CodeInvalidJob, Err: errors.New("the record is not an image")}
+	}
+	return in.deleteLocked(rec)
 }
 
 // deleteLocked runs steps 2 to 4 of runDelete for the native committed

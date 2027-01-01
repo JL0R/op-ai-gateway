@@ -295,3 +295,11 @@ func TestLedgerDirsCarryWSLRoots(t *testing.T) {
 		t.Fatal("the ledger and the targets key the distro differently")
 	}
 }
+
+// TestLedgerDirsCarryImageRoot: the ledger validates image records against
+// the image root.
+func TestLedgerDirsCarryImageRoot(t *testing.T) {
+	if d := ledgerDirs(config.Config{WorkloadImageDir: "/var/lib/op-agent/images"}); d.Images != "/var/lib/op-agent/images" {
+		t.Fatalf("dirs = %+v", d)
+	}
+}

@@ -150,6 +150,7 @@ type Ledger struct {
 	path     string
 	binDir   string
 	modDir   string
+	imgDir   string
 	wslRoots map[string]string // distro -> Linux root (LedgerDirs.WSLRoots)
 	fold     bool              // case-insensitive path compare (Windows, macOS)
 	logf     func(string, ...any)
@@ -244,6 +245,9 @@ type LedgerDirs struct {
 	// Binaries and Models are the native install dirs of kind binary and
 	// model; an empty dir refuses that kind.
 	Binaries, Models string
+	// Images is the image root (workload_image_dir): a record of kind image
+	// must lie at <Images>/<name>/<version>. Empty refuses image records.
+	Images string
 	// WSLRoots maps a WSL distro to its Linux install root: a record with
 	// Target "wsl:<distro>" must lie at <root>/binaries/<name>/<version> or
 	// <root>/models/<category>/<name>. A distro without a root refuses
@@ -298,7 +302,7 @@ func OpenLedger(path string, dirs LedgerDirs, logf func(string, ...any)) *Ledger
 		}
 	}
 	l := &Ledger{
-		path: path, binDir: dirs.Binaries, modDir: dirs.Models,
+		path: path, binDir: dirs.Binaries, modDir: dirs.Models, imgDir: dirs.Images,
 		wslRoots:   validWSLRoots(dirs.WSLRoots, logf),
 		fold:       foldPaths,
 		logf:       logf,
@@ -573,6 +577,8 @@ func (l *Ledger) nativeDir(kind string) string {
 		return l.binDir
 	case pkgfmt.KindModel:
 		return l.modDir
+	case pkgfmt.KindImage:
+		return l.imgDir
 	}
 	return ""
 }
@@ -793,7 +799,34 @@ func (l *Ledger) validate(r Record, pending bool) error {
 	if err := validateSharedFields(r); err != nil {
 		return err
 	}
+	if err := validateImageFields(r); err != nil {
+		return err
+	}
 	return l.validateFiles(r)
+}
+
+// validateImageFields checks an image record: native, named by its name and
+// version only (no category or variant), without a descriptor, pending phase,
+// snapshot, shared or dependency fields, and listing only OCI layout files
+// (oci-layout, index.json, blobs/sha256/<hex> whose SHA-256 is its name),
+// none linked. Other kinds pass unchanged.
+func validateImageFields(r Record) error {
+	if r.Kind != pkgfmt.KindImage {
+		return nil
+	}
+	if r.Target != "" || r.Category != "" || r.Variant != "" || r.Descriptor != nil || r.Phase != "" || r.SnapshotDigest != "" ||
+		r.Shared || r.AsDependency || len(r.Dependencies) > 0 {
+		return ErrLedgerRecordInvalid
+	}
+	for _, f := range r.Files {
+		if !imageLayoutRel(f.RelPath) || f.Linked {
+			return ErrLedgerRecordInvalid
+		}
+		if h, ok := strings.CutPrefix(f.RelPath, imageBlobDir); ok && f.SHA256 != h {
+			return ErrLedgerRecordInvalid
+		}
+	}
+	return nil
 }
 
 // validateSharedFields checks Shared, AsDependency and Dependencies: all of
@@ -884,10 +917,13 @@ func (l *Ledger) validWSLPlace(r Record) bool {
 // validInstallShape reports whether segs (the path below the install dir of
 // kind) is a shape the installer computes (finalPath): <name>/<version> or
 // <name>/<version>/<variant> for a binary; <category>/<name>, with an
-// optional <version> and then an optional <variant>, for a model.
+// optional <version> and then an optional <variant>, for a model;
+// <name>/<version> for an image.
 func validInstallShape(kind string, segs []string) bool {
 	var variantAt int
 	switch kind {
+	case pkgfmt.KindImage:
+		return len(segs) == 2 && pkgfmt.ValidSegment(segs[0]) && pkgfmt.ValidSegment(segs[1])
 	case pkgfmt.KindBinary:
 		if len(segs) < 2 || len(segs) > 3 || !pkgfmt.ValidSegment(segs[0]) || !pkgfmt.ValidSegment(segs[1]) {
 			return false

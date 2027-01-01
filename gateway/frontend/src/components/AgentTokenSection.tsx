@@ -560,6 +560,14 @@ export function buildServerAgentConfig(
   // (OP_AGENT_WORKLOAD_VM_ROOTFS_MAX_MB), no flag. Default 8192, minimum 64.
   "workload_vm_rootfs_max_mb": 8192,
 
+  // Image root of a workload server: image copies are staged and installed
+  // below it and imported into Docker or the VM image store from there.
+  // Absolute. File or environment only (OP_AGENT_WORKLOAD_IMAGE_DIR), no
+  // flag. Empty (the default) means an "images" directory next to the
+  // runtime cache file when workload_allow_docker or workload_allow_qemu is
+  // on, and no image copies otherwise.
+  "workload_image_dir": "",
+
   // Bind host of the storage-server listener. File or environment only
   // (OP_AGENT_STORAGE_LISTEN), no flag. Empty (the default) means the agent
   // derives it from its gateway-issued certificate, else all interfaces with

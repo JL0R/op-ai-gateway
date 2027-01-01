@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"log/slog"
+	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"sync"
 )
@@ -46,10 +47,15 @@ func (v *installedInventory) init(l PackageLedger) {
 // verification result from verifs, once it has one: the snapshot digest
 // recomputed from the disk (never the ledger's) and the state, class and
 // time; any other record carries neither. A shared record carries Shared
-// and AsDependency, a dependant its Dependencies by key and digest.
+// and AsDependency, a dependant its Dependencies by key and digest. Image
+// records are left out: they are no installed packages, the workload image
+// store reports them.
 func installedPackages(recs []Record, verifs map[string]PackageVerification) []sample.InstalledPackage {
 	out := make([]sample.InstalledPackage, 0, len(recs))
 	for _, r := range recs {
+		if r.Kind == pkgfmt.KindImage {
+			continue
+		}
 		var n int64
 		for _, f := range r.Files {
 			n += f.Size

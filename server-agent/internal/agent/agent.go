@@ -3866,7 +3866,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.
 	installedDelivered := func() { /* no installed inventory is attached, so there is no delivery to record */ }
-	if a.install != nil && a.cfg.InstallConfigured() {
+	if a.install != nil && (a.cfg.InstallConfigured() || a.cfg.ImagesConfigured()) {
 		s.Install = a.install.Caps()
 		s.InstalledPackages, installedDelivered = a.install.PendingInstalledPackages()
 	}
