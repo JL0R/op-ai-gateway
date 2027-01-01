@@ -11,8 +11,9 @@ import (
 )
 
 // TestMigration173CreatesWorkloadImageSwitches runs migration 173 against a
-// genuine version-172 database: the table appears with every column, and
-// replaying the migration is harmless.
+// genuine version-172 database: the table appears with every column and
+// both indexes (the open-switch list reads by state), and replaying the
+// migration is harmless.
 func TestMigration173CreatesWorkloadImageSwitches(t *testing.T) {
 	forEachDialectMigratedTo(t, 172, func(t *testing.T, s *SQLStore) {
 		ctx := context.Background()
@@ -29,6 +30,11 @@ func TestMigration173CreatesWorkloadImageSwitches(t *testing.T) {
 		} {
 			if !slices.Contains(cols, want) {
 				t.Fatalf("workload_image_switches lacks %s: %v", want, cols)
+			}
+		}
+		for _, idx := range []string{"idx_workload_image_switches_container", "idx_workload_image_switches_state"} {
+			if !indexExists(t, s, idx) {
+				t.Fatalf("index %s missing", idx)
 			}
 		}
 		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)

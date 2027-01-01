@@ -7219,7 +7219,8 @@ func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // container definition from one image version to another. It has no foreign
 // key to workload_containers: a deleted definition keeps its history (the
 // delete cancels its open switches). applied_at is null until the switch took
-// effect. The statements are idempotent.
+// effect. The state index serves the open-switch list. The statements are
+// idempotent.
 func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	ts := dl.timestampType()
 	for _, stmt := range []string{
@@ -7239,6 +7240,10 @@ func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			applied_at ` + ts + `
 		)`,
 		`create index if not exists idx_workload_image_switches_container on workload_image_switches(container_id, created_at)`,
+		// OpenWorkloadImageSwitches (state in queued, waiting_idle) runs on
+		// every rollout pass and workload document build; the table is never
+		// pruned.
+		`create index if not exists idx_workload_image_switches_state on workload_image_switches(state)`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("migration 173: %w", err)
