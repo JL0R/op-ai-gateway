@@ -1632,10 +1632,11 @@ func (s *Service) DeleteVendorAccount(ctx context.Context, principal auth.Token,
 	if err := s.authorizeVendorAccountCredential(ctx, principal, acc); err != nil {
 		return false, err
 	}
-	// Freeze the rows' cost and the account's name first (ADR-198): without a
+	// Freeze the rows' cost and the account's name first (ADR-198), every row
+	// so a retried delete overwrites an earlier attempt's snapshot; without a
 	// snapshot nothing is deleted.
 	sweeper := s.newVendorDeleteSweeper(ctx, acc)
-	if err := sweeper.sweep(ctx); err != nil {
+	if err := sweeper.sweep(ctx, false); err != nil {
 		return false, err
 	}
 	if err := s.routes.DeleteVendorAccount(ctx, acc.ID); err != nil {

@@ -2346,7 +2346,7 @@ func (f *fakeUsage) EnergyPartsByEvents(ctx context.Context, eventIDs []string) 
 	return f.recorder().EnergyPartsByEvents(ctx, eventIDs)
 }
 
-func (f *fakeUsage) UnsnapshottedVendorRows(context.Context, string, time.Time, string, int) ([]usage.Event, error) {
+func (f *fakeUsage) VendorRowsForSnapshot(context.Context, string, bool, time.Time, string, int) ([]usage.Event, error) {
 	return nil, nil
 }
 

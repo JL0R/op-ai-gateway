@@ -48,17 +48,18 @@ func (vp *vendorPricer) rowSnapshot(info vendorAccountInfo, row usage.Row, delet
 	return snap
 }
 
-// snapshotVendorAccount writes a snapshot onto every unsnapshotted spend row of
-// info.acc, in batches of vendorSnapshotBatch, using vp (whose memoized plan and
-// shares must already hold the account's pricing inputs).
-func (s *Service) snapshotVendorAccount(ctx context.Context, vp *vendorPricer, info vendorAccountInfo, deletedAt time.Time) error {
+// snapshotVendorAccount writes a snapshot onto the spend rows of info.acc (every
+// one, an earlier snapshot overwritten, or only the unsnapshotted ones when
+// unsnapshottedOnly), in batches of vendorSnapshotBatch, using vp (whose
+// memoized plan and shares must already hold the account's pricing inputs).
+func (s *Service) snapshotVendorAccount(ctx context.Context, vp *vendorPricer, info vendorAccountInfo, deletedAt time.Time, unsnapshottedOnly bool) error {
 	if s.usage == nil {
 		return nil
 	}
 	var afterCreated time.Time
 	var afterID string
 	for {
-		events, err := s.usage.UnsnapshottedVendorRows(ctx, info.acc.ID, afterCreated, afterID, vendorSnapshotBatch)
+		events, err := s.usage.VendorRowsForSnapshot(ctx, info.acc.ID, unsnapshottedOnly, afterCreated, afterID, vendorSnapshotBatch)
 		if err != nil {
 			return fmt.Errorf("list rows of vendor account %q to snapshot: %w", info.acc.ID, err)
 		}
@@ -84,6 +85,9 @@ func (s *Service) snapshotVendorAccount(ctx context.Context, vp *vendorPricer, i
 // built and warmed before the delete, because the account's price history and
 // usage readings cascade away with it; every sweep (before the delete, right
 // after it, and the late one) prices with that same pricer, one at a time.
+// The sweep before the delete rewrites every row, so a delete retried after a
+// failed route delete freezes the figures of its own instant; the sweeps
+// after it only add the rows recorded since.
 type vendorDeleteSweeper struct {
 	s         *Service
 	mu        sync.Mutex
@@ -106,12 +110,13 @@ func (s *Service) newVendorDeleteSweeper(ctx context.Context, acc routing.Vendor
 	return &vendorDeleteSweeper{s: s, vp: vp, info: info, deletedAt: s.costNow().Truncate(time.Second)}
 }
 
-// sweep snapshots the account's not yet snapshotted rows on ctx.
-func (w *vendorDeleteSweeper) sweep(ctx context.Context) error {
+// sweep snapshots the account's rows on ctx: all of them, or only the not yet
+// snapshotted ones when unsnapshottedOnly.
+func (w *vendorDeleteSweeper) sweep(ctx context.Context, unsnapshottedOnly bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.vp.ctx = ctx
-	return w.s.snapshotVendorAccount(ctx, w.vp, w.info, w.deletedAt)
+	return w.s.snapshotVendorAccount(ctx, w.vp, w.info, w.deletedAt, unsnapshottedOnly)
 }
 
 // afterDelete runs the sweeps that follow a successful delete: one now for
@@ -125,7 +130,7 @@ func (w *vendorDeleteSweeper) afterDelete(ctx context.Context) {
 }
 
 func (w *vendorDeleteSweeper) logSweep(ctx context.Context, which string) {
-	if err := w.sweep(ctx); err != nil {
+	if err := w.sweep(ctx, true); err != nil {
 		log.Printf("portal: %s snapshot sweep of deleted vendor account %q failed: %v", which, w.info.acc.ID, err)
 	}
 }

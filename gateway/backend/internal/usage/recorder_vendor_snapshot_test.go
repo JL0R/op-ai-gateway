@@ -20,15 +20,19 @@ func TestRecorderAccountSnapshots(t *testing.T) {
 	} {
 		_ = r.Record(e)
 	}
-	rows, err := r.UnsnapshottedVendorRows(ctx, "va", time.Time{}, "", 10)
+	rows, err := r.VendorRowsForSnapshot(ctx, "va", true, time.Time{}, "", 10)
 	if err != nil || len(rows) != 3 || rows[0].ID != "e1" || rows[1].ID != "e2" || rows[2].ID != "e3" {
 		t.Fatalf("rows = %+v, %v; want e1 e2 e3", rows, err)
 	}
 	if err := r.WriteAccountSnapshots(ctx, []RowSnapshot{{EventID: "e1", Snapshot: AccountSnapshot{Name: "A"}}}); err != nil {
 		t.Fatal(err)
 	}
-	rows, _ = r.UnsnapshottedVendorRows(ctx, "va", time.Time{}, "", 10)
+	rows, _ = r.VendorRowsForSnapshot(ctx, "va", true, time.Time{}, "", 10)
 	if len(rows) != 2 {
 		t.Fatalf("after write: %d rows, want 2", len(rows))
+	}
+	rows, _ = r.VendorRowsForSnapshot(ctx, "va", false, time.Time{}, "", 10)
+	if len(rows) != 3 || rows[0].ID != "e1" || rows[0].AccountSnapshot == nil {
+		t.Fatalf("all rows after write = %+v, want e1 (snapshotted) e2 e3", rows)
 	}
 }

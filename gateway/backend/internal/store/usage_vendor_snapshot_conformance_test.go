@@ -17,6 +17,8 @@ func snapshotEvents(now time.Time) []usage.Event {
 	stated := 0.5
 	return []usage.Event{
 		{ID: "a1", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 100, CreatedAt: now},
+		// Same created_at as a1: paging past a1 takes the (created_at = ? and id > ?) branch.
+		{ID: "a1x", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "gpt-5", InputTokens: 3, CreatedAt: now},
 		{ID: "a2", UserID: "u1", AccountID: "va_a", Model: "img", BillingUnit: usage.BillingUnitImage, BillingQuantity: 1, VendorCostUSD: &stated, CreatedAt: now.Add(time.Second)},
 		{ID: "a3", UserID: "u1", AccountID: "va_a", Model: "m", ProviderModel: "unpriced", InputTokens: 7, CreatedAt: now.Add(2 * time.Second)},
 		// Not a spend row (a non-token row without a stated cost) and another account.
@@ -46,20 +48,23 @@ func runAccountSnapshotRoundTrip(t *testing.T, st snapshotStore) {
 			t.Fatalf("record %s: %v", e.ID, err)
 		}
 	}
-	first, err := st.UnsnapshottedVendorRows(ctx, "va_a", time.Time{}, "", 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := idsOf(first); !reflect.DeepEqual(got, []string{"a1", "a2"}) {
-		t.Fatalf("first page = %v, want [a1 a2]", got)
-	}
-	last := first[len(first)-1]
-	rest, err := st.UnsnapshottedVendorRows(ctx, "va_a", last.CreatedAt, last.ID, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := idsOf(rest); !reflect.DeepEqual(got, []string{"a3"}) {
-		t.Fatalf("cursor page = %v, want [a3]", got)
+	// page through the unsnapshotted rows: limit 1 twice (the second page is
+	// a1x, at a1's created_at), then the rest
+	var cursorAt time.Time
+	var cursorID string
+	for _, want := range [][]string{{"a1"}, {"a1x"}, {"a2", "a3"}, {}} {
+		limit := max(len(want), 1)
+		page, err := st.VendorRowsForSnapshot(ctx, "va_a", true, cursorAt, cursorID, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := idsOf(page); !reflect.DeepEqual(got, want) {
+			t.Fatalf("page after (%v, %q) = %v, want %v", cursorAt, cursorID, got, want)
+		}
+		if len(page) > 0 {
+			last := page[len(page)-1]
+			cursorAt, cursorID = last.CreatedAt, last.ID
+		}
 	}
 
 	deleted := now.Add(time.Hour)
@@ -72,6 +77,7 @@ func runAccountSnapshotRoundTrip(t *testing.T, st snapshotStore) {
 			Name: "Acme", OwnerUserID: "u1", DeletedAt: deleted,
 			VendorCost: f64(0.5), VendorCostUnit: "USD", VendorCostMethod: "api_price",
 		}},
+		{EventID: "a1x", Snapshot: usage.AccountSnapshot{Name: "Acme", OwnerUserID: "u1", DeletedAt: deleted, APIEquivUSD: f64(0.01), VendorCostMethod: "none"}},
 		{EventID: "a3", Snapshot: usage.AccountSnapshot{Name: "Acme", OwnerUserID: "u1", DeletedAt: deleted, VendorCostMethod: "none"}},
 	}
 	if err := st.WriteAccountSnapshots(ctx, snaps); err != nil {
@@ -98,11 +104,25 @@ func runAccountSnapshotRoundTrip(t *testing.T, st snapshotStore) {
 	if got["a4"].AccountSnapshot != nil || got["b1"].AccountSnapshot != nil {
 		t.Errorf("untouched rows gained a snapshot: a4=%+v b1=%+v", got["a4"].AccountSnapshot, got["b1"].AccountSnapshot)
 	}
-	left, err := st.UnsnapshottedVendorRows(ctx, "va_a", time.Time{}, "", 10)
+	left, err := st.VendorRowsForSnapshot(ctx, "va_a", true, time.Time{}, "", 10)
 	if err != nil || len(left) != 0 {
 		t.Fatalf("after write: %v, %v; want none", idsOf(left), err)
 	}
-	other, err := st.UnsnapshottedVendorRows(ctx, "va_b", time.Time{}, "", 10)
+	// every spend row, already snapshotted ones included, still pages in order
+	all, err := st.VendorRowsForSnapshot(ctx, "va_a", false, time.Time{}, "", 2)
+	if err != nil || !reflect.DeepEqual(idsOf(all), []string{"a1", "a1x"}) {
+		t.Fatalf("all rows first page = %v, %v; want [a1 a1x]", idsOf(all), err)
+	}
+	for _, e := range all {
+		if e.AccountSnapshot == nil {
+			t.Fatalf("all rows: %s lost its snapshot", e.ID)
+		}
+	}
+	rest, err := st.VendorRowsForSnapshot(ctx, "va_a", false, all[1].CreatedAt, all[1].ID, 10)
+	if err != nil || !reflect.DeepEqual(idsOf(rest), []string{"a2", "a3"}) {
+		t.Fatalf("all rows after a1x = %v, %v; want [a2 a3] (a4 is no spend row)", idsOf(rest), err)
+	}
+	other, err := st.VendorRowsForSnapshot(ctx, "va_b", true, time.Time{}, "", 10)
 	if err != nil || !reflect.DeepEqual(idsOf(other), []string{"b1"}) {
 		t.Fatalf("va_b = %v, %v; want [b1]", idsOf(other), err)
 	}

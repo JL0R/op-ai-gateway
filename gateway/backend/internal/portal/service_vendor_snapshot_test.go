@@ -231,3 +231,37 @@ func TestDeleteSweepsLateRows(t *testing.T) {
 		t.Fatalf("late row method = %q, want learned", s.VendorCostMethod)
 	}
 }
+
+// flakyDeleteRoutes is a routing store whose first DeleteVendorAccount fails.
+type flakyDeleteRoutes struct {
+	routing.Store
+	failures int
+}
+
+func (f *flakyDeleteRoutes) DeleteVendorAccount(ctx context.Context, id string) error {
+	if f.failures > 0 {
+		f.failures--
+		return errors.New("route delete boom")
+	}
+	return f.Store.DeleteVendorAccount(ctx, id)
+}
+
+func TestRetriedDeleteOverwritesSnapshot(t *testing.T) {
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"), vendorStatEvent("e2", "x-model"))
+	enableVendorAccountsOn(t, svc)
+	svc.routes = &flakyDeleteRoutes{Store: svc.routes, failures: 1}
+	first, second := fixedDeleteClock, fixedDeleteClock.Add(time.Hour)
+	svc.clock = func() time.Time { return first }
+
+	if deleted, err := svc.DeleteVendorAccount(context.Background(), vendorStatsPrincipal, "acc_1"); err == nil || deleted {
+		t.Fatalf("first DeleteVendorAccount = %v, %v, want the route error", deleted, err)
+	}
+	svc.clock = func() time.Time { return second }
+	deleteAcc(t, svc, "acc_1")
+
+	for id, s := range snapshotsByID(t, svc) {
+		if s == nil || !s.DeletedAt.Equal(second.Truncate(time.Second)) {
+			t.Fatalf("row %s snapshot = %+v, want DeletedAt of the second delete %v", id, s, second.Truncate(time.Second))
+		}
+	}
+}

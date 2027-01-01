@@ -293,10 +293,11 @@ type Store interface {
 	// is a usageGroupColumn dimension and an unknown one is an error. The
 	// portal prices the buckets at read time.
 	VendorTokenSums(ctx context.Context, q Query, groupBy string) ([]VendorTokenBucket, error)
-	// UnsnapshottedVendorRows lists the vendor spend rows (IsVendorSpendRow) of
-	// accountID with no snapshot yet, ordered by (created_at, id), strictly
-	// after the cursor (zero cursor = from the start), at most limit.
-	UnsnapshottedVendorRows(ctx context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]Event, error)
+	// VendorRowsForSnapshot lists the vendor spend rows (IsVendorSpendRow) of
+	// accountID, only those with no snapshot yet when unsnapshottedOnly,
+	// ordered by (created_at, id), strictly after the cursor (zero cursor =
+	// from the start), at most limit.
+	VendorRowsForSnapshot(ctx context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]Event, error)
 	// WriteAccountSnapshots sets the snapshot columns of each listed event,
 	// overwriting any earlier snapshot, in one transaction.
 	WriteAccountSnapshots(ctx context.Context, rows []RowSnapshot) error
@@ -1036,14 +1037,15 @@ func (r *Recorder) VendorAccountEvents(_ context.Context, accountID string, from
 	return out, nil
 }
 
-// UnsnapshottedVendorRows mirrors the SQL stores: the account's spend rows
-// without a snapshot, (created_at, id) ascending, strictly after the cursor.
-func (r *Recorder) UnsnapshottedVendorRows(_ context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]Event, error) {
+// VendorRowsForSnapshot mirrors the SQL stores: the account's spend rows
+// (without a snapshot when unsnapshottedOnly), (created_at, id) ascending,
+// strictly after the cursor.
+func (r *Recorder) VendorRowsForSnapshot(_ context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]Event, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	var out []Event
 	for _, e := range r.events {
-		if e.AccountID != accountID || !IsVendorSpendRow(e) || e.AccountSnapshot != nil {
+		if e.AccountID != accountID || !IsVendorSpendRow(e) || (unsnapshottedOnly && e.AccountSnapshot != nil) {
 			continue
 		}
 		if !afterCreated.IsZero() && (e.CreatedAt.Before(afterCreated) || (e.CreatedAt.Equal(afterCreated) && e.ID <= afterID)) {

@@ -1728,12 +1728,15 @@ func (a *accountSnapshotScan) snapshot() *usage.AccountSnapshot {
 	return snap
 }
 
-// UnsnapshottedVendorRows lists the vendor spend rows of accountID that carry no
-// snapshot yet (the same spend-row predicate as VendorTokenSums), keyset-paged
-// by (created_at, id) strictly after the cursor; a zero cursor starts at the
-// beginning.
-func (s *SQLiteStore) UnsnapshottedVendorRows(ctx context.Context, accountID string, afterCreated time.Time, afterID string, limit int) ([]usage.Event, error) {
-	where := "e.account_id = ? and e.account_deleted_at is null and " + vendorSpendRowPredicate
+// VendorRowsForSnapshot lists the vendor spend rows of accountID (the same
+// spend-row predicate as VendorTokenSums), only those that carry no snapshot
+// yet when unsnapshottedOnly, keyset-paged by (created_at, id) strictly after
+// the cursor; a zero cursor starts at the beginning.
+func (s *SQLiteStore) VendorRowsForSnapshot(ctx context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]usage.Event, error) {
+	where := "e.account_id = ? and " + vendorSpendRowPredicate
+	if unsnapshottedOnly {
+		where += " and e.account_deleted_at is null"
+	}
 	args := []any{accountID}
 	if !afterCreated.IsZero() {
 		where += " and (e.created_at > ? or (e.created_at = ? and e.id > ?))"
@@ -1743,7 +1746,7 @@ func (s *SQLiteStore) UnsnapshottedVendorRows(ctx context.Context, accountID str
 	rows, err := s.query(ctx, `select `+usageEventColumns+` from usage_events e where `+where+
 		` order by e.created_at, e.id limit ?`, args...)
 	if err != nil {
-		return nil, fmt.Errorf("unsnapshotted vendor rows: %w", err)
+		return nil, fmt.Errorf("vendor rows for snapshot: %w", err)
 	}
 	defer rows.Close()
 	return scanUsageEvents(rows)
