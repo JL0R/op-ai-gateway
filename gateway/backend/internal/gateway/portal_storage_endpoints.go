@@ -53,6 +53,8 @@ var portalStorageErrRows = []errRow{
 	{err: portal.ErrStorageUploadInvalid, status: http.StatusBadRequest, code: "storage.upload_invalid", msgFn: storageUploadInvalidMsg},
 	{err: portal.ErrStorageVariantRequiresVersion, status: http.StatusBadRequest, code: "storage.variant_requires_version", msg: "a model variant needs a version"},
 	{err: portal.ErrStorageAgentTooOld, status: http.StatusConflict, code: "storage.agent_too_old", msgFn: storageAgentTooOldMsg},
+	{err: portal.ErrStorageImageInvalid, status: http.StatusBadRequest, code: "storage.image_invalid", msgFn: storageImageInvalidMsg},
+	{err: portal.ErrStorageImageUnsupported, status: http.StatusConflict, code: "storage.images_unsupported", msg: "the storage server's agent cannot store container images; update the agent"},
 	{err: portal.ErrStorageInvalidPlatform, status: http.StatusBadRequest, code: "storage.invalid_platform", msg: "the platform must be one of " + strings.Join(routing.StoragePlatforms(), ", ")},
 	{err: portal.ErrStorageDirNotConfigured, status: http.StatusConflict, code: "storage.dir_not_configured", msg: "the storage server has no active storage directory for this package kind"},
 	{err: portal.ErrStorageSpaceUnknown, status: http.StatusConflict, code: "storage.space_unknown", msg: "the free space of the storage directory is not known"},
@@ -85,6 +87,12 @@ var portalStorageErrRows = []errRow{
 // ErrStorageUploadInvalid.
 func storageUploadInvalidMsg(err error) string {
 	return strings.TrimPrefix(err.Error(), portal.ErrStorageUploadInvalid.Error()+": ")
+}
+
+// storageImageInvalidMsg is the fixed reason wrapped in an
+// ErrStorageImageInvalid.
+func storageImageInvalidMsg(err error) string {
+	return strings.TrimPrefix(err.Error(), portal.ErrStorageImageInvalid.Error()+": ")
 }
 
 // storageInvalidDependencyMsg is the reason wrapped in an

@@ -112,6 +112,52 @@ type StoragePackageDTO struct {
 	// this package's contents and that it does not depend on yet; never null,
 	// empty for a shared or not ready package.
 	SharedSuggestions []StorageSharedSuggestionDTO `json:"shared_suggestions"`
+	// Image is a ready image package's metadata; null otherwise.
+	Image *StorageImageDTO `json:"image"`
+}
+
+// StorageImageDTO is an image package's metadata: its pinned reference
+// (op-images.invalid/<name>@<index digest>), its platform variants, the
+// version label of its first platform and where it came from (upload or
+// reference_build; BuiltAt and GitRevision are a reference build's).
+type StorageImageDTO struct {
+	IndexDigest  string                    `json:"index_digest"`
+	Reference    string                    `json:"reference"`
+	Platforms    []StorageImagePlatformDTO `json:"platforms"`
+	VersionLabel string                    `json:"version_label"`
+	Origin       string                    `json:"origin"`
+	BuiltAt      *time.Time                `json:"built_at"`
+	GitRevision  string                    `json:"git_revision"`
+}
+
+// StorageImagePlatformDTO is one platform variant of an image package.
+type StorageImagePlatformDTO struct {
+	Platform       string `json:"platform"`
+	ManifestDigest string `json:"manifest_digest"`
+	ConfigDigest   string `json:"config_digest"`
+	Bytes          int64  `json:"bytes"`
+	Layers         int    `json:"layers"`
+	Created        string `json:"created"`
+}
+
+// storageImageDTO is the image of p, nil when p has no metadata that parses.
+func storageImageDTO(p routing.StoragePackage) *StorageImageDTO {
+	meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
+	if !ok {
+		return nil
+	}
+	dto := &StorageImageDTO{
+		IndexDigest: meta.IndexDigest, Reference: routing.ImageReference(p.Name, meta.IndexDigest),
+		Platforms:    make([]StorageImagePlatformDTO, 0, len(meta.Platforms)),
+		VersionLabel: meta.VersionLabel, Origin: meta.Origin, BuiltAt: meta.BuiltAt, GitRevision: meta.GitRevision,
+	}
+	for _, pl := range meta.Platforms {
+		dto.Platforms = append(dto.Platforms, StorageImagePlatformDTO{
+			Platform: pl.Platform, ManifestDigest: pl.ManifestDigest, ConfigDigest: pl.ConfigDigest,
+			Bytes: pl.Bytes, Layers: pl.Layers, Created: pl.Created,
+		})
+	}
+	return dto
 }
 
 // StorageCatalogDTO is a storage server's catalog and its live status.
@@ -222,6 +268,7 @@ func storagePackageDTO(p routing.StoragePackage) StoragePackageDTO {
 			dto.Entrypoints = append(dto.Entrypoints, d.Entrypoints...)
 		}
 	}
+	dto.Image = storageImageDTO(p)
 	return dto
 }
 

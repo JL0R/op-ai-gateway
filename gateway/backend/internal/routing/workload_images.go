@@ -75,7 +75,9 @@ type StorageImagePlatform struct {
 	ConfigDigest   string `json:"config_digest"`
 	Bytes          int64  `json:"bytes"`
 	Layers         int    `json:"layers"`
-	Created        string `json:"created,omitempty"`
+	// Labels are the config's labels.
+	Labels  map[string]string `json:"labels,omitempty"`
+	Created string            `json:"created,omitempty"`
 }
 
 // ParseStorageImageMeta decodes an ImageJSON; ok is false for an empty or

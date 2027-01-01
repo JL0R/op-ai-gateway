@@ -114,6 +114,14 @@ const AgentFeatureStorageContentStore = "storage_content_store"
 // (storage.agent_too_old otherwise).
 const AgentFeatureStorageGitHub = "storage_github"
 
+// AgentFeatureStorageImages is the feature an agent declares (since agent
+// 0.43.0) when it stores packages of the kind image: one OCI archive it
+// validates and installs as a canonical OCI image layout, reporting the image
+// in the job result (AgentTransferJobResult.Image). An image upload is
+// created only for a storage server whose agent declares it
+// (storage.images_unsupported otherwise).
+const AgentFeatureStorageImages = "storage_images"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -449,6 +457,30 @@ type AgentTransferJobResult struct {
 	// Packages are the packages an extract job changed or created, as they
 	// are now.
 	Packages []AgentPackageResultDTO `json:"packages,omitempty"`
+	// Image is the image a done image upload installed (the agent's
+	// transfer.ImageResult); its layout files are Files.
+	Image *AgentImageResultDTO `json:"image,omitempty"`
+}
+
+// AgentImageResultDTO is the image of an image package as the storage agent
+// read it: the digest and size of its image index and its platform variants.
+type AgentImageResultDTO struct {
+	IndexDigest string                  `json:"index_digest"`
+	IndexSize   int64                   `json:"index_size"`
+	Platforms   []AgentImagePlatformDTO `json:"platforms"`
+}
+
+// AgentImagePlatformDTO is one platform variant of a reported image: its
+// manifest and config digests, the summed size of manifest, config and
+// layers, the number of layers, and the config's labels and creation time.
+type AgentImagePlatformDTO struct {
+	Platform       string            `json:"platform"`
+	ManifestDigest string            `json:"manifest_digest"`
+	ConfigDigest   string            `json:"config_digest"`
+	Bytes          int64             `json:"bytes"`
+	Layers         int               `json:"layers"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        string            `json:"created,omitempty"`
 }
 
 // AgentPackageResultDTO is one package of an extract job's result: its files
@@ -1787,6 +1819,9 @@ type StorageAgentStatusDTO struct {
 	// GitHub: the agent declares storage_github, so releases can be listed
 	// and assets imported. The portal hides the GitHub sources when false.
 	GitHub bool `json:"github"`
+	// Images: the agent declares storage_images, so image packages can be
+	// uploaded to it. The portal offers image uploads only when it is true.
+	Images bool `json:"images"`
 }
 
 // storageStatus derives srv's storage status from the declared features and
@@ -1811,6 +1846,7 @@ func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (S
 	st.Versions = s.storageAgentHasVersions(srv.ID)
 	st.SharedPackages = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureSharedPackages)
 	st.GitHub = s.agentHas(srv.ID, AgentFeatureStorageGitHub)
+	st.Images = s.agentHas(srv.ID, AgentFeatureStorageImages)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
 		return st, err
