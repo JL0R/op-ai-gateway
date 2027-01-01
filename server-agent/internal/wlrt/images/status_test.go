@@ -163,6 +163,22 @@ func TestNewSetsAnUnusableIndexAside(t *testing.T) {
 		if len(matches) != 1 {
 			t.Errorf("set-aside copies %v", matches)
 		}
+		// The kept entry is written back at once: a restart before the
+		// next Import or Collect still knows it.
+		b, err = os.ReadFile(ts.opts.IndexPath)
+		if err != nil {
+			t.Fatalf("no index after the set-aside: %v", err)
+		}
+		f = indexFile{}
+		if err := json.Unmarshal(b, &f); err != nil || len(f.Entries) != 1 || f.Entries[0].Ref != refOf(r) {
+			t.Fatalf("index after the set-aside %s, %v; want only the well-formed entry", b, err)
+		}
+		if s := ts.reopen(t); s.entry(refOf(r)) == nil {
+			t.Error("a second restart lost the kept entry")
+		}
+		if matches, _ := filepath.Glob(ts.opts.IndexPath + ".corrupt-*"); len(matches) != 1 {
+			t.Errorf("set-aside copies after the second restart %v", matches)
+		}
 	})
 	if _, err := New(t.Context(), Options{IndexPath: "x"}); err == nil {
 		t.Error("New without Dir must fail")

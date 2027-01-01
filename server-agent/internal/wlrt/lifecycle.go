@@ -467,6 +467,9 @@ func (r *Runtime) beginStart(c *ctr) {
 	if be.Kind() == IsolationVM && r.vmGC != nil {
 		job.imageGC = r.vmGC
 	}
+	if isDelivered(spec.Image) {
+		job.images, job.storeGC = r.o.Images, r.storeGC
+	}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -528,10 +531,12 @@ func (res *startResult) closeStderr() {
 // policy, mounts (tests only) replacing the areas' mounts, leftoverOn, the
 // other backend holding a leftover of this id (nil when none) with
 // leftoverStrict (a failed sweep there fails the start: the entry has
-// volumes), and the waits before anything else: imageRemoval, a removal
-// of the image on this backend, and foreignSweep, a background sweep of
-// this id's leftover on another backend, each still in flight (nil when
-// none).
+// volumes), images, the image store a storage-delivered image is created
+// from (set only for one), and the waits before anything else:
+// imageRemoval, a removal of the image on this backend, storeGC, the image
+// store's collection (a delivered image only), and foreignSweep, a
+// background sweep of this id's leftover on another backend, each still in
+// flight (nil when none).
 type startJob struct {
 	id, network    string
 	image, auth    string
@@ -548,6 +553,9 @@ type startJob struct {
 	// imageGC is the vm backend's image collection in flight (gcVMImages).
 	imageGC      <-chan struct{}
 	foreignSweep <-chan struct{}
+	images       ImageStore
+	// storeGC is the image store's collection in flight (collectImages).
+	storeGC <-chan struct{}
 }
 
 // startPipeline (off the owner): sweep leftovers of this id (first on the
@@ -610,11 +618,11 @@ func startPipeline(ctx context.Context, d backend, job startJob) startResult {
 	return res
 }
 
-// awaitBeforeStart waits for the image removal, the vm image collection and
-// the foreign sweep in flight (each when set); err is ctx's once it ends
-// first.
+// awaitBeforeStart waits for the image removal, the vm image collection,
+// the image store's collection and the foreign sweep in flight (each when
+// set); err is ctx's once it ends first.
 func awaitBeforeStart(ctx context.Context, job startJob) error {
-	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.foreignSweep} {
+	for _, wait := range []<-chan struct{}{job.imageRemoval, job.imageGC, job.storeGC, job.foreignSweep} {
 		if wait == nil {
 			continue
 		}
@@ -676,8 +684,14 @@ func openMounts(ctx context.Context, job startJob) (*instanceAreas, []docker.Mou
 }
 
 // createOrPull creates the container; on a missing image it pulls the image
-// (reporting the pulling state through job.progress) and creates again.
+// (reporting the pulling state through job.progress) and creates again. A
+// Docker container of a storage-delivered image is created from the image
+// store instead and never pulled (createDelivered); the vm backend resolves
+// such an image from its local disk source.
 func createOrPull(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
+	if d.Kind() == IsolationContainer && isDelivered(job.image) {
+		return createDelivered(ctx, d, job, cfg)
+	}
 	dockerID, err := d.Create(ctx, job.network, cfg)
 	if docker.ReasonOf(err) != docker.ReasonNotFound {
 		return dockerID, err
@@ -1005,6 +1019,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 		r.setState(c, StateStopped, why.reason)
 	}
 	r.maybeRemoveImage(r.backendOf(c), image)
+	r.collectImages() // the image it ran may be the store's and no longer wanted
 	if c.leftover {
 		// Docker refused part of the cleanup: a later sweep (this timer, or
 		// the next start's own) collects it, never a tight retry loop.
@@ -1211,6 +1226,7 @@ func (r *Runtime) forget(c *ctr) {
 	for _, be := range []backend{r.dockerBE, r.vmBackend()} {
 		r.maybeRemoveImage(be, c.spec.Image)
 	}
+	r.collectImages()
 	if c.parent == "" && c.removed && c.spec.isolation() == IsolationVM {
 		// Its image may have been prepared by an earlier agent process,
 		// which maybeRemoveImage never touches.
@@ -1218,12 +1234,14 @@ func (r *Runtime) forget(c *ctr) {
 	}
 }
 
-// gcVMImages collects the vm backend's images that no current vm entry and
-// no instance held on the vm backend names, including those an earlier agent
-// process prepared (vm.Backend.GCImages; it never removes an image a created
-// VM uses or one being prepared). A vm start that begins meanwhile waits for
-// it (startJob.imageGC). One runs at a time; asked again meanwhile, it runs
-// once more afterwards with the then current entries.
+// gcVMImages collects the vm backend's images that no current vm entry, no
+// instance held on the vm backend and no held image of the document
+// (Document.HeldImages: a next or rollback image prepared ahead) names,
+// including those an earlier agent process prepared (vm.Backend.GCImages;
+// it never removes an image a created VM uses or one being prepared). A vm
+// start that begins meanwhile waits for it (startJob.imageGC). One runs at
+// a time; asked again meanwhile, it runs once more afterwards with the then
+// current entries.
 func (r *Runtime) gcVMImages() {
 	gc, ok := r.vmBackend().(imageCollector)
 	if !ok || !r.vmSwept {
@@ -1240,6 +1258,11 @@ func (r *Runtime) gcVMImages() {
 		}
 		if held := r.backendOf(c); held != nil && held.Kind() == IsolationVM && c.runningImage != "" {
 			keep = append(keep, c.runningImage)
+		}
+	}
+	for _, h := range r.heldImages {
+		if h.Image != "" {
+			keep = append(keep, h.Image)
 		}
 	}
 	slices.Sort(keep)

@@ -1,7 +1,11 @@
 package wlrt
 
 import (
+	"context"
+	"op-ai-server-agent/internal/sample"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -32,5 +36,343 @@ func TestDocumentImageFieldsOmittedWhenEmpty(t *testing.T) {
 	raw, _ = marshalDocument(doc)
 	if !strings.Contains(string(raw), `"held_images":[{"image":"i","reason":"next"}]`) || !strings.Contains(string(raw), `"image_names":["a"]`) {
 		t.Errorf("marshal = %s", raw)
+	}
+}
+
+// ---- delivered images (op-images.invalid) ----
+
+// fakeImageStore is an ImageStore: ids maps a reference to its Docker image
+// ID; every lookup and collection is recorded. collectGate, when set, holds
+// every Collect until it closes (or ctx ends).
+type fakeImageStore struct {
+	mu          sync.Mutex
+	ids         map[string]string
+	lookups     []string
+	collects    [][]string
+	inFlight    int
+	maxInFlight int
+	collectGate chan struct{}
+	kind        string
+}
+
+func newFakeImageStore() *fakeImageStore {
+	return &fakeImageStore{ids: map[string]string{}, kind: "classic"}
+}
+
+func (f *fakeImageStore) DockerImage(ref string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lookups = append(f.lookups, ref)
+	id, ok := f.ids[ref]
+	return id, ok
+}
+
+func (f *fakeImageStore) Collect(ctx context.Context, keep []string) {
+	f.mu.Lock()
+	f.inFlight++
+	f.maxInFlight = max(f.maxInFlight, f.inFlight)
+	gate := f.collectGate
+	f.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inFlight--
+	f.collects = append(f.collects, slices.Clone(keep))
+}
+
+func (f *fakeImageStore) Status(refs []string) []sample.WorkloadImageEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sorted := slices.Compact(slices.Sorted(slices.Values(refs)))
+	out := make([]sample.WorkloadImageEntry, 0, len(sorted))
+	for _, ref := range sorted {
+		state := "missing"
+		if _, ok := f.ids[ref]; ok {
+			state = "present"
+		}
+		out = append(out, sample.WorkloadImageEntry{Image: ref, State: state})
+	}
+	return out
+}
+
+func (f *fakeImageStore) StoreKind() string { return f.kind }
+
+func (f *fakeImageStore) lookupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.lookups)
+}
+
+func (f *fakeImageStore) collected() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.collects)
+}
+
+func (f *fakeImageStore) set(ref, id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ids[ref] = id
+}
+
+// deliveredRef is a storage-delivered image reference of name whose index
+// digest repeats hex digit d.
+func deliveredRef(name, d string) string {
+	return "op-images.invalid/" + name + "@sha256:" + strings.Repeat(d, 64)
+}
+
+func deliveredSpec(id, ref string) ContainerSpec {
+	s := wspec(id, modePinned)
+	s.Image = ref
+	return s
+}
+
+// TestReservedHostNeverPulls (Review Focus 6): a container entry on the
+// reserved host whose image the store does not hold backs off with
+// image_not_delivered and is never pulled; nor is one whose image the store
+// names but Docker lost, nor one on a runtime without an image store.
+func TestReservedHostNeverPulls(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	t.Run("store has no entry", func(t *testing.T) {
+		fd := newFakeDocker()
+		st := newFakeImageStore()
+		h := newHarness(t, fd, func(o *Options) { o.Images = st })
+		h.r.Apply(docOf(deliveredSpec("a", ref)))
+		got := h.waitState("a", StateBackoff)
+		if got.Reason != ReasonImageNotDelivered {
+			t.Fatalf("reason %q, want %q", got.Reason, ReasonImageNotDelivered)
+		}
+		if pulls := fd.callsWith("pull "); len(pulls) != 0 {
+			t.Fatalf("pulled %v", pulls)
+		}
+		if creates := fd.callsWith("create "); len(creates) != 0 {
+			t.Fatalf("created %v without a delivered image", creates)
+		}
+	})
+	t.Run("Docker lost the image", func(t *testing.T) {
+		fd := newFakeDocker()
+		st := newFakeImageStore()
+		st.set(ref, "sha256:cfg") // the fake Docker does not hold it: Create answers not found
+		h := newHarness(t, fd, func(o *Options) { o.Images = st })
+		h.r.Apply(docOf(deliveredSpec("a", ref)))
+		if got := h.waitState("a", StateBackoff); got.Reason != ReasonImageNotDelivered {
+			t.Fatalf("reason %q, want %q", got.Reason, ReasonImageNotDelivered)
+		}
+		if pulls := fd.callsWith("pull "); len(pulls) != 0 {
+			t.Fatalf("pulled %v", pulls)
+		}
+	})
+	t.Run("no image store", func(t *testing.T) {
+		fd := newFakeDocker()
+		h := newHarness(t, fd, nil)
+		h.r.Apply(docOf(deliveredSpec("a", ref)))
+		if got := h.waitState("a", StateBackoff); got.Reason != ReasonImageNotDelivered {
+			t.Fatalf("reason %q, want %q", got.Reason, ReasonImageNotDelivered)
+		}
+		if pulls := fd.callsWith("pull "); len(pulls) != 0 {
+			t.Fatalf("pulled %v", pulls)
+		}
+		if h.r.ImageStatus() != nil {
+			t.Error("ImageStatus without an image store is not nil")
+		}
+	})
+}
+
+// TestReservedHostCreatesByImageID: a delivered image is created by the
+// Docker image ID the store holds, and the status names the reference it
+// runs.
+func TestReservedHostCreatesByImageID(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	fd := newFakeDocker()
+	fd.images["sha256:cfg"] = true
+	st := newFakeImageStore()
+	st.set(ref, "sha256:cfg")
+	h := newHarness(t, fd, func(o *Options) { o.Images = st })
+	h.r.Apply(docOf(deliveredSpec("a", ref)))
+	got := h.waitState("a", StateRunning)
+	run := fd.running()
+	if len(run) != 1 || run[0].image != "sha256:cfg" {
+		t.Fatalf("running %+v, want one container of image sha256:cfg", run)
+	}
+	if got.RunningImage != ref {
+		t.Fatalf("RunningImage %q, want %q", got.RunningImage, ref)
+	}
+	if pulls := fd.callsWith("pull "); len(pulls) != 0 {
+		t.Fatalf("pulled %v", pulls)
+	}
+}
+
+// TestReservedHostStillChecksAllowlist: the local allowlist runs first, on
+// the reference as named, before the store is asked.
+func TestReservedHostStillChecksAllowlist(t *testing.T) {
+	ref := deliveredRef("agent-codex", "a")
+	fd := newFakeDocker()
+	fd.images["sha256:cfg"] = true
+	st := newFakeImageStore()
+	st.set(ref, "sha256:cfg")
+	h := newHarness(t, fd, func(o *Options) {
+		o.Images = st
+		o.AllowGatewayImages = false
+		o.AllowedImages = []string{"ghcr.io/acme/tool"}
+	})
+	h.r.Apply(docOf(deliveredSpec("a", ref)))
+	if got := h.waitState("a", StateNotPermitted); got.Reason != ReasonImageNotAllowed {
+		t.Fatalf("reason %q, want %q", got.Reason, ReasonImageNotAllowed)
+	}
+	h.settled()
+	if n := st.lookupCount(); n != 0 {
+		t.Fatalf("%d store lookups for an image the allowlist refuses", n)
+	}
+	if creates := fd.callsWith("create "); len(creates) != 0 {
+		t.Fatalf("created %v", creates)
+	}
+}
+
+// TestVMGCKeepsHeldImages (Review Focus 10): the vm collector keeps every
+// held image, also one no entry uses.
+func TestVMGCKeepsHeldImages(t *testing.T) {
+	h, api := vmHarness(t, newFakeDocker(), nil)
+	api.fd.images[testImage] = true
+	next, rollback := deliveredRef("agent-codex", "b"), deliveredRef("agent-codex", "c")
+	doc := docOf(vmSpec("a", modePinned))
+	doc.HeldImages = []HeldImage{{Image: next, Reason: "next"}, {Image: rollback, Reason: "rollback"}}
+	h.r.Apply(doc)
+	h.waitState("a", StateRunning)
+	h.waitFor("the startup collection", func() bool { return len(api.fd.callsWith("gc ")) == 1 })
+	want := "gc " + strings.Join(sortedStrings(testImage, next, rollback), ",")
+	if got := api.fd.callsWith("gc "); got[0] != want {
+		t.Fatalf("collection %q, want %q", got[0], want)
+	}
+}
+
+// TestStartupSweepKeepsCachedHeldImages (Review Focus 10): the cached
+// document, applied before the first gateway document, already names the
+// held images: the startup collections -- the store's right away, the vm
+// collector's after the vm sweep -- keep them.
+func TestStartupSweepKeepsCachedHeldImages(t *testing.T) {
+	st := newFakeImageStore()
+	h, api := vmHarness(t, newFakeDocker(), func(o *Options) { o.Images = st })
+	gate := make(chan struct{})
+	api.sweepGate = gate
+	next, rollback := deliveredRef("agent-codex", "b"), deliveredRef("agent-codex", "c")
+	cached := docOf()
+	cached.HeldImages = []HeldImage{{Image: next, Reason: "next"}, {Image: rollback, Reason: "rollback"}}
+	h.r.Apply(cached)
+	h.waitFor("the store's startup collection", func() bool { return len(st.collected()) >= 1 })
+	want := sortedStrings(next, rollback)
+	if got := st.collected()[0]; !slices.Equal(got, want) {
+		t.Fatalf("store keep %v, want %v", got, want)
+	}
+	if got := api.fd.callsWith("gc "); len(got) != 0 {
+		t.Fatalf("vm collection %v before the vm sweep", got)
+	}
+	close(gate)
+	h.waitFor("the vm startup collection", func() bool { return len(api.fd.callsWith("gc ")) == 1 })
+	if got := api.fd.callsWith("gc ")[0]; got != "gc "+strings.Join(want, ",") {
+		t.Fatalf("vm collection %q, want the held images", got)
+	}
+	for _, keep := range st.collected() {
+		if !slices.Equal(keep, want) {
+			t.Fatalf("store keep %v, want %v", keep, want)
+		}
+	}
+}
+
+// TestImageVerdicts: each image name the document lists, and each name of a
+// delivered reference the host keeps, gets the local allowlist's verdict;
+// the allowlist itself is never reported.
+func TestImageVerdicts(t *testing.T) {
+	held := deliveredRef("held-tool", "d")
+	doc := docOf()
+	doc.ImageNames = []string{"my-tool", "agent-codex"}
+	doc.HeldImages = []HeldImage{{Image: held, Reason: "next"}}
+	for _, tc := range []struct {
+		name    string
+		gateway bool
+		want    []sample.WorkloadImageVerdict
+	}{
+		{"allowlist", false, []sample.WorkloadImageVerdict{{Name: "agent-codex", Allowed: true}, {Name: "held-tool", Allowed: false}, {Name: "my-tool", Allowed: false}}},
+		{"gateway images", true, []sample.WorkloadImageVerdict{{Name: "agent-codex", Allowed: true}, {Name: "held-tool", Allowed: true}, {Name: "my-tool", Allowed: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, newFakeDocker(), func(o *Options) {
+				o.Images = newFakeImageStore()
+				o.AllowGatewayImages = tc.gateway
+				o.AllowedImages = []string{"op-images.invalid/agent-codex"}
+			})
+			h.r.Apply(doc)
+			got := h.r.ImageStatus()
+			if got == nil || !slices.Equal(got.Verdicts, tc.want) {
+				t.Fatalf("verdicts %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestImageStatusListsUsedAndHeld: the image status has one entry per
+// delivered reference a spec uses or the document holds (a registry image
+// is not the store's), and the store's kind.
+func TestImageStatusListsUsedAndHeld(t *testing.T) {
+	used, shared, held := deliveredRef("agent-codex", "a"), deliveredRef("tool", "b"), deliveredRef("agent-codex", "c")
+	st := newFakeImageStore()
+	st.set(used, "sha256:cfg")
+	h := newHarness(t, newFakeDocker(), func(o *Options) { o.Images = st })
+	a, b, c := deliveredSpec("a", used), deliveredSpec("b", shared), deliveredSpec("c", shared)
+	a.Mode, b.Mode, c.Mode = modeOnDemand, modeOnDemand, modeOnDemand
+	doc := docOf(a, b, c, wspec("reg", modeOnDemand))
+	doc.HeldImages = []HeldImage{{Image: held, Reason: "rollback"}}
+	h.r.Apply(doc)
+	got := h.r.ImageStatus()
+	want := []sample.WorkloadImageEntry{{Image: used, State: "present"}, {Image: shared, State: "missing"}, {Image: held, State: "missing"}}
+	slices.SortFunc(want, func(x, y sample.WorkloadImageEntry) int { return strings.Compare(x.Image, y.Image) })
+	if got == nil || !slices.Equal(got.Entries, want) || got.Store != "classic" {
+		t.Fatalf("image status %+v, want entries %+v in store classic", got, want)
+	}
+}
+
+// TestImageStoreCollectsAfterApplyAndForget: the store collects after each
+// apply and once a removed container is forgotten, with what is still used
+// or held, one collection at a time.
+func TestImageStoreCollectsAfterApplyAndForget(t *testing.T) {
+	ref, other := deliveredRef("agent-codex", "a"), deliveredRef("tool", "b")
+	fd := newFakeDocker()
+	fd.images["sha256:cfg"] = true
+	st := newFakeImageStore()
+	st.set(ref, "sha256:cfg")
+	h := newHarness(t, fd, func(o *Options) { o.Images = st })
+	h.r.Apply(docOf(deliveredSpec("a", ref)))
+	h.waitState("a", StateRunning)
+	h.waitFor("the collection after the apply", func() bool { return len(st.collected()) >= 1 })
+	if got := st.collected()[0]; !slices.Equal(got, []string{ref}) {
+		t.Fatalf("keep %v, want [%s]", got, ref)
+	}
+
+	gate := make(chan struct{})
+	st.mu.Lock()
+	st.collectGate = gate
+	st.mu.Unlock()
+	n := len(st.collected())
+	// a leaves; b comes with another image and is held back (on_demand).
+	b := deliveredSpec("b", other)
+	b.Mode = modeOnDemand
+	h.r.Apply(docOf(b))
+	h.waitFor("a forgotten", func() bool { _, ok := h.status("a"); return !ok && !fd.has("d0001") })
+	h.r.Apply(docOf(b, wspec("reg", modeOnDemand)))
+	h.settled()
+	close(gate)
+	h.waitFor("the collection after the forget", func() bool {
+		c := st.collected()
+		return len(c) > n && slices.Equal(c[len(c)-1], sortedStrings(other, testImage))
+	})
+	st.mu.Lock()
+	maxInFlight := st.maxInFlight
+	st.mu.Unlock()
+	if maxInFlight != 1 {
+		t.Fatalf("%d collections ran at once, want one at a time", maxInFlight)
 	}
 }

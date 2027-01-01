@@ -57,7 +57,7 @@ func (r *Runtime) publish() {
 		st := sample.WorkloadContainerStatus{
 			ID: c.id, State: c.state, Reason: c.reason, Since: c.since,
 			Restarts: c.restarts, ImageDigest: c.imageDigest, DockerID: c.dockerID,
-			Sync: failingSync(ownFailing[id]),
+			Sync: failingSync(ownFailing[id]), RunningImage: c.runningImage,
 		}
 		if c.reason == ReasonVolumeLeased {
 			st.LeaseHolderServer = c.leaseHolderServer

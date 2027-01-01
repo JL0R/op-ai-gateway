@@ -211,6 +211,10 @@ type Options struct {
 	VM           backend
 	RequireVM    bool
 	VMOverheadMB int
+	// Images is the image store of storage-delivered images; nil = none (a
+	// container entry on op-images.invalid reads image_not_delivered, and
+	// ImageStatus is nil).
+	Images ImageStore
 
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: healthCheckVia over the runtime's dial
@@ -283,7 +287,12 @@ type Runtime struct {
 	// meanwhile (gcVMImages).
 	vmGC      chan struct{}
 	vmGCAgain bool
-	applied   bool
+	// storeGC is the image store's collection in flight (closed when it is
+	// done), nil while none runs; storeGCAgain: another one was asked for
+	// meanwhile (collectImages).
+	storeGC      chan struct{}
+	storeGCAgain bool
+	applied      bool
 	// adopt is the Docker backend's startup phase (adopt or remove what an
 	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
 	// the starts on its own backend.
@@ -319,6 +328,10 @@ type Runtime struct {
 
 	// isolationPolicy is the applied document's IsolationPolicy.
 	isolationPolicy string
+	// heldImages and imageNames are the applied document's HeldImages and
+	// ImageNames (imageKeep, ImageStatus).
+	heldImages []HeldImage
+	imageNames []string
 	// areaDirs are the instance directories below AreasDir in their grace
 	// period or being deleted (areas.go).
 	areaDirs map[string]*areaDir
@@ -644,6 +657,7 @@ func (r *Runtime) sortedIDs() []string {
 func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
 	r.isolationPolicy = doc.IsolationPolicy
+	r.heldImages, r.imageNames = slices.Clone(doc.HeldImages), slices.Clone(doc.ImageNames)
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
 		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
@@ -683,6 +697,7 @@ func (r *Runtime) apply(doc Document) {
 	r.sweepRetained()
 	r.beginAdoption()
 	r.reconcileAll()
+	r.collectImages()
 }
 
 // respec prepares c for a new spec: a fresh failure streak (an old backoff

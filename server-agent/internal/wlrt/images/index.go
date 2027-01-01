@@ -26,7 +26,8 @@ type indexFile struct {
 // file that cannot be read or decoded, or that holds a malformed entry, is
 // renamed to <path>.corrupt-<unix seconds> (so the next write cannot
 // overwrite what it held) and logged, never with the path; the well-formed
-// entries of a decodable file are kept.
+// entries of a decodable file are kept and written back to path at once, so
+// a restart before the next change still knows them.
 func loadIndex(path string, now func() time.Time) map[string]*Entry {
 	out := map[string]*Entry{}
 	b, err := os.ReadFile(path)
@@ -57,22 +58,27 @@ func loadIndex(path string, now func() time.Time) map[string]*Entry {
 		e.State, e.Code = StatePresent, ""
 		out[e.Ref] = &e
 	}
-	if malformed {
-		setAside(path, now, "entry")
+	if malformed && setAside(path, now, "entry") && len(out) > 0 {
+		// Only once the original is safe aside: a write over it would lose
+		// what the malformed entries held.
+		if err := writeIndex(path, out); err != nil {
+			slog.Warn("images: the image index could not be written")
+		}
 	}
 	return out
 }
 
-// setAside renames the index at path to <path>.corrupt-<unix seconds> and
-// logs why (the class only).
-func setAside(path string, now func() time.Time, class string) {
+// setAside renames the index at path to <path>.corrupt-<unix seconds>, logs
+// why (the class only) and reports whether the rename succeeded.
+func setAside(path string, now func() time.Time, class string) bool {
 	aside := path + ".corrupt-" + strconv.FormatInt(now().Unix(), 10)
 	if err := os.Rename(path, aside); err != nil {
 		slog.Warn("images: the image index is unusable and could not be moved aside; starting without it", "err_class", class)
-		return
+		return false
 	}
 	slog.Warn("images: the image index is unusable; moved it aside to <index>.corrupt-<time> and starting without it",
 		"err_class", class, "suffix", filepath.Ext(aside))
+	return true
 }
 
 // validEntry checks a persisted entry's shape: a storage-delivered ref whose

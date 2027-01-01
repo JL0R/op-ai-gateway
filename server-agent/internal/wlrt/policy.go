@@ -19,6 +19,10 @@ const DefaultPidsLimit int64 = 512
 const (
 	ReasonImageDigestRequired = "image_digest_required"
 	ReasonImageNotAllowed     = "image_not_allowed"
+	// ReasonImageNotDelivered: a storage-delivered image
+	// (op-images.invalid/...) the image store does not hold in Docker. It
+	// is never pulled; the entry backs off until a copy delivers it.
+	ReasonImageNotDelivered = "image_not_delivered"
 )
 
 // ContainerSpec is one container of the gateway's workload document

@@ -150,6 +150,7 @@ func (r *Runtime) vmSweepDone(err error) {
 		r.vmSwept = true
 		r.gcVMImages()
 		r.reconcileAll()
+		r.collectImages() // the leftover VMs are gone: their images are free
 		return
 	}
 	if !r.vmSweepWarned && r.ctx.Err() == nil {
@@ -378,4 +379,6 @@ func (r *Runtime) adoptDone(res adoptResult) {
 	r.adopt = adoptDone
 	r.stuckDone(res.stuck)
 	r.reconcileAll()
+	// The stale containers are gone: the store's images they ran are free.
+	r.collectImages()
 }
