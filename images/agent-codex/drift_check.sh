@@ -11,7 +11,7 @@
 #    equal, Env equal as sets, the descriptor's labels a subset of the image's.
 # 2. The docker export listing of <image> against the packed layer of the layout for the
 #    image's platform: path, type, mode, uid, gid, size and link target of every entry; a
-#    hard link lists as the file it names. The export is packed with op-image-pack first,
+#    hard link lists as the entry it names, through any chain of links. The export is packed with op-image-pack first,
 #    so VolatilePaths are stripped exactly as in the packed layer. The paths a container's init layer adds
 #    (/.dockerenv, /etc/hostname, /etc/hosts, /etc/resolv.conf, /etc/mtab, /dev, /proc,
 #    /sys) are left out on both sides.
@@ -88,17 +88,17 @@ def listing(layout, platform):
         raise ValueError("%s has no %s image" % (layout, platform))
     with open(blob(layout, m["digest"])) as f:
         manifest = json.load(f)
-    out, files = {}, {}
+    out, seen = {}, {}
     for layer in manifest["layers"]:
         with tarfile.open(blob(layout, layer["digest"]), "r:*") as tf:
             for ti in tf:
                 name = ti.name.rstrip("/")
-                if ti.type == tarfile.REGTYPE:
-                    files[name] = ti
-                elif ti.type == tarfile.LNKTYPE and ti.linkname in files:
-                    # A hard link lists as the file it names: one build may write a
-                    # copy where the other writes a link.
-                    ti = files[ti.linkname]
+                if ti.type == tarfile.LNKTYPE and ti.linkname in seen:
+                    # A hard link lists as the entry it names (a file, a symlink, ...):
+                    # one build may write a copy where the other writes a link. seen
+                    # holds resolved entries, so a link to a link resolves too.
+                    ti = seen[ti.linkname]
+                seen[name] = ti
                 if name in RUNTIME or name.split("/")[0] in RUNTIME_TREES:
                     continue
                 kind = TYPES.get(ti.type, "type-%r" % ti.type)
@@ -162,8 +162,9 @@ check() {
 # ---- self-test -------------------------------------------------------------------------
 
 # st_rootfs <tar> <mode of usr/local/bin/entrypoint.sh> [extra]: a small root filesystem
-# (entrypoint.sh, a copy of it as run.sh, and etc/codex.conf); "extra" makes run.sh a hard
-# link instead and adds what a container export adds on top: the init-layer paths and a
+# (entrypoint.sh and a copy of it as run.sh, the symlink codex and a second one as
+# codex-link, and etc/codex.conf); "extra" makes run.sh and codex-link hard links instead and
+# adds what a container export adds on top: the init-layer paths and a
 # volatile log file.
 st_rootfs() {
 	python3 - "$@" <<'PY'
@@ -179,11 +180,14 @@ with tarfile.open(out, "w") as tf:
         add(d, kind=tarfile.DIRTYPE, m=0o755)
     add("usr/local/bin/entrypoint.sh", b"#!/bin/sh\nexec codex-acp\n", m=mode)
     add("etc/codex.conf", b"model = x\n", m=0o644, uid=1000)
+    add("usr/local/bin/codex", kind=tarfile.SYMTYPE, m=0o777, link="codex-vendored")
     if extra:
-        # The export links what the packed rootfs copies.
+        # The export links what the packed rootfs copies: a file and a symlink.
         add("usr/local/bin/run.sh", kind=tarfile.LNKTYPE, link="usr/local/bin/entrypoint.sh")
+        add("usr/local/bin/codex-link", kind=tarfile.LNKTYPE, link="usr/local/bin/codex")
     else:
         add("usr/local/bin/run.sh", b"#!/bin/sh\nexec codex-acp\n", m=mode)
+        add("usr/local/bin/codex-link", kind=tarfile.SYMTYPE, m=0o777, link="codex-vendored")
     if extra:
         add(".dockerenv", m=0o755)
         add("etc/hosts", m=0o755)

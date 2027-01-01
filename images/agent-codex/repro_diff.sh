@@ -15,7 +15,9 @@
 # package.json under usr/local/lib/node_modules, present on both sides with other
 # content. Exit 1 for any other difference, and for no file difference at all (the
 # digests then differ in the config or the manifest). Exit 2: usage or tool error.
-# Needs python3.
+# The last line counts the differing files. A pass with tolerated differences is not
+# silent: on GitHub Actions (GITHUB_ACTIONS=true) it prints a warning annotation, and with
+# GITHUB_STEP_SUMMARY set every verdict appends its counts and lists there. Needs python3.
 
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -26,7 +28,7 @@ die() {
 
 diff_tars() {
 	python3 - "$@" <<'PY'
-import hashlib, posixpath, sys, tarfile
+import hashlib, os, posixpath, sys, tarfile
 
 TYPES = {tarfile.REGTYPE: "file", tarfile.DIRTYPE: "dir", tarfile.SYMTYPE: "symlink",
          tarfile.LNKTYPE: "hardlink", tarfile.FIFOTYPE: "fifo"}
@@ -57,12 +59,11 @@ def tolerated(name):
 
 def main(a_name, b_name):
     a, b = entries(a_name), entries(b_name)
-    rc, n = 0, 0
+    tolerated_lines, other_lines = [], []
     for name in sorted(set(a) | set(b)):
         ea, eb = a.get(name), b.get(name)
         if ea == eb:
             continue
-        n += 1
         if ea is None or eb is None:
             what = "only in " + ("b" if ea is None else "a")
         elif ea[:2] != eb[:2]:
@@ -70,12 +71,34 @@ def main(a_name, b_name):
         else:
             what = "content differs"
         ok = ea is not None and eb is not None and ea[:2] == eb[:2] and tolerated(name)
-        if not ok:
-            rc = 1
-        print("%s /%s: %s" % ("tolerated" if ok else "DIFF     ", name, what))
-    if n == 0:
-        print("no file differs: the difference is in the image config or manifest")
-        return 1
+        line = "/%s: %s" % (name, what)
+        (tolerated_lines if ok else other_lines).append(line)
+        print("%s %s" % ("tolerated" if ok else "DIFF     ", line))
+    if not tolerated_lines and not other_lines:
+        verdict = "no file differs: the difference is in the image config or manifest"
+        rc = 1
+    elif other_lines:
+        verdict = "%d differing files, %d not tolerated, %d tolerated" % (
+            len(other_lines) + len(tolerated_lines), len(other_lines), len(tolerated_lines))
+        rc = 1
+    else:
+        verdict = "%d differing files, all tolerated" % len(tolerated_lines)
+        rc = 0
+    print(verdict)
+    # A tolerated difference passes, but must not pass unseen: a warning annotation on
+    # GitHub Actions and the list in the step summary.
+    if rc == 0 and os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::warning title=Agent image not bit-reproducible::index digests differ only in tolerated files (see log)")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as f:
+            f.write("### Agent image %s\n\n%s\n\n" % (
+                "not bit-reproducible (tolerated)" if rc == 0 else "not reproducible", verdict))
+            for title, lines in (("Not tolerated", other_lines), ("Tolerated", tolerated_lines)):
+                if lines:
+                    f.write("%s (%d):\n\n" % (title, len(lines)))
+                    f.writelines("- `%s`\n" % line for line in lines)
+                    f.write("\n")
     return rc
 
 
@@ -113,16 +136,30 @@ PY
 }
 
 # st_case <name> <want exit> <b's dpkg status> <b's package.json version> <b's binary>
+# Runs as on GitHub Actions: a pass with tolerated differences must print the warning and
+# write its count to the step summary; a failure must not print the warning.
 st_case() {
 	name=$1 want=$2
 	st_tar "$st/b.tar" "$3" "$4" "$5" || exit 2
-	out=$(sh "$here/repro_diff.sh" "$st/a.tar" "$st/b.tar" 2>&1)
+	: > "$st/summary.md"
+	out=$(GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$st/summary.md" sh "$here/repro_diff.sh" "$st/a.tar" "$st/b.tar" 2>&1)
 	got=$?
-	if [ "$got" -eq "$want" ]; then
+	why=""
+	if [ "$got" -ne "$want" ]; then
+		why="exit $got, want $want"
+	elif [ "$got" -eq 0 ] && ! printf '%s\n' "$out" | grep -q '^::warning title=Agent image not bit-reproducible::'; then
+		why="no warning annotation"
+	elif [ "$got" -eq 0 ] && ! grep -q '^Tolerated (1):$' "$st/summary.md"; then
+		why="no tolerated count in the step summary"
+	elif [ "$got" -ne 0 ] && printf '%s\n' "$out" | grep -q '^::warning'; then
+		why="a warning annotation on a failure"
+	fi
+	if [ -z "$why" ]; then
 		echo "ok   $name (exit $got)"
 	else
-		echo "FAIL $name: exit $got, want $want" >&2
+		echo "FAIL $name: $why" >&2
 		printf '%s\n' "$out" >&2
+		cat "$st/summary.md" >&2
 		st_failed=1
 	fi
 }

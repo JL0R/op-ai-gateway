@@ -265,11 +265,13 @@ jobs:
         run: |
           set -o pipefail
           init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+          names=""
+          # timeout kills only the docker client: every container started is removed on exit.
+          trap 'for n in $names; do docker rm -f "$n" >/dev/null 2>&1 || true; done' EXIT
           for image in $AGENT_IMAGES; do
             echo "== $image"
             name="op-agent-smoke-$GITHUB_RUN_ID-$$-${image##*:}"
-            # timeout kills only the docker client: the container is removed on every exit.
-            trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+            names="$names $name"
             # codex-acp answers on stdout and exits when its stdin ends: the request is
             # followed by 10 s of open stdin, then EOF. timeout 60 expiring (exit 124) or
             # any other failure of the container fails the job (pipefail).
@@ -330,6 +332,10 @@ jobs:
           w="$RUNNER_TEMP/repro"
           a="$(jq -r .index_digest "$w/a.json")"
           b="$(jq -r .index_digest "$w/b.json")"
+          # A missing digest would read "null" on both sides and compare equal.
+          for d in "$a" "$b"; do
+            [ -n "$d" ] && [ "$d" != null ] || { echo "an entry has no index digest" >&2; exit 1; }
+          done
           if [ "$a" = "$b" ]; then
             echo "reproducible: both builds pack to $a"
             exit 0
@@ -341,6 +347,8 @@ jobs:
             l="$(jq -r '.layers[0].digest' "$w/packed-$1/blobs/sha256/${m#sha256:}")"
             printf '%s\n' "$w/packed-$1/blobs/sha256/${l#sha256:}"
           }
+          # Exit 0 only when the dpkg status or npm package.json files alone differ; the script
+          # then prints a warning annotation and writes the list to the step summary.
           sh images/agent-codex/repro_diff.sh "$(layer a)" "$(layer b)"
 
   # The VM guest bundle: fetch the pinned upstream inputs (server-agent/guest/*.lock,
