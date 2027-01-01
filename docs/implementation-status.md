@@ -214,7 +214,7 @@ the image. New facts:
   on a deployment with a storage server: the manifest read, the upload and ingest, the pre-copy to
   a workload server; and the `AGENT_IMAGE_OTHER_ARCH` build with QEMU binfmt.
 
-## Phase 5: monitoring (Tasks 34 to 38): done except the docs part of Task 37B
+## Phase 5: monitoring (Tasks 34 to 38): done
 
 - Drift and stalls (Task 34, `portal/service_workload_image_health.go`): the states `missing` and
   `stalled`; a version the agent reports missing, or leaves out of a sample that has an images block,
@@ -236,9 +236,9 @@ the image. New facts:
   modules are on, refreshed after an action) and the localized remedies.
 - Agent logs (Task 37A, `wlrt/images/log.go`): one `workload image: <step>` line per state change,
   with image, version, job, state and code.
-- Gateway log helper and the rollout pass spans (Task 37B): code done by the controller's other
-  implementer; **its documentation (the log fields and spans section of
-  `telemetry-usage-observability.md`) is still to be written** once its commit is known.
+- Gateway log helper and the rollout pass spans (Task 37B): one `workload image: <step>` line per
+  step (`portal/workload_image_log.go`) and one `gateway.WorkloadImageRollout.<pass>` span per
+  pass. Documented in Telemetry §8.5.3, Workload Images §18.6 and ADR-202.
 - Docs (Task 38): Workload Images §18 (monitoring) and §20 (codes and remedies) and the stage-five
   parts of §1 to §6, §13, §14 and §19.6, ADR-202, data model (row 176, the table, the anchor now
   `4-migration-history-175-migrations` in every link), API surface and OpenAPI (the problems routes,
@@ -268,8 +268,7 @@ Open findings from the Task 38 code read (docs describe the code):
 
 ## Next
 
-- Task 37B's documentation (the log fields and spans section of `telemetry-usage-observability.md`),
-  then the Final task: the whole-branch review, the full checks, the live checks above, merging
+- The Final task: the whole-branch review, the full checks, the live checks above, merging
   `origin/main` and re-checking the ADR number (ADR-202), the migration number (176) and `Version`,
   folding the durable content into `docs/architecture/`, removing the branch-local working files,
   and the pull request.

@@ -19693,8 +19693,11 @@ something was wrong.
   migration 176), global and never pruned; a problem that recurs has a new key. The portal shows the
   list as a panel at the top of the Workload images view, counts the open problems per image in its
   "Status" column and on an attention badge of the navigation entry.
-- **Logs and spans** record every state change and rollout step with image, version, server, job and
-  code, so the portal's Logs view and the opt-in tracing show them too.
+- **Logs and spans.** Every state change and step writes one structured log line on the gateway and
+  the agent (image, version, server, job, switch, definition, state, a fixed code, an outcome and
+  the actor, never a path or daemon text), and each pass of the rollout loop runs under its own
+  `gateway.WorkloadImageRollout.<pass>` span, so the portal's Logs view and the opt-in tracing show
+  them ([Telemetry §8.5.3](cross-cutting/telemetry-usage-observability.md#853-workload-image-log-lines-and-rollout-spans)).
 
 **Consequence:** a version a server loses is on the server again within minutes, without anyone
 looking, and an operator finds everything that needs a person in one place. The bound keeps a server

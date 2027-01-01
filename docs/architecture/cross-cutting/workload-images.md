@@ -1556,12 +1556,24 @@ The remedies are shown in German or English by code, then by kind, mirroring the
 English ones; a code outside both tables shows the server's text. The matrix ([§7](#7-portal)) shows
 the two new states, "Missing" and "Stalled".
 
-### 18.6 Logs
+### 18.6 Logs and spans
 
-The ServerAgent writes **one structured line per state change** of an image: the message
-`workload image: <step>` with the attributes `image` (the name), `version`, `job` (the job ids), `state`
-and `code`, each only when it has a value. Never a path, a registry URL, daemon text or a request value:
-the image is a name, the code a fixed code or reason class.
+Every state change and step writes **one structured log line**, on both sides, which reaches the
+portal's Logs view:
+
+- **Gateway:** the message `workload image: <step>` with the attributes `image` and `version` (the
+  catalog version only), `digest`, `package`, `server`, `job`, `switch`, `definition`, `state`,
+  `code`, `outcome` (`retried`, `refused`, `exhausted`, `failed`, `manual`, `deleted`, `skipped`,
+  `kept`), `actor` (a user id, or `system:image-rollout`) and `build`, each only when it has a
+  value.
+- **ServerAgent:** the same message style with `image`, `version`, `job`, `state` and `code`; its
+  codes are fixed (`docker:<reason>`, `index:<class>`, or the import's code).
+
+No attribute holds a path, a registry URL, daemon text or a request value; the error behind a failed
+step is recorded on its span, not in the line. With the opt-in tracing, each of the eight passes of
+the rollout loop runs under its own span `gateway.WorkloadImageRollout.<pass>`, the portal calls it
+makes nesting under it. The attributes and the pass names are in
+[Telemetry §8.5.3](telemetry-usage-observability.md#853-workload-image-log-lines-and-rollout-spans).
 
 ### 18.7 Failure and restart behaviour
 

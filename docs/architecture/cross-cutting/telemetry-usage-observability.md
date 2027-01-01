@@ -3814,6 +3814,43 @@ attributes that are already known token-free, so the buffer itself has nothing t
 redact. Records also carry the active OTel trace/span id when one is present, so a
 log line and its mirrored trace span can be correlated.
 
+### 8.5.3 Workload image log lines and rollout spans
+
+The workload images ([Workload Images §18.6](workload-images.md#186-logs-and-spans)) write **one
+structured `slog` line per state change or step**, so the Logs view above shows the whole life of
+an image. The message is `workload image: <step>`, where the step is a fixed phrase (for example
+`copy queued`, `copy stalled`, `missing on the server, copying it again`,
+`still missing after the self-heal copies`, `problem dismissed`, `import: imported`,
+`retention: package deleted`, `rollout pass failed: <pass>`). The attributes, each left out when
+empty:
+
+| Attribute | Value |
+|---|---|
+| `image`, `version` | The catalog name and the catalog version only (a line that knows just the reference has no version) |
+| `digest`, `package` | The index digest; the storage package id (the retention lines) |
+| `server`, `job`, `switch`, `definition` | The gateway ids of the server, the storage job, the image switch and the definition |
+| `state`, `code` | The entry, job or switch state; a fixed code or reason class (`canceled`, `deadline_exceeded` or `failed` for a failed step) |
+| `outcome` | What the step did: `retried`, `refused`, `exhausted`, `failed`, `manual`, `deleted`, `skipped` or `kept` |
+| `actor` | The user id of who started the step, or `system:image-rollout` for an automatic one |
+| `build` | `<git_revision>@<built_at>` of an imported build, on the manifest-read line |
+
+No attribute holds a path, a registry URL, daemon text or a request value, and the error behind a
+failed step is **not** logged: its text may carry a path or daemon text, so the failing call's span
+records it. The ServerAgent writes the same style (`workload image: <step>` with `image`,
+`version`, `job`, `state` and `code`) and its codes are fixed too: `docker:<reason>` for a daemon
+failure and `index:<class>` for an unusable image index. Both reach the Logs view like any agent
+log.
+
+With the opt-in tracing of [§8.5.1](#851-opentelemetry-tracing), every pass of the workload image
+rollout loop (once a minute) runs under its own span
+**`gateway.WorkloadImageRollout.<pass>`**, for eight passes: `apply_queued`, `auto_switch`,
+`confirm_idle`, `rollback_failed`, `reference_import`, `pre_copy`, `detect_stalls` and
+`heal_drift`. The seven passes that are `portal.API` methods also have their generated decorator
+span (`portal.Service.<Method>`), which nests under the pass span, so a pass is one trace root; the
+reference import is no portal method and has only the pass span and the spans of the calls it
+makes. A failed pass records the error and an error status on its span, and writes the line
+`workload image: rollout pass failed: <pass>` with a fixed `code`.
+
 ## 8.6 Audio performance benchmarks
 
 A speech (TTS) or transcription (ASR) model has no token throughput, so the text
