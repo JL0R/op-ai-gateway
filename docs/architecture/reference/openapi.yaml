@@ -5315,6 +5315,8 @@ paths:
       is stored), gpu_vendor_note (true while the legacy-vendor review note
       is raised, omitted otherwise), files_allowed (bool, default false:
       the opt-in that lets new file areas be placed on a storage server) and
+      storage_workload_images (bool, read-only here: the image storage mark,
+      set only by PUT /api/portal/storage-servers/{id}/workload-images),
       files_area_store (bool, read-only: whether this is a storage server
       whose agent currently declares area_store; false for a server without
       the storage role and while the declaration is not known).
@@ -8269,7 +8271,8 @@ paths:
         of the gateway (import.entry_invalid) and no servers; a server row's
         state is imported, importing, backoff (until retry_at, after failures
         in a row, the last with code) or pending. A caller who may read no image
-        storage server gets only auto_import. 409 workload.module_disabled or
+        storage server gets auto_import (and the problem, when it may read another
+        storage server), can_import false and empty servers and images. 409 workload.module_disabled or
         storage.module_disabled.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:

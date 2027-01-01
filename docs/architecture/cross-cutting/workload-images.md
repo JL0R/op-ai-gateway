@@ -456,7 +456,8 @@ above the list:
   `PUT .../workload-images`) and a chip on each server the gateway imports onto by default, as
   the import state lists them. Without a default, a notice asks to mark a server.
 - **The reference images** (shown to a caller who may read an image storage server, or when the
-  import state has a problem): the build the gateway last read (time and git revision, and a
+  problem is `image.storage_images_unsupported`; with `image.no_storage_server` the panel is
+  hidden and the storage panel's notice says what to do): the build the gateway last read (time and git revision, and a
   note that it is the last good read while the manifest on disk is unreadable), a notice while
   the automatic import is off, the problem's text, and one row per image of the build with its
   catalog version, the first 12 hex digits of its index digest and its state on each image
@@ -1529,7 +1530,7 @@ catalog ([Storage Servers §2](storage-servers.md#2-rights)):
 
 | Field | Meaning |
 |---|---|
-| `auto_import` | The system setting `workload_images_auto_import`; the only field a caller without a read right on any image storage server gets |
+| `auto_import` | The system setting `workload_images_auto_import`; a caller without a read right on any image storage server gets it, and `problem` when it may read another storage server; `can_import` and the empty `servers` and `images` are always present |
 | `built_at`, `git_revision` | The build manifest the gateway last read; empty before any |
 | `manifest_error`, `stale` | `workload_image.reference_build_invalid` when the manifest on disk could not be read since; `stale` then marks the build and its images as the last good read, not the current file |
 | `problem` | `image.no_storage_server` or `image.storage_images_unsupported` ([§19.3](#193-the-image-storage-servers)); shown only to a caller who may read some storage server |
@@ -1567,9 +1568,8 @@ The pre-copy **delivers a version to a server once**. A server is skipped when
 
 - L is ready there, or a copy of it is queued or running;
 - a copy of L onto it is **done**, whatever its reason: a version the agent then reports failed is
-  not retried automatically, so an import the agent reports failed is never retried by the
-  system), and one the agent no longer reports is the drift self-heal's to deliver again (the next
-  stage, [§18](#18-later-phases));
+  not retried automatically, and one the agent no longer reports is the drift self-heal's to
+  deliver again (the next stage, [§18](#18-later-phases));
 - a `pre_copy` job of L onto it failed less than an hour ago;
 - the verdict refuses the copy ([§8](#8-rollout-to-workload-servers): offline, too old an agent,
   allowlist, space, no source, and so on): the refusal is left to the monitoring and the next pass
