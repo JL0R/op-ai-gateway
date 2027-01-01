@@ -617,13 +617,17 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 }
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
-// its volumes at their largest (budgetVolumes), run as a vm and waiting for
-// an idle moment (the longer forms, whatever the server's policy and the
-// image switches turn into).
+// its volumes at their largest (budgetVolumes), run as a vm and, when it can
+// ever carry it, waiting for an idle moment (the longer forms, whatever the
+// server's policy and the image switches turn into).
 func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
 	e := workloadContainerEntry(c, secrets, registry, routing.WorkloadIsolationVM)
-	// Any entry may wait for an idle moment, whatever the agent declares.
-	e.Apply = workloadApplyWhenIdle
+	// Only a generic or MCP entry carries apply, and only for an agent
+	// declaring the feature (addApplyWhenIdle); one whose declaration is not
+	// known yet may turn out to.
+	if !isAgentDefinition(c) && !s.agentLacks(c.ServerID, AgentFeatureWorkloadImageApplyWhenIdle) {
+		e.Apply = workloadApplyWhenIdle
+	}
 	perUser := false
 	if len(c.Volumes) > 0 {
 		var err error

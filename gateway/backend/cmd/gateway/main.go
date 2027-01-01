@@ -562,7 +562,10 @@ func buildGatewayServer(cfg config.Config) (*gateway.Server, func() error, error
 	// Start the workload image rollout loop: every minute the queued
 	// switches whose image became ready, the auto-switch, the confirmation
 	// of switches waiting for idle and the auto-rollback. Joined at cleanup
-	// like the other loops.
+	// like the other loops. It starts before the agent hub below, but its
+	// first pass runs one interval (a minute) later, after the hub recovered
+	// the previous process's sessions: the hub's idle gate does not hold a
+	// recovered session's start.
 	cancelImageRollout := startCancellable(srv.RunWorkloadImageRollout)
 	// Start the agent session hub: it closes the turns a restart cut off,
 	// recovers or ends the sessions the previous process left, and runs the

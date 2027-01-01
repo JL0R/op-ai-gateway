@@ -491,7 +491,7 @@ func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token
 	if err != nil || c.ServerID != row.c.ServerID {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
-	if err := s.endOpenImageSwitches(ctx, c.ID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+	if err := s.endOpenImageSwitches(ctx, c.ID, "", routing.WorkloadImageSwitchSuperseded, now); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
 	if c.Image == plan.target.ref {
@@ -715,16 +715,16 @@ func (s *Service) applyImageSwitch(ctx context.Context, sw routing.WorkloadImage
 }
 
 // endOpenImageSwitches moves every open (queued or waiting_idle) switch of
-// the definition containerID to state at now: superseded by a newer switch
-// or an editor change of the image, cancelled by the definition's delete.
-// The caller holds imageSwitchMu.
-func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, state string, now time.Time) error {
+// the definition containerID but keep ("" for none) to state at now:
+// superseded by a newer switch or an editor change of the image, cancelled
+// by the definition's delete. The caller holds imageSwitchMu.
+func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, keep, state string, now time.Time) error {
 	list, err := s.routes.WorkloadImageSwitchesByContainer(ctx, containerID)
 	if err != nil {
 		return err
 	}
 	for _, sw := range list {
-		if sw.State != routing.WorkloadImageSwitchQueued && sw.State != routing.WorkloadImageSwitchWaitingIdle {
+		if sw.ID == keep || (sw.State != routing.WorkloadImageSwitchQueued && sw.State != routing.WorkloadImageSwitchWaitingIdle) {
 			continue
 		}
 		if _, _, err := s.endImageSwitch(ctx, sw, state, now); err != nil {
@@ -739,7 +739,7 @@ func (s *Service) endOpenImageSwitches(ctx context.Context, containerID, state s
 func (s *Service) cancelOpenImageSwitches(ctx context.Context, containerID string) {
 	s.imageSwitchMu.Lock()
 	defer s.imageSwitchMu.Unlock()
-	if err := s.endOpenImageSwitches(ctx, containerID, routing.WorkloadImageSwitchCancelled, s.clock().UTC()); err != nil {
+	if err := s.endOpenImageSwitches(ctx, containerID, "", routing.WorkloadImageSwitchCancelled, s.clock().UTC()); err != nil {
 		slog.Warn("workload image: cancelling the switches of a deleted definition failed", "definition", containerID, "err", err)
 	}
 }
@@ -830,9 +830,11 @@ func (s *Service) rollbackImageSwitchLocked(ctx context.Context, principal auth.
 	return s.recordRollbackLocked(ctx, sw, principal.UserID, now)
 }
 
-// recordRollbackLocked records the rollback of the applied switch sw,
-// initiated by initiatedBy, at now; the caller holds imageSwitchMu. It
-// supersedes the definition's open switches and applies the rollback at once
+// recordRollbackLocked records the rollback of the switch sw, initiated by
+// initiatedBy, at now; the caller holds imageSwitchMu. sw is applied, or an
+// auto switch waiting for idle whose image is written
+// (rollBackAutoImageSwitchLocked). It supersedes the definition's other open
+// switches (sw itself stays as it is) and applies the rollback at once
 // when its target (sw's from-image) is ready on the server; else it stays
 // queued (queued true) for the caller to queue its copy. A rollback whose
 // apply fails is cancelled.
@@ -841,7 +843,7 @@ func (s *Service) recordRollbackLocked(ctx context.Context, sw routing.WorkloadI
 	if err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
-	if err := s.endOpenImageSwitches(ctx, sw.ContainerID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+	if err := s.endOpenImageSwitches(ctx, sw.ContainerID, sw.ID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
 	}
 	name := sw.ImageName
@@ -1204,7 +1206,7 @@ func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c
 	}
 	if change.from != change.to {
 		now := s.clock().UTC()
-		if err := s.endOpenImageSwitches(ctx, c.ID, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+		if err := s.endOpenImageSwitches(ctx, c.ID, "", routing.WorkloadImageSwitchSuperseded, now); err != nil {
 			warn(err)
 			return copies
 		}

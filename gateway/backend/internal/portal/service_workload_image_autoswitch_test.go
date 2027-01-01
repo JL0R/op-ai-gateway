@@ -670,3 +670,315 @@ func TestImageSwitchQueuedRollbackCopyFailure(t *testing.T) {
 	}
 	x.wantSwitchState(t, first.ID, routing.WorkloadImageSwitchApplied)
 }
+
+// autoSwitchedGeneric is a definition wlc_gen of workloadType auto-switched
+// from 2.16.1 to 2.17.0 at x.e.now, waiting for idle with its image written,
+// on a server whose Docker is usable and whose agent applies when idle.
+func autoSwitchedGeneric(t *testing.T, workloadType string) (*switchFixture, routing.WorkloadImageSwitch) {
+	t.Helper()
+	x, _ := newAutoSwitchFixture(t)
+	x.dockerUsable(t, x.wl1.ID)
+	x.declare(x.wl1.ID, AgentFeatureWorkloadImageApplyWhenIdle)
+	c := x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	c.WorkloadType, c.ImageAutoUpdate = workloadType, true
+	if err := x.e.routes.UpdateWorkloadContainer(x.e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	x.readyOn(t, x.wl1.ID, "1")
+	x.readyOn(t, x.wl1.ID, "9")
+	x.autoSwitchPass(t, x.e.now)
+	sw := x.onlySwitch(t, "wlc_gen")
+	if sw.State != routing.WorkloadImageSwitchWaitingIdle || !sw.UpdatedAt.Equal(x.e.now) || x.container(t, "wlc_gen").Image != testImageRef("9") {
+		t.Fatalf("auto switch = %+v", sw)
+	}
+	return x, sw
+}
+
+// reportAt has the agent report st, its sample received at at.
+func (x *switchFixture) reportAt(at time.Time, st WorkloadContainerStatus) {
+	x.e.svc.clock = func() time.Time { return at }
+	x.statuses[x.wl1.ID] = []WorkloadContainerStatus{st}
+	x.noteCaps(x.wl1.ID)
+	x.e.svc.clock = func() time.Time { return x.e.now }
+}
+
+// wantRolledBack checks that the auto switch sw was rolled back with code by
+// an applied rollback switch, and its definition runs 2.16.1 again.
+func (x *switchFixture) wantRolledBack(t *testing.T, sw routing.WorkloadImageSwitch, code string) {
+	t.Helper()
+	if auto := x.switchRecord(t, sw.ID); auto.State != routing.WorkloadImageSwitchRolledBack || auto.ErrorCode != code {
+		t.Fatalf("auto switch = %+v", auto)
+	}
+	list := x.switchesOf(t, sw.ContainerID)
+	i := slices.IndexFunc(list, func(s routing.WorkloadImageSwitch) bool { return s.Mode == routing.WorkloadImageSwitchRollback })
+	if len(list) != 2 || i < 0 || list[i].State != routing.WorkloadImageSwitchApplied || list[i].ToImage != testImageRef("1") {
+		t.Fatalf("switches = %+v", list)
+	}
+	if c := x.container(t, sw.ContainerID); c.Image != testImageRef("1") {
+		t.Fatalf("image = %s", c.Image)
+	}
+}
+
+// TestAutoRollbackGenericFailsBeforeConfirmation: a generic or MCP
+// definition whose new container fails fast, between the agent taking the
+// spec and the confirmation pass, is rolled back: the failure is judged from
+// the time the spec was sent, not the confirmation.
+func TestAutoRollbackGenericFailsBeforeConfirmation(t *testing.T) {
+	for _, typ := range []string{routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp} {
+		for _, running := range []string{testImageRef("9"), ""} {
+			t.Run(typ+" running "+running, func(t *testing.T) {
+				x, sw := autoSwitchedGeneric(t, typ)
+				failed := x.e.now.Add(30 * time.Second)
+				x.reportAt(failed, WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exit", Since: failed, RunningImage: running})
+				tick := x.e.now.Add(time.Minute)
+				x.confirmIdlePass(t, tick)
+				confirmed := x.switchRecord(t, sw.ID)
+				if confirmed.State != routing.WorkloadImageSwitchApplied || !confirmed.AppliedAt.Equal(tick) || !confirmed.UpdatedAt.Equal(x.e.now) {
+					t.Fatalf("confirmed switch = %+v", confirmed)
+				}
+				x.rollbackPass(t, tick)
+				x.wantRolledBack(t, sw, "start_failed")
+				// The version failed on the server: no auto switch to it again.
+				x.autoSwitchPass(t, x.e.now.Add(2*time.Minute))
+				x.confirmIdlePass(t, x.e.now.Add(2*time.Minute))
+				if list := x.switchesOf(t, "wlc_gen"); len(list) != 2 {
+					t.Fatalf("switches after the next passes = %+v", list)
+				}
+			})
+		}
+	}
+}
+
+// TestAutoRollbackGenericIgnoresOldSpec: a failure the report dates before
+// the switch sent the new spec, or one of a container still running the old
+// image, is not the new version's.
+func TestAutoRollbackGenericIgnoresOldSpec(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		since   time.Duration
+		running string
+	}{
+		{"since before the switch", -time.Minute, ""},
+		{"old image", 20 * time.Second, testImageRef("1")},
+	} {
+		for _, typ := range []string{routing.WorkloadTypeGeneric, routing.WorkloadTypeMcp} {
+			t.Run(tc.name+" "+typ, func(t *testing.T) {
+				x, sw := autoSwitchedGeneric(t, typ)
+				st := WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exit", Since: x.e.now.Add(tc.since), RunningImage: tc.running}
+				x.reportAt(x.e.now.Add(30*time.Second), st)
+				tick := x.e.now.Add(time.Minute)
+				x.confirmIdlePass(t, tick)
+				x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+				x.rollbackPass(t, tick)
+				x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+				if c := x.container(t, "wlc_gen"); c.Image != testImageRef("9") {
+					t.Fatalf("image = %s", c.Image)
+				}
+			})
+		}
+	}
+	t.Run("sample from before the switch", func(t *testing.T) {
+		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+		x.reportAt(x.e.now.Add(-time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "start_failed", Reason: "exit", RunningImage: testImageRef("9")})
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
+	})
+}
+
+// TestAutoRollbackWhileWaitingIdle: a failing start reported while the
+// switch still waits for idle, the container running its target, rolls it
+// back; without the target reported it waits for the confirmation.
+func TestAutoRollbackWhileWaitingIdle(t *testing.T) {
+	for _, state := range []string{"start_failed", "crashed", "backoff"} {
+		t.Run(state, func(t *testing.T) {
+			x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeMcp)
+			at := x.e.now.Add(30 * time.Second)
+			x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: state, Reason: "exit", Since: at, RunningImage: testImageRef("9"), SwitchPending: true})
+			x.rollbackPass(t, x.e.now.Add(time.Minute))
+			x.wantRolledBack(t, sw, state)
+			if auto := x.switchRecord(t, sw.ID); auto.AppliedAt != nil {
+				t.Fatalf("a switch never applied got applied_at: %+v", auto)
+			}
+			if entry, _ := x.documentEntry(t, x.wl1.ID, "wlc_gen"); entry.Apply != "" || entry.Image != testImageRef("1") {
+				t.Fatalf("entry after the rollback = %+v", entry)
+			}
+		})
+	}
+	t.Run("target not reported", func(t *testing.T) {
+		x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+		at := x.e.now.Add(30 * time.Second)
+		x.reportAt(at, WorkloadContainerStatus{ID: "wlc_gen", State: "crashed", Reason: "exit", Since: at, SwitchPending: true})
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchWaitingIdle)
+	})
+}
+
+// failingSwitchStore fails the rollback's definition write
+// (failContainer) or its record as applied (failApplied).
+type failingSwitchStore struct {
+	routing.Store
+	failContainer, failApplied bool
+}
+
+var errTestStore = errors.New("store down")
+
+func (f *failingSwitchStore) UpdateWorkloadContainer(ctx context.Context, c routing.WorkloadContainer) error {
+	if f.failContainer {
+		return errTestStore
+	}
+	return f.Store.UpdateWorkloadContainer(ctx, c)
+}
+
+func (f *failingSwitchStore) UpdateWorkloadImageSwitch(ctx context.Context, sw routing.WorkloadImageSwitch) error {
+	if f.failApplied && sw.Mode == routing.WorkloadImageSwitchRollback && sw.State == routing.WorkloadImageSwitchApplied {
+		return errTestStore
+	}
+	return f.Store.UpdateWorkloadImageSwitch(ctx, sw)
+}
+
+// TestAutoRollbackFailureKeepsAutoSwitch: a rollback that fails leaves the
+// auto switch applied, and the next pass rolls it back; one that wrote the
+// definition's image before it failed took effect, and the auto switch is
+// rolled back.
+func TestAutoRollbackFailureKeepsAutoSwitch(t *testing.T) {
+	t.Run("definition write fails", func(t *testing.T) {
+		x, sw := autoSwitchedAgent(t)
+		store := &failingSwitchStore{Store: x.e.svc.routes, failContainer: true}
+		x.e.svc.routes = store
+		x.report("start_failed", "exit", x.e.now.Add(30*time.Second))
+		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
+			t.Fatalf("pass error = %v", err)
+		}
+		kept := x.switchRecord(t, sw.ID)
+		if kept.State != routing.WorkloadImageSwitchApplied || kept.ErrorCode != "" || !kept.UpdatedAt.Equal(sw.UpdatedAt) {
+			t.Fatalf("auto switch after the failed rollback = %+v", kept)
+		}
+		if c := x.container(t, "wlc_agent"); c.Image != testImageRef("9") {
+			t.Fatalf("image = %s", c.Image)
+		}
+		store.failContainer = false
+		x.rollbackPass(t, x.e.now.Add(2*time.Minute))
+		if auto := x.switchRecord(t, sw.ID); auto.State != routing.WorkloadImageSwitchRolledBack || auto.ErrorCode != "start_failed" {
+			t.Fatalf("auto switch after the retry = %+v", auto)
+		}
+		if c := x.container(t, "wlc_agent"); c.Image != testImageRef("1") {
+			t.Fatalf("image after the retry = %s", c.Image)
+		}
+	})
+	t.Run("rollback record fails after the write", func(t *testing.T) {
+		x, sw := autoSwitchedAgent(t)
+		x.e.svc.routes = &failingSwitchStore{Store: x.e.svc.routes, failApplied: true}
+		x.report("start_failed", "exit", x.e.now.Add(30*time.Second))
+		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
+			t.Fatalf("pass error = %v", err)
+		}
+		if auto := x.switchRecord(t, sw.ID); auto.State != routing.WorkloadImageSwitchRolledBack || auto.ErrorCode != "start_failed" {
+			t.Fatalf("auto switch = %+v", auto)
+		}
+		if c := x.container(t, "wlc_agent"); c.Image != testImageRef("1") {
+			t.Fatalf("image = %s", c.Image)
+		}
+	})
+	t.Run("queued rollback whose copy fails", func(t *testing.T) {
+		x, _ := newAutoSwitchFixture(t)
+		x.dockerUsable(t, x.wl1.ID)
+		x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
+		x.autoUpdate(t, "wlc_agent")
+		x.readyOn(t, x.wl1.ID, "9")
+		x.autoSwitchPass(t, x.e.now)
+		sw := x.onlySwitch(t, "wlc_agent")
+		probe := &lockProbeStore{Store: x.e.svc.routes, svc: x.e.svc, fail: errTestStore}
+		x.e.svc.routes = probe
+		x.report("crashed", "exit", x.e.now.Add(30*time.Second))
+		if err := x.e.svc.RollBackFailedImageSwitches(x.e.ctx, x.e.now.Add(time.Minute)); !errors.Is(err, errTestStore) {
+			t.Fatalf("pass error = %v", err)
+		}
+		if kept := x.switchRecord(t, sw.ID); kept.State != routing.WorkloadImageSwitchApplied || kept.ErrorCode != "" || !kept.UpdatedAt.Equal(sw.UpdatedAt) {
+			t.Fatalf("auto switch after the failed copy = %+v", kept)
+		}
+		probe.fail = nil
+		x.rollbackPass(t, x.e.now.Add(2*time.Minute))
+		if auto := x.switchRecord(t, sw.ID); auto.State != routing.WorkloadImageSwitchRolledBack || auto.ErrorCode != "crashed" {
+			t.Fatalf("auto switch after the retry = %+v", auto)
+		}
+		var queued, failed int
+		for _, s := range x.switchesOf(t, "wlc_agent") {
+			switch {
+			case s.Mode != routing.WorkloadImageSwitchRollback:
+			case s.State == routing.WorkloadImageSwitchQueued:
+				queued++
+			case s.State == routing.WorkloadImageSwitchFailed && s.ErrorCode == CopyResultFailed:
+				failed++
+			}
+		}
+		if queued != 1 || failed != 1 || len(x.switchJobs(t, x.wl1.ID)) == 0 {
+			t.Fatalf("rollbacks: %d queued, %d failed; switches %+v", queued, failed, x.switchesOf(t, "wlc_agent"))
+		}
+	})
+}
+
+// TestAutoRollbackInstanceBackoffIgnored: an instance in backoff (it reports
+// no reason) does not roll the switch back; a crashed one does.
+func TestAutoRollbackInstanceBackoffIgnored(t *testing.T) {
+	x, sw := autoSwitchedAgent(t)
+	for _, state := range []string{"backoff", "crashed"} {
+		x.statuses[x.wl1.ID] = []WorkloadContainerStatus{{ID: "wlc_agent", State: "running", Instances: []WorkloadInstanceStatus{{Key: "usr_a", State: state}}}}
+		x.noteCaps(x.wl1.ID)
+		x.rollbackPass(t, x.e.now.Add(time.Minute))
+		if state == "backoff" {
+			x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+		}
+	}
+	x.wantRolledBack(t, sw, "crashed")
+}
+
+// TestAutoSwitchCopyFailureBacksOff: an auto switch whose copy could not be
+// queued is not recorded again every pass, only after autoSwitchCopyRetry.
+func TestAutoSwitchCopyFailureBacksOff(t *testing.T) {
+	x, _ := newAutoSwitchFixture(t)
+	probe := &lockProbeStore{Store: x.e.svc.routes, svc: x.e.svc, fail: errTestStore}
+	x.e.svc.routes = probe
+	x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
+	x.autoUpdate(t, "wlc_agent")
+	had := 0
+	for _, step := range []struct {
+		after time.Duration
+		want  int
+	}{{0, 1}, {time.Minute, 1}, {9 * time.Minute, 1}, {10 * time.Minute, 2}} {
+		// A pass that records a switch reports its copy's failure.
+		err := x.e.svc.AutoSwitchWorkloadImages(x.e.ctx, x.e.now.Add(step.after))
+		if recorded := step.want > had; recorded != errors.Is(err, errTestStore) {
+			t.Fatalf("pass at +%s: %v", step.after, err)
+		}
+		had = step.want
+		list := x.switchesOf(t, "wlc_agent")
+		if len(list) != step.want || list[0].State != routing.WorkloadImageSwitchFailed || list[0].ErrorCode != CopyResultFailed {
+			t.Fatalf("switches at +%s = %+v", step.after, list)
+		}
+	}
+}
+
+// TestBudgetEntryApplyOnlyWhereItCanGo: the budget entry carries apply only
+// for a generic or MCP definition on an agent not known to lack the feature.
+func TestBudgetEntryApplyOnlyWhereItCanGo(t *testing.T) {
+	x, _ := newAutoSwitchFixture(t)
+	gen := x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	x.agentDefinition(t, "wlc_agent", x.wl1.ID, testImageRef("1"), nil)
+	agent := x.container(t, "wlc_agent")
+	apply := func(c routing.WorkloadContainer) string {
+		t.Helper()
+		e, err := x.e.svc.budgetContainerEntry(x.e.ctx, c, nil, "", x.e.svc.readVolumeAreaIndex(x.e.ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e.Apply
+	}
+	x.declare(x.wl1.ID, AgentFeatureWorkloadDocker)
+	if apply(gen) != "" || apply(agent) != "" {
+		t.Fatal("apply budgeted for an agent lacking the feature")
+	}
+	x.declare(x.wl1.ID, AgentFeatureWorkloadImageApplyWhenIdle)
+	if apply(gen) != workloadApplyWhenIdle || apply(agent) != "" {
+		t.Fatalf("budgeted apply: generic %q, agent %q", apply(gen), apply(agent))
+	}
+}
