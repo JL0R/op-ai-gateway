@@ -132,6 +132,22 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 	if err != nil {
 		return err
 	}
+	hasOpen, errs := s.openSwitchContainers(ctx, open, versions, now)
+	errs = append(errs, s.autoSwitchDefinitions(ctx, defs, hasOpen, versions, now)...)
+	if open, err = s.routes.OpenWorkloadImageSwitches(ctx); err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	open = slices.DeleteFunc(open, func(sw routing.WorkloadImageSwitch) bool { return sw.Mode != routing.WorkloadImageSwitchAuto })
+	if err := s.advanceImageSwitches(ctx, open, now, s.advanceAutoImageSwitch); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// openSwitchContainers returns the definitions that still have an open
+// switch in open after the outdated queued auto switches among them were
+// superseded (supersedeOutdatedAutoSwitch), and the errors of that.
+func (s *Service) openSwitchContainers(ctx context.Context, open []routing.WorkloadImageSwitch, versions map[string][]*workloadImageVersion, now time.Time) (map[string]bool, []error) {
 	hasOpen := map[string]bool{}
 	var errs []error
 	for _, sw := range open {
@@ -146,6 +162,14 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 		}
 		hasOpen[sw.ContainerID] = true
 	}
+	return hasOpen, errs
+}
+
+// autoSwitchDefinitions gives each definition with auto-update on and no
+// open switch its auto switch (autoSwitchCandidate); a failing one is logged
+// and its error returned.
+func (s *Service) autoSwitchDefinitions(ctx context.Context, defs []routing.WorkloadContainer, hasOpen map[string]bool, versions map[string][]*workloadImageVersion, now time.Time) []error {
+	var errs []error
 	switchesOn := map[string][]routing.WorkloadImageSwitch{}
 	for _, c := range defs {
 		if !c.ImageAutoUpdate || hasOpen[c.ID] {
@@ -159,14 +183,7 @@ func (s *Service) AutoSwitchWorkloadImages(ctx context.Context, now time.Time) e
 			errs = append(errs, err)
 		}
 	}
-	if open, err = s.routes.OpenWorkloadImageSwitches(ctx); err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	open = slices.DeleteFunc(open, func(sw routing.WorkloadImageSwitch) bool { return sw.Mode != routing.WorkloadImageSwitchAuto })
-	if err := s.advanceImageSwitches(ctx, open, now, s.advanceAutoImageSwitch); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return errs
 }
 
 // autoSwitchOutdated reports whether sw is a queued auto switch whose
@@ -292,17 +309,29 @@ func imageFailedOnServer(switches []routing.WorkloadImageSwitch, serverID, ref s
 			continue
 		}
 		switch {
-		case sw.Mode == routing.WorkloadImageSwitchAuto && sw.State == routing.WorkloadImageSwitchRolledBack:
+		case isRolledBackAutoSwitch(sw):
 			if !failed || sw.UpdatedAt.After(failedAt) {
 				failedAt, failed = sw.UpdatedAt, true
 			}
-		case (sw.Mode == routing.WorkloadImageSwitchManual || sw.Mode == routing.WorkloadImageSwitchMove) && sw.AppliedAt != nil:
+		case isAppliedManualSwitch(sw):
 			if sw.AppliedAt.After(manualAt) {
 				manualAt = *sw.AppliedAt
 			}
 		}
 	}
 	return failed && !manualAt.After(failedAt)
+}
+
+// isRolledBackAutoSwitch reports whether sw is an auto switch that was
+// rolled back.
+func isRolledBackAutoSwitch(sw routing.WorkloadImageSwitch) bool {
+	return sw.Mode == routing.WorkloadImageSwitchAuto && sw.State == routing.WorkloadImageSwitchRolledBack
+}
+
+// isAppliedManualSwitch reports whether sw is a manual or move switch that
+// was applied.
+func isAppliedManualSwitch(sw routing.WorkloadImageSwitch) bool {
+	return (sw.Mode == routing.WorkloadImageSwitchManual || sw.Mode == routing.WorkloadImageSwitchMove) && sw.AppliedAt != nil
 }
 
 // agentTooOldRecorded reports whether the definition containerID has an
@@ -650,14 +679,27 @@ type autoRollbackPass struct {
 // definition c.
 func (s *Service) rollBackFailedImageSwitch(ctx context.Context, c routing.WorkloadContainer, p autoRollbackPass) error {
 	if w, ok := p.waiting[c.ID]; ok && autoSwitchWritten(w, c) {
-		r := s.readAutoSwitchReport(c, w)
-		r.needTarget = true
-		code, failed, err := s.autoSwitchFailure(ctx, c, w, r, p.values, p.settingsOK)
-		if err != nil || !failed {
-			return err
-		}
-		return s.rollBackAutoImageSwitch(ctx, w.ID, code, p.now)
+		return s.rollBackWaitingAutoSwitch(ctx, c, w, p)
 	}
+	return s.rollBackAppliedAutoSwitch(ctx, c, p)
+}
+
+// rollBackWaitingAutoSwitch rolls back the auto switch w of the generic or
+// MCP definition c, waiting for idle with its image written, when the
+// definition is reported failing on the target.
+func (s *Service) rollBackWaitingAutoSwitch(ctx context.Context, c routing.WorkloadContainer, w routing.WorkloadImageSwitch, p autoRollbackPass) error {
+	r := s.readAutoSwitchReport(c, w)
+	r.needTarget = true
+	code, failed, err := s.autoSwitchFailure(ctx, c, w, r, p.values, p.settingsOK)
+	if err != nil || !failed {
+		return err
+	}
+	return s.rollBackAutoImageSwitch(ctx, w.ID, code, p.now)
+}
+
+// rollBackAppliedAutoSwitch rolls back the applied auto switch of c, when
+// the new image's start fails within the startup window.
+func (s *Service) rollBackAppliedAutoSwitch(ctx context.Context, c routing.WorkloadContainer, p autoRollbackPass) error {
 	sw, ok, err := s.rollbackableImageSwitch(ctx, c)
 	if err != nil || !ok || sw.Mode != routing.WorkloadImageSwitchAuto || sw.AppliedAt == nil {
 		return err
@@ -804,23 +846,7 @@ func (s *Service) autoSwitchFirstStart(ctx context.Context, sw routing.WorkloadI
 	if sw.FirstStartedAt != nil {
 		return *sw.FirstStartedAt, true, nil
 	}
-	var seen []time.Time
-	if !r.firstSession.IsZero() {
-		seen = append(seen, r.firstSession)
-	}
-	if st := r.st; r.fresh && st != nil {
-		if slices.Contains(autoSwitchStartedStates, st.State) && (st.RunningImage == "" || st.RunningImage == sw.ToImage) {
-			switch {
-			case st.Since.IsZero():
-				seen = append(seen, r.sampleAt)
-			case !st.Since.Before(r.sent):
-				seen = append(seen, st.Since)
-			}
-		}
-		if !r.agent && r.instances && len(st.Instances) > 0 {
-			seen = append(seen, r.sampleAt)
-		}
-	}
+	seen := autoSwitchStartsSeen(sw, r)
 	if len(seen) == 0 {
 		return time.Time{}, false, nil
 	}
@@ -829,6 +855,31 @@ func (s *Service) autoSwitchFirstStart(ctx context.Context, sw routing.WorkloadI
 		return time.Time{}, false, err
 	}
 	return first, true, nil
+}
+
+// autoSwitchStartsSeen lists the starts of the applied auto switch sw's new
+// image that its report r shows (see autoSwitchFirstStart).
+func autoSwitchStartsSeen(sw routing.WorkloadImageSwitch, r autoSwitchReport) []time.Time {
+	var seen []time.Time
+	if !r.firstSession.IsZero() {
+		seen = append(seen, r.firstSession)
+	}
+	st := r.st
+	if !r.fresh || st == nil {
+		return seen
+	}
+	if slices.Contains(autoSwitchStartedStates, st.State) && (st.RunningImage == "" || st.RunningImage == sw.ToImage) {
+		switch {
+		case st.Since.IsZero():
+			seen = append(seen, r.sampleAt)
+		case !st.Since.Before(r.sent):
+			seen = append(seen, st.Since)
+		}
+	}
+	if !r.agent && r.instances && len(st.Instances) > 0 {
+		seen = append(seen, r.sampleAt)
+	}
+	return seen
 }
 
 // autoSwitchFailure reports whether the start of the auto switch sw's new
@@ -866,6 +917,14 @@ func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadConta
 	if r.needTarget || !r.instances {
 		return "", false, nil
 	}
+	code, failed := failingInstanceState(r, st)
+	return code, failed, nil
+}
+
+// failingInstanceState returns the state of the first instance in st that
+// is start_failed or crashed and, for an agent definition, belongs to a
+// session created since the switch (autoSwitchReport.sessions).
+func failingInstanceState(r autoSwitchReport, st *WorkloadContainerStatus) (string, bool) {
 	for _, in := range st.Instances {
 		if !slices.Contains(autoRollbackInstanceStates, in.State) {
 			continue
@@ -873,9 +932,9 @@ func (s *Service) autoSwitchFailure(ctx context.Context, c routing.WorkloadConta
 		if _, since := r.sessions[in.Key]; r.agent && !since {
 			continue
 		}
-		return in.State, true, nil
+		return in.State, true
 	}
-	return "", false, nil
+	return "", false
 }
 
 // rollBackAutoImageSwitchLocked rolls the auto switch id back at now with

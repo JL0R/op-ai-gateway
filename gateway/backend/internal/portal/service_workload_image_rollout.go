@@ -98,10 +98,34 @@ func pinnedImageRefs(defs []routing.WorkloadContainer) map[string]bool {
 func (s *Service) heldImagesIn(ctx context.Context, serverID string, defs []routing.WorkloadContainer, named map[string]bool, versions map[string][]*workloadImageVersion) ([]AgentHeldImageDTO, error) {
 	held := map[AgentHeldImageDTO]bool{}
 	hold := func(ref string) { held[AgentHeldImageDTO{Image: ref, Reason: HeldReasonNext}] = true }
-	pinned := map[string]bool{}
-	// newestPin is, per image name, the rank of the newest catalogued version
-	// a definition pins.
-	newestPin := map[string]int{}
+	pinned, newestPin := heldByPins(defs, named, versions, hold)
+	jobs, err := s.routes.StorageCopyJobsByTarget(ctx, serverID, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	for name, r := range newestDoneCopies(jobs, pinned, versions, hold) {
+		if pin, seen := newestPin[name]; seen && r >= pin {
+			continue
+		}
+		hold(routing.ImageReference(name, versions[name][r].meta.IndexDigest))
+	}
+	if err := s.heldSwitchImages(ctx, serverID, defs, pinned, held); err != nil {
+		return nil, err
+	}
+	out := slices.Collect(maps.Keys(held))
+	slices.SortFunc(out, func(a, b AgentHeldImageDTO) int {
+		return cmp.Or(strings.Compare(a.Image, b.Image), strings.Compare(a.Reason, b.Reason))
+	})
+	return out, nil
+}
+
+// heldByPins holds, through hold, the pinned references the document does
+// not name and the latest version of each pinned image that ranks newer than
+// the pin (see heldImagesIn). It returns the pinned references and, per
+// image name, the rank of the newest catalogued version a definition pins.
+func heldByPins(defs []routing.WorkloadContainer, named map[string]bool, versions map[string][]*workloadImageVersion, hold func(ref string)) (pinned map[string]bool, newestPin map[string]int) {
+	pinned = map[string]bool{}
+	newestPin = map[string]int{}
 	for _, c := range defs {
 		name, digest, ok := routing.ParseImageReference(c.Image)
 		if !ok {
@@ -121,12 +145,13 @@ func (s *Service) heldImagesIn(ctx context.Context, serverID string, defs []rout
 			hold(routing.ImageReference(name, next))
 		}
 	}
-	jobs, err := s.routes.StorageCopyJobsByTarget(ctx, serverID, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	// newestDone is, per image name, the rank of the newest catalogued
-	// version a done copy delivered.
+	return pinned, newestPin
+}
+
+// newestDoneCopies holds, through hold, every queued or running copy of jobs
+// unless a definition pins its version (pinned). It returns, per image name,
+// the rank of the newest catalogued version a done copy delivered.
+func newestDoneCopies(jobs []routing.StorageJob, pinned map[string]bool, versions map[string][]*workloadImageVersion, hold func(ref string)) map[string]int {
 	newestDone := map[string]int{}
 	for _, j := range jobs {
 		name, digest, ok := imageCopyVersion(j)
@@ -145,20 +170,7 @@ func (s *Service) heldImagesIn(ctx context.Context, serverID string, defs []rout
 			}
 		}
 	}
-	for name, r := range newestDone {
-		if pin, seen := newestPin[name]; seen && r >= pin {
-			continue
-		}
-		hold(routing.ImageReference(name, versions[name][r].meta.IndexDigest))
-	}
-	if err := s.heldSwitchImages(ctx, serverID, defs, pinned, held); err != nil {
-		return nil, err
-	}
-	out := slices.Collect(maps.Keys(held))
-	slices.SortFunc(out, func(a, b AgentHeldImageDTO) int {
-		return cmp.Or(strings.Compare(a.Image, b.Image), strings.Compare(a.Reason, b.Reason))
-	})
-	return out, nil
+	return newestDone
 }
 
 // heldSwitchImages adds the holds of the image switches to held (see
@@ -427,26 +439,32 @@ func (s *Service) imagePlanInput(ctx context.Context, principal auth.Token, name
 			return imagePlanInput{}, err
 		}
 		slices.SortFunc(pkgs, func(a, b routing.StoragePackage) int { return strings.Compare(a.ID, b.ID) })
-		for _, p := range pkgs {
-			if p.Kind != routing.StorageKindImage || p.Name != name || !slices.Contains(workloadImageCatalogStates, p.State) {
-				continue
-			}
-			meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
-			if !ok || meta.IndexDigest != digest {
-				continue
-			}
-			if p.State == routing.StoragePackageReady {
-				if len(in.sources) == 0 {
-					// A ready copy speaks for the version.
-					in.meta, in.metaOK = meta, true
-				}
-				in.sources = append(in.sources, imageSource{srv: srv, pkg: p})
-			} else if !in.metaOK {
-				in.meta, in.metaOK = meta, true
-			}
-		}
+		in.addPackages(srv, pkgs)
 	}
 	return in, nil
+}
+
+// addPackages takes the metadata and the ready sources of in's version from
+// the packages pkgs of the storage server srv.
+func (in *imagePlanInput) addPackages(srv routing.AIServer, pkgs []routing.StoragePackage) {
+	for _, p := range pkgs {
+		if p.Kind != routing.StorageKindImage || p.Name != in.name || !slices.Contains(workloadImageCatalogStates, p.State) {
+			continue
+		}
+		meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
+		if !ok || meta.IndexDigest != in.digest {
+			continue
+		}
+		if p.State == routing.StoragePackageReady {
+			if len(in.sources) == 0 {
+				// A ready copy speaks for the version.
+				in.meta, in.metaOK = meta, true
+			}
+			in.sources = append(in.sources, imageSource{srv: srv, pkg: p})
+		} else if !in.metaOK {
+			in.meta, in.metaOK = meta, true
+		}
+	}
 }
 
 // imageCopyPlan is a verdict on one server: the refusal code (and remedy),
@@ -486,9 +504,7 @@ func (s *Service) planImageCopy(ctx context.Context, in imagePlanInput, dst rout
 	}
 	view := s.copyTargetView(ctx, dst)
 	plan.hostPlatform = imageHostPlatform(view.caps.Platform)
-	if i := slices.IndexFunc(in.meta.Platforms, func(p routing.StorageImagePlatform) bool { return p.Platform == plan.hostPlatform }); in.metaOK && plan.hostPlatform != "" && i >= 0 {
-		plan.platform, plan.offered = in.meta.Platforms[i], true
-	}
+	plan.platform, plan.offered = offeredImagePlatform(in, plan.hostPlatform)
 	online, known, _ := s.workloadAgentState(ctx, dst, in.values, in.settingsOK)
 	switch {
 	case !online || !known:
@@ -500,11 +516,9 @@ func (s *Service) planImageCopy(ctx context.Context, in imagePlanInput, dst rout
 	case in.metaOK && !plan.offered:
 		return refuse(ImageReasonNoPlatform)
 	}
-	if caps := s.workloadCapsOf(dst.ID); caps != nil && caps.Images != nil {
-		if allowed, ok := caps.Images.Verdicts[in.name]; ok && !allowed {
-			plan.remedy = "add " + routing.ImageRegistryHost + "/" + in.name + " to workload_docker_allowed_images"
-			return refuse(ImageReasonNotAllowed)
-		}
+	if s.imageNotAllowed(dst.ID, in.name) {
+		plan.remedy = "add " + routing.ImageRegistryHost + "/" + in.name + " to workload_docker_allowed_images"
+		return refuse(ImageReasonNotAllowed)
 	}
 	if plan.offered {
 		free, known, err := s.newestDiskFree(ctx, dst.ID, storageDirWorkloadImages)
@@ -530,6 +544,31 @@ func (s *Service) planImageCopy(ctx context.Context, in imagePlanInput, dst rout
 		return refuse(CopyReasonAlreadyRunning)
 	}
 	return plan, nil
+}
+
+// offeredImagePlatform is the row of in's metadata for hostPlatform; offered
+// is false when the metadata is unknown, the host platform is unknown or the
+// image lacks it.
+func offeredImagePlatform(in imagePlanInput, hostPlatform string) (platform routing.StorageImagePlatform, offered bool) {
+	if !in.metaOK || hostPlatform == "" {
+		return platform, false
+	}
+	i := slices.IndexFunc(in.meta.Platforms, func(p routing.StorageImagePlatform) bool { return p.Platform == hostPlatform })
+	if i < 0 {
+		return platform, false
+	}
+	return in.meta.Platforms[i], true
+}
+
+// imageNotAllowed reports whether the allowlist verdict of the server
+// serverID for the image name is known and false.
+func (s *Service) imageNotAllowed(serverID, name string) bool {
+	caps := s.workloadCapsOf(serverID)
+	if caps == nil || caps.Images == nil {
+		return false
+	}
+	allowed, ok := caps.Images.Verdicts[name]
+	return ok && !allowed
 }
 
 // imageCopySource is the first of sources (sorted by server id) with a
@@ -808,21 +847,77 @@ func (s *Service) WorkloadImageRollout(ctx context.Context, principal auth.Token
 	if !routing.ValidImageName(name) || !routing.ValidStorageSegment(version) {
 		return nil, ErrWorkloadImageNotFound
 	}
-	cat, err := s.loadWorkloadImageCatalog(ctx, principal, name)
+	digest, err := s.rolloutVersionDigest(ctx, principal, name, version)
 	if err != nil {
 		return nil, err
+	}
+	in, err := s.imagePlanInput(ctx, principal, name, digest)
+	if err != nil {
+		return nil, err
+	}
+	rows, dsts, targets, err := s.authorizeRolloutTargets(ctx, principal, ids)
+	if err != nil {
+		return nil, err
+	}
+	states, err := s.imageServerStatesFor(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	created, err := s.planRolloutRows(ctx, principal, in, dsts, states, rows, confirm)
+	if err != nil {
+		return nil, err
+	}
+	s.startImageCopies(ctx, created)
+	return rows, nil
+}
+
+// planRolloutRows fills the row of each authorized target dsts (by index)
+// with the verdict on in's version there and, with confirm, queues the copy
+// of each eligible row. It returns the queued copies for the caller to start.
+func (s *Service) planRolloutRows(ctx context.Context, principal auth.Token, in imagePlanInput, dsts []*routing.AIServer, states map[imageServerKey]WorkloadImageServerState, rows []ImageRolloutTargetDTO, confirm bool) ([]routing.StorageJob, error) {
+	var created []routing.StorageJob
+	for k, dst := range dsts {
+		if dst == nil {
+			continue
+		}
+		plan, err := s.planImageCopy(ctx, in, *dst, states[imageServerKey{IndexDigest: in.digest, ServerID: dst.ID}])
+		if err != nil {
+			return nil, err
+		}
+		row := &rows[k]
+		row.ServerName, row.Platform, row.Bytes = dst.Name, plan.hostPlatform, plan.platform.Bytes
+		row.Reason, row.Remedy, row.Eligible = plan.code, plan.remedy, plan.code == ""
+		if !confirm || !row.Eligible {
+			continue
+		}
+		if job, ok := s.queueRolloutRow(ctx, principal, plan, *dst, row); ok {
+			created = append(created, job)
+		}
+	}
+	return created, nil
+}
+
+// rolloutVersionDigest is the index digest of the version of the image name
+// the caller sees in the catalog, else ErrWorkloadImageNotFound.
+func (s *Service) rolloutVersionDigest(ctx context.Context, principal auth.Token, name, version string) (string, error) {
+	cat, err := s.loadWorkloadImageCatalog(ctx, principal, name)
+	if err != nil {
+		return "", err
 	}
 	i := slices.IndexFunc(cat.images[name], func(v *workloadImageVersion) bool {
 		return v.hasMeta && slices.ContainsFunc(v.copies, func(p routing.StoragePackage) bool { return p.Version == version })
 	})
 	if i < 0 {
-		return nil, ErrWorkloadImageNotFound
+		return "", ErrWorkloadImageNotFound
 	}
-	digest := cat.images[name][i].meta.IndexDigest
-	in, err := s.imagePlanInput(ctx, principal, name, digest)
-	if err != nil {
-		return nil, err
-	}
+	return cat.images[name][i].meta.IndexDigest, nil
+}
+
+// authorizeRolloutTargets prepares the rows of a rollout onto the servers
+// ids: the row of each (server.not_found without the workload right), the
+// authorized target of each by index (nil for one refused) and the
+// authorized targets in order.
+func (s *Service) authorizeRolloutTargets(ctx context.Context, principal auth.Token, ids []string) ([]ImageRolloutTargetDTO, []*routing.AIServer, []routing.AIServer, error) {
 	rows := make([]ImageRolloutTargetDTO, len(ids))
 	var targets []routing.AIServer
 	dsts := make([]*routing.AIServer, len(ids))
@@ -834,48 +929,34 @@ func (s *Service) WorkloadImageRollout(ctx context.Context, principal auth.Token
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		dsts[k] = &dst
 		targets = append(targets, dst)
 	}
-	states, err := s.imageServerStatesFor(ctx, targets)
-	if err != nil {
-		return nil, err
+	return rows, dsts, targets, nil
+}
+
+// queueRolloutRow queues the copy plan admits onto dst for the eligible row
+// of a confirmed rollout and sets the row's job id, or its refusal. ok is
+// true when a copy was queued, for the caller to start. A failure ends this
+// target only: the ones queued before it keep their jobs.
+func (s *Service) queueRolloutRow(ctx context.Context, principal auth.Token, plan imageCopyPlan, dst routing.AIServer, row *ImageRolloutTargetDTO) (job routing.StorageJob, ok bool) {
+	job, code, err := s.insertImageCopy(ctx, principal, plan, dst, ImageCopyReasonRollout, "")
+	switch {
+	case err != nil:
+		logImageStep(ctx, slog.LevelWarn, "queueing a rollout copy failed", imageLogFields{
+			Actor:  principal.UserID,
+			Server: dst.ID, Code: imageErrCode(err),
+		})
+		row.Eligible, row.Reason = false, CopyResultFailed
+	case code != "":
+		row.Eligible, row.Reason = false, code
+	default:
+		row.JobID = job.ID
+		return job, true
 	}
-	var created []routing.StorageJob
-	for k, dst := range dsts {
-		if dst == nil {
-			continue
-		}
-		plan, err := s.planImageCopy(ctx, in, *dst, states[imageServerKey{IndexDigest: digest, ServerID: dst.ID}])
-		if err != nil {
-			return nil, err
-		}
-		row := &rows[k]
-		row.ServerName, row.Platform, row.Bytes = dst.Name, plan.hostPlatform, plan.platform.Bytes
-		row.Reason, row.Remedy, row.Eligible = plan.code, plan.remedy, plan.code == ""
-		if !confirm || !row.Eligible {
-			continue
-		}
-		job, code, err := s.insertImageCopy(ctx, principal, plan, *dst, ImageCopyReasonRollout, "")
-		switch {
-		case err != nil:
-			// This target only: the ones queued before it keep their jobs.
-			logImageStep(ctx, slog.LevelWarn, "queueing a rollout copy failed", imageLogFields{
-				Actor:  principal.UserID,
-				Server: dst.ID, Code: imageErrCode(err),
-			})
-			row.Eligible, row.Reason = false, CopyResultFailed
-		case code != "":
-			row.Eligible, row.Reason = false, code
-		default:
-			row.JobID = job.ID
-			created = append(created, job)
-		}
-	}
-	s.startImageCopies(ctx, created)
-	return rows, nil
+	return job, false
 }
 
 // --- pre-copy -----------------------------------------------------------------
@@ -997,24 +1078,26 @@ func (s *Service) preCopyTargets(ctx context.Context) ([]imageCopyTarget, error)
 // operator, DetectWorkloadImageStalls), or a pre-copy of it that failed less
 // than preCopyRetryAfterFailure before now.
 func preCopyBlocked(t imageCopyTarget, jobs []routing.StorageJob, now time.Time) bool {
-	for _, j := range jobs {
-		if j.State != routing.StorageJobDone && j.State != routing.StorageJobFailed {
-			continue
-		}
-		if name, digest, ok := imageCopyVersion(j); !ok || name != t.name || digest != t.digest {
-			continue
-		}
-		if j.State == routing.StorageJobDone || j.ErrorCode == CodeImageCopyStalled {
-			return true
-		}
-		if j.FinishedAt == nil || now.Sub(*j.FinishedAt) >= preCopyRetryAfterFailure {
-			continue
-		}
-		if snap, ok := parseStorageSnapshot(j); ok && snap.Reason == ImageCopyReasonPreCopy {
-			return true
-		}
+	return slices.ContainsFunc(jobs, func(j routing.StorageJob) bool { return preCopyHeldBy(t, j, now) })
+}
+
+// preCopyHeldBy reports whether the copy j holds the pre-copy t back at now
+// (preCopyBlocked).
+func preCopyHeldBy(t imageCopyTarget, j routing.StorageJob, now time.Time) bool {
+	if j.State != routing.StorageJobDone && j.State != routing.StorageJobFailed {
+		return false
 	}
-	return false
+	if name, digest, ok := imageCopyVersion(j); !ok || name != t.name || digest != t.digest {
+		return false
+	}
+	if j.State == routing.StorageJobDone || j.ErrorCode == CodeImageCopyStalled {
+		return true
+	}
+	if j.FinishedAt == nil || now.Sub(*j.FinishedAt) >= preCopyRetryAfterFailure {
+		return false
+	}
+	snap, ok := parseStorageSnapshot(j)
+	return ok && snap.Reason == ImageCopyReasonPreCopy
 }
 
 // autoImageCopy inserts the copy t for reason as the image-rollout system

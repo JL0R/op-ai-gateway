@@ -217,25 +217,50 @@ func layoutFiles(dir string) ([]layoutFile, error) {
 		return nil, err
 	}
 	defer root.Close()
-	regular := func(name string) (layoutFile, error) {
-		fi, err := root.Lstat(filepath.FromSlash(name))
-		if err != nil {
-			return layoutFile{}, err
-		}
-		if !fi.Mode().IsRegular() || fi.Size() > maxUSTARFileBytes {
-			return layoutFile{}, errReferenceLayoutInvalid
-		}
-		return layoutFile{name: name, size: fi.Size()}, nil
-	}
 	var out []layoutFile
 	for _, name := range []string{"oci-layout", "index.json"} {
-		f, err := regular(name)
+		f, err := regularLayoutFile(root, name)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, f)
 	}
-	for _, d := range []string{"blobs", "blobs/sha256"} {
+	names, err := layoutBlobNames(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range names {
+		f, err := regularLayoutFile(root, path.Join(layoutBlobDir, h))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// layoutBlobDir is the directory of an OCI layout that holds its sha256
+// blobs.
+const layoutBlobDir = "blobs/sha256"
+
+// regularLayoutFile stats name in root: it must be a regular file (no
+// symlink) of at most maxUSTARFileBytes.
+func regularLayoutFile(root *os.Root, name string) (layoutFile, error) {
+	fi, err := root.Lstat(filepath.FromSlash(name))
+	if err != nil {
+		return layoutFile{}, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxUSTARFileBytes {
+		return layoutFile{}, errReferenceLayoutInvalid
+	}
+	return layoutFile{name: name, size: fi.Size()}, nil
+}
+
+// layoutBlobNames lists the sorted blob names in root's blobs/sha256: both
+// blobs and blobs/sha256 must be directories, every entry a regular file
+// named by a sha256 hex, at most maxReferenceLayoutBlobs of them.
+func layoutBlobNames(root *os.Root) ([]string, error) {
+	for _, d := range []string{"blobs", layoutBlobDir} {
 		fi, err := root.Lstat(filepath.FromSlash(d))
 		if err != nil {
 			return nil, err
@@ -244,7 +269,7 @@ func layoutFiles(dir string) ([]layoutFile, error) {
 			return nil, errReferenceLayoutInvalid
 		}
 	}
-	blobDir, err := root.Open(filepath.FromSlash("blobs/sha256"))
+	blobDir, err := root.Open(filepath.FromSlash(layoutBlobDir))
 	if err != nil {
 		return nil, err
 	}
@@ -264,14 +289,7 @@ func layoutFiles(dir string) ([]layoutFile, error) {
 		names = append(names, e.Name())
 	}
 	slices.Sort(names)
-	for _, h := range names {
-		f, err := regular(path.Join("blobs/sha256", h))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, nil
+	return names, nil
 }
 
 // validBlobHex reports whether h is 64 lowercase hex digits.

@@ -519,9 +519,18 @@ func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadCont
 	return state, reason, running, nil
 }
 
+// agentTemplateDetail is what the manager view of an agent template adds to
+// the list view: the ids of the resource groups it is linked into and the
+// image hints source of its container definition.
+type agentTemplateDetail struct {
+	groupIDs []string
+	hints    *imageHintSource
+}
+
 // agentTemplateDTO renders t. With detail the container definition (with the
-// image hints of hints) and the resource groups (groupIDs) are included.
-func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail bool, groupIDs []string, values map[string]string, settingsOK bool, hints *imageHintSource) (AgentTemplateDTO, error) {
+// image hints of detail.hints) and the resource groups (detail.groupIDs) are
+// included; nil renders the list view.
+func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail *agentTemplateDetail, values map[string]string, settingsOK bool) (AgentTemplateDTO, error) {
 	state, reason, running, err := s.agentTemplateState(ctx, c, values, settingsOK)
 	if err != nil {
 		return AgentTemplateDTO{}, err
@@ -536,7 +545,7 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 		SyncMode: t.SyncMode, SyncIntervalSeconds: t.SyncIntervalSeconds, WorkspaceUID: t.WorkspaceUID, WorkspaceGID: t.WorkspaceGID, StateDir: t.StateDir,
 		State: state, Reason: reason, ResourceGroupIDs: []string{}, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 	}
-	if !detail {
+	if detail == nil {
 		return dto, nil
 	}
 	dto.InstancesRunning = running
@@ -558,14 +567,14 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, Isolation: routing.NormalizeWorkloadIsolation(c.Isolation),
 		EffectiveIsolation: routing.EffectiveWorkloadIsolation(c, server), ImageAutoUpdate: c.ImageAutoUpdate,
 	}
-	if dto.Container.ImageUpdate, dto.Container.ImageMove, err = hints.hints(ctx, c); err != nil {
+	if dto.Container.ImageUpdate, dto.Container.ImageMove, err = detail.hints.hints(ctx, c); err != nil {
 		return AgentTemplateDTO{}, err
 	}
-	if dto.Container.LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
+	if dto.Container.LatestAppliedSwitch, err = detail.hints.latestApplied(ctx, c); err != nil {
 		return AgentTemplateDTO{}, err
 	}
-	if groupIDs != nil {
-		dto.ResourceGroupIDs = groupIDs
+	if detail.groupIDs != nil {
+		dto.ResourceGroupIDs = detail.groupIDs
 	}
 	return dto, nil
 }
@@ -605,7 +614,7 @@ func (s *Service) reloadAgentTemplateDTO(ctx context.Context, id string) (AgentT
 		return AgentTemplateDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK, s.newImageHintSource())
+	return s.agentTemplateDTO(ctx, t, c, &agentTemplateDetail{groupIDs: groups[t.ID], hints: s.newImageHintSource()}, values, settingsOK)
 }
 
 // agentContainerRequest is the container definition of a template: stdio (no
@@ -768,7 +777,7 @@ func (s *Service) GetAgentTemplate(ctx context.Context, principal auth.Token, id
 		return AgentTemplateDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.agentTemplateDTO(ctx, t, c, false, nil, values, settingsOK, nil)
+	return s.agentTemplateDTO(ctx, t, c, nil, values, settingsOK)
 }
 
 // AgentTemplatesForManager lists what the caller manages: the operator
@@ -804,7 +813,7 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 		if !managerListsTemplate(principal, t, c, managed) {
 			continue
 		}
-		dto, err := s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK, hints)
+		dto, err := s.agentTemplateDTO(ctx, t, c, &agentTemplateDetail{groupIDs: groups[t.ID], hints: hints}, values, settingsOK)
 		if err != nil {
 			return nil, err
 		}

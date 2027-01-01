@@ -315,16 +315,9 @@ func (s *Service) planImageSwitch(ctx context.Context, principal auth.Token, req
 // per server (planImageCopy, as the automatic steps see it) and the live
 // sessions of the agent templates.
 func (s *Service) previewImageSwitchRows(ctx context.Context, plan *imageSwitchPlan, templates map[string]routing.AgentTemplate) error {
-	servers := map[string]routing.AIServer{}
-	for _, row := range plan.rows {
-		if _, seen := servers[row.c.ServerID]; seen {
-			continue
-		}
-		srv, err := s.routes.AIServerByID(ctx, row.c.ServerID)
-		if err != nil {
-			return err
-		}
-		servers[srv.ID] = srv
+	servers, err := s.imageSwitchServers(ctx, plan.rows)
+	if err != nil {
+		return err
 	}
 	list := slices.Collect(maps.Values(servers))
 	states, err := s.imageServerStatesFor(ctx, list)
@@ -351,24 +344,48 @@ func (s *Service) previewImageSwitchRows(ctx context.Context, plan *imageSwitchP
 	}
 	for i := range plan.rows {
 		row := &plan.rows[i]
-		c, srv := row.c, servers[row.c.ServerID]
-		p := ImageSwitchPreviewDTO{
-			DefinitionID: c.ID, DefinitionName: c.Name, WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), ServerID: srv.ID, ServerName: srv.Name,
-			FromImage: c.Image, FromVersion: imageVersionLabel(plan.versions, c.Image),
-			ToImage: plan.target.ref, ToVersion: plan.target.version,
-			ReadyOnServer: states[imageServerKey{IndexDigest: plan.target.digest, ServerID: srv.ID}].State == WorkloadImageStateReady,
-			LiveInstances: liveContainerInstances(reportedContainerStatus(s.workloadCapsOf(srv.ID), c.ID)),
-			Refusal:       refusals[srv.ID],
-		}
-		if t, ok := templates[c.ID]; ok && routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeAgent {
-			p.LiveSessions = sessions[t.ID]
-		}
-		if !p.ReadyOnServer && p.Refusal == "" {
-			p.WaitReason = ImageReasonNotReadyOnServer
-		}
-		row.preview = p
+		srv := servers[row.c.ServerID]
+		ready := states[imageServerKey{IndexDigest: plan.target.digest, ServerID: srv.ID}].State == WorkloadImageStateReady
+		row.preview = s.imageSwitchPreview(plan, row.c, srv, ready, refusals[srv.ID], templates, sessions)
 	}
 	return nil
+}
+
+// imageSwitchServers reads the server of each definition in rows, by id.
+func (s *Service) imageSwitchServers(ctx context.Context, rows []imageSwitchRow) (map[string]routing.AIServer, error) {
+	servers := map[string]routing.AIServer{}
+	for _, row := range rows {
+		if _, seen := servers[row.c.ServerID]; seen {
+			continue
+		}
+		srv, err := s.routes.AIServerByID(ctx, row.c.ServerID)
+		if err != nil {
+			return nil, err
+		}
+		servers[srv.ID] = srv
+	}
+	return servers, nil
+}
+
+// imageSwitchPreview is the preview row of the definition c on srv for plan:
+// whether the target is ready there (ready) or else refused (refusal), and
+// the live sessions (by agent template) and instances a switch ends.
+func (s *Service) imageSwitchPreview(plan *imageSwitchPlan, c routing.WorkloadContainer, srv routing.AIServer, ready bool, refusal string, templates map[string]routing.AgentTemplate, sessions map[string]int) ImageSwitchPreviewDTO {
+	p := ImageSwitchPreviewDTO{
+		DefinitionID: c.ID, DefinitionName: c.Name, WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), ServerID: srv.ID, ServerName: srv.Name,
+		FromImage: c.Image, FromVersion: imageVersionLabel(plan.versions, c.Image),
+		ToImage: plan.target.ref, ToVersion: plan.target.version,
+		ReadyOnServer: ready,
+		LiveInstances: liveContainerInstances(reportedContainerStatus(s.workloadCapsOf(srv.ID), c.ID)),
+		Refusal:       refusal,
+	}
+	if t, ok := templates[c.ID]; ok && routing.NormalizeWorkloadType(c.WorkloadType) == routing.WorkloadTypeAgent {
+		p.LiveSessions = sessions[t.ID]
+	}
+	if !p.ReadyOnServer && p.Refusal == "" {
+		p.WaitReason = ImageReasonNotReadyOnServer
+	}
+	return p
 }
 
 // liveSessionsByTemplate counts the live agent sessions per template, read
@@ -447,31 +464,7 @@ func (s *Service) ApplyWorkloadImageSwitch(ctx context.Context, principal auth.T
 	}
 	now := s.clock().UTC()
 	var copies imageSwitchCopies
-	recorded, err := func() ([]routing.WorkloadImageSwitch, error) {
-		s.imageSwitchMu.Lock()
-		defer s.imageSwitchMu.Unlock()
-		var out []routing.WorkloadImageSwitch
-		for _, row := range plan.rows {
-			// A definition already on the target changes nothing on its
-			// server when the request sets the flag: a refusal of the
-			// target does not hold back the auto-update toggle.
-			flagOnly := plan.autoUpdate != nil && row.c.Image == plan.target.ref
-			if row.preview.Refusal != "" && !flagOnly {
-				continue
-			}
-			sw, ok, err := s.switchImageRowLocked(ctx, principal, plan, row, now)
-			if ok {
-				out = append(out, sw)
-				if sw.State == routing.WorkloadImageSwitchQueued && !row.preview.ReadyOnServer {
-					copies.addSwitch(sw.ID)
-				}
-			}
-			if err != nil {
-				return out, err
-			}
-		}
-		return out, nil
-	}()
+	recorded, err := s.recordImageSwitchRows(ctx, principal, plan, now, &copies)
 	// The copies of the switches recorded are queued even after an error:
 	// each is a queued switch waiting for it.
 	if qerr := s.queueImageSwitchCopies(ctx, copies, now); err == nil {
@@ -486,6 +479,36 @@ func (s *Service) ApplyWorkloadImageSwitch(ctx context.Context, principal auth.T
 			sw = fresh
 		}
 		out = append(out, imageSwitchDTO(sw, plan.versions))
+	}
+	return out, nil
+}
+
+// recordImageSwitchRows records the switch of each row of plan at now under
+// imageSwitchMu (switchImageRowLocked) and notes in copies the queued ones
+// whose copy the caller queues once the lock is released. It returns the
+// switches recorded, also when it stops at an error.
+func (s *Service) recordImageSwitchRows(ctx context.Context, principal auth.Token, plan imageSwitchPlan, now time.Time, copies *imageSwitchCopies) ([]routing.WorkloadImageSwitch, error) {
+	s.imageSwitchMu.Lock()
+	defer s.imageSwitchMu.Unlock()
+	var out []routing.WorkloadImageSwitch
+	for _, row := range plan.rows {
+		// A definition already on the target changes nothing on its
+		// server when the request sets the flag: a refusal of the
+		// target does not hold back the auto-update toggle.
+		flagOnly := plan.autoUpdate != nil && row.c.Image == plan.target.ref
+		if row.preview.Refusal != "" && !flagOnly {
+			continue
+		}
+		sw, ok, err := s.switchImageRowLocked(ctx, principal, plan, row, now)
+		if ok {
+			out = append(out, sw)
+			if sw.State == routing.WorkloadImageSwitchQueued && !row.preview.ReadyOnServer {
+				copies.addSwitch(sw.ID)
+			}
+		}
+		if err != nil {
+			return out, err
+		}
 	}
 	return out, nil
 }

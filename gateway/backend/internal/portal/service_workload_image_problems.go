@@ -487,35 +487,12 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 	if problem != "" {
 		return l.addNoImageStorage(ctx, problem)
 	}
-	var readable []routing.AIServer
-	pkgs := map[string][]routing.StoragePackage{}
-	uploads := map[string][]routing.StorageJob{}
-	for _, srv := range imageServers {
-		ok, err := l.rights.storageRead(ctx, srv.ID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			continue
-		}
-		if pkgs[srv.ID], err = l.s.routes.StoragePackagesByServer(ctx, srv.ID); err != nil {
-			return err
-		}
-		if uploads[srv.ID], err = l.s.referenceUploads(ctx, srv.ID); err != nil {
-			return err
-		}
-		readable = append(readable, srv)
+	view, err := l.readableImportServers(ctx, imageServers)
+	if err != nil || len(view.readable) == 0 {
+		return err
 	}
-	if len(readable) == 0 {
-		return nil
-	}
-	retry := map[string]bool{}
-	for _, srv := range readable {
-		rights, err := l.rights.storageRights(ctx, srv.ID)
-		if err != nil {
-			return err
-		}
-		retry[srv.ID] = rights.manage
+	if view.retry, err = l.importRetryRights(ctx, view.readable); err != nil {
+		return err
 	}
 	rt := &l.s.refImports
 	rt.mu.Lock()
@@ -528,6 +505,64 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 	if rt.manifest == nil {
 		return nil
 	}
+	l.addManifestImageProblemsLocked(rt, view)
+	return nil
+}
+
+// importServersView is the image storage servers the caller may read with
+// what the import problems read of them: their packages and reference
+// uploads by server id, and whether the caller may retry an import there.
+type importServersView struct {
+	readable []routing.AIServer
+	pkgs     map[string][]routing.StoragePackage
+	uploads  map[string][]routing.StorageJob
+	retry    map[string]bool
+}
+
+// readableImportServers reads the packages and reference uploads of the
+// image storage servers the caller may read the storage catalog of.
+func (l *imageProblemList) readableImportServers(ctx context.Context, imageServers []routing.AIServer) (importServersView, error) {
+	view := importServersView{
+		pkgs:    map[string][]routing.StoragePackage{},
+		uploads: map[string][]routing.StorageJob{},
+	}
+	for _, srv := range imageServers {
+		ok, err := l.rights.storageRead(ctx, srv.ID)
+		if err != nil {
+			return view, err
+		}
+		if !ok {
+			continue
+		}
+		if view.pkgs[srv.ID], err = l.s.routes.StoragePackagesByServer(ctx, srv.ID); err != nil {
+			return view, err
+		}
+		if view.uploads[srv.ID], err = l.s.referenceUploads(ctx, srv.ID); err != nil {
+			return view, err
+		}
+		view.readable = append(view.readable, srv)
+	}
+	return view, nil
+}
+
+// importRetryRights reports, by server id, whether the caller manages the
+// storage of each of the servers (and so may retry an import there).
+func (l *imageProblemList) importRetryRights(ctx context.Context, servers []routing.AIServer) (map[string]bool, error) {
+	retry := map[string]bool{}
+	for _, srv := range servers {
+		rights, err := l.rights.storageRights(ctx, srv.ID)
+		if err != nil {
+			return nil, err
+		}
+		retry[srv.ID] = rights.manage
+	}
+	return retry, nil
+}
+
+// addManifestImageProblemsLocked adds the build error of each manifest entry
+// that is unusable and the import_failed problem of each of the others on
+// each readable server. Call with rt.mu held and the manifest set.
+func (l *imageProblemList) addManifestImageProblemsLocked(rt *referenceImportRuntime, view importServersView) {
 	m := rt.manifest
 	var builtAt time.Time
 	if at, err := time.Parse(time.RFC3339, m.BuiltAt); err == nil {
@@ -541,18 +576,17 @@ func (l *imageProblemList) addImportProblems(ctx context.Context) error {
 			continue
 		}
 		version := referenceVersion(img.VersionLabel, img.IndexDigest)
-		for _, srv := range readable {
-			p, ok := rt.importFailureLocked(img, version, srv.ID, pkgs[srv.ID], uploads[srv.ID], l.now)
+		for _, srv := range view.readable {
+			p, ok := rt.importFailureLocked(img, version, srv.ID, view.pkgs[srv.ID], view.uploads[srv.ID], l.now)
 			if !ok {
 				continue
 			}
-			if retry[srv.ID] {
+			if view.retry[srv.ID] {
 				p.Actions = []string{ProblemActionRetry}
 			}
 			l.add(p, img.IndexDigest, p.JobID)
 		}
 	}
-	return nil
 }
 
 // referenceUploads are the reference uploads (imageRolloutPrincipal, with a
@@ -589,13 +623,7 @@ func (rt *referenceImportRuntime) importFailureLocked(img ReferenceImage, versio
 	if referencePackageState(pkgs, img.Name, img.IndexDigest, version) != "" {
 		return imageProblem{}, false
 	}
-	var newest *routing.StorageJob
-	for i, j := range uploads {
-		if snap, _ := parseStorageSnapshot(j); snap.Name == img.Name && snap.Reference.IndexDigest == img.IndexDigest {
-			newest = &uploads[i]
-			break
-		}
-	}
+	newest := newestReferenceUpload(uploads, img)
 	st, known := rt.states[referenceImportKey{name: img.Name, digest: img.IndexDigest, serverID: serverID}]
 	p := imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
 		Kind: ProblemKindImportFailed, ServerID: serverID, Image: img.Name, Version: version,
@@ -620,6 +648,17 @@ func (rt *referenceImportRuntime) importFailureLocked(img ReferenceImage, versio
 		p.RetryAt = &retryAt
 	}
 	return p, true
+}
+
+// newestReferenceUpload is the newest of uploads (newest first) that
+// imports img, nil when there is none.
+func newestReferenceUpload(uploads []routing.StorageJob, img ReferenceImage) *routing.StorageJob {
+	for i, j := range uploads {
+		if snap, _ := parseStorageSnapshot(j); snap.Name == img.Name && snap.Reference.IndexDigest == img.IndexDigest {
+			return &uploads[i]
+		}
+	}
+	return nil
 }
 
 // uploadFailureCode is the code of a failed or cancelled upload: its error
@@ -681,42 +720,49 @@ func copyProblemKind(st WorkloadImageServerState) (kind, code string) {
 // on its way); a version no longer wanted, or deleted, is no problem.
 func (l *imageProblemList) addCopyProblems(ctx context.Context) error {
 	for key, st := range l.states {
-		kind, code := copyProblemKind(st)
-		if kind == "" {
-			continue
-		}
-		name, version, catalogued := l.catalogVersion(key.IndexDigest)
-		if !catalogued {
-			continue
-		}
-		wanted, err := l.desire.set(ctx, key.ServerID)
+		p, ok, err := l.copyProblem(ctx, key, st)
 		if err != nil {
 			return err
 		}
-		if !wanted[routing.ImageReference(name, key.IndexDigest)] {
-			continue
+		if ok {
+			l.add(p, key.IndexDigest, st.JobID)
 		}
-		if ok, err := l.rights.server(ctx, key.ServerID, st.SourceServerID); err != nil || !ok {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		var actions []string
-		if ok, err := l.rights.workloadRight(ctx, key.ServerID); err != nil {
-			return err
-		} else if ok {
-			actions = append(actions, ProblemActionRetry)
-		}
-		if kind != ProblemKindDriftExhausted {
-			actions = append(actions, ProblemActionDismiss)
-		}
-		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-			Kind: kind, Code: code, ServerID: key.ServerID, Image: name, Version: version, JobID: st.JobID,
-			Since: st.Since, Actions: actions,
-		}, digest: key.IndexDigest}, key.IndexDigest, st.JobID)
 	}
 	return l.addMissingRefusals(ctx)
+}
+
+// copyProblem is the problem of the version state st on a workload server
+// (addCopyProblems); ok is false when the state is no problem, its version
+// is no longer catalogued or wanted there, or the caller does not see it.
+func (l *imageProblemList) copyProblem(ctx context.Context, key imageServerKey, st WorkloadImageServerState) (imageProblem, bool, error) {
+	kind, code := copyProblemKind(st)
+	if kind == "" {
+		return imageProblem{}, false, nil
+	}
+	name, version, catalogued := l.catalogVersion(key.IndexDigest)
+	if !catalogued {
+		return imageProblem{}, false, nil
+	}
+	wanted, err := l.desire.set(ctx, key.ServerID)
+	if err != nil || !wanted[routing.ImageReference(name, key.IndexDigest)] {
+		return imageProblem{}, false, err
+	}
+	if ok, err := l.rights.server(ctx, key.ServerID, st.SourceServerID); err != nil || !ok {
+		return imageProblem{}, false, err
+	}
+	var actions []string
+	if ok, err := l.rights.workloadRight(ctx, key.ServerID); err != nil {
+		return imageProblem{}, false, err
+	} else if ok {
+		actions = append(actions, ProblemActionRetry)
+	}
+	if kind != ProblemKindDriftExhausted {
+		actions = append(actions, ProblemActionDismiss)
+	}
+	return imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+		Kind: kind, Code: code, ServerID: key.ServerID, Image: name, Version: version, JobID: st.JobID,
+		Since: st.Since, Actions: actions,
+	}, digest: key.IndexDigest}, true, nil
 }
 
 // addMissingRefusals adds a predicted_refusal row for each version a
@@ -738,42 +784,60 @@ func (l *imageProblemList) addMissingRefusals(ctx context.Context) error {
 			}
 			continue
 		}
-		wanted, err := l.desire.set(ctx, srv.ID)
-		if err != nil {
+		if err := l.addServerMissingRefusals(ctx, srv.ID); err != nil {
 			return err
 		}
-		view := l.s.imageServerViewOf(srv.ID)
-		for _, ref := range slices.Sorted(maps.Keys(wanted)) {
-			if !wanted[ref] {
-				continue
-			}
-			name, digest, ok := routing.ParseImageReference(ref)
-			if !ok {
-				continue
-			}
-			key := imageServerKey{IndexDigest: digest, ServerID: srv.ID}
-			st, known := l.states[key]
-			if (known && st.State != WorkloadImageStateMissing) || (!known && view.entries[digest].State != imageEntryMissing) {
-				continue
-			}
-			_, version, catalogued := l.catalogVersion(digest)
-			if !catalogued {
-				continue
-			}
-			t := imageCopyTarget{name: name, version: version, digest: digest, serverID: srv.ID}
-			_, plan, err := l.s.planAutoImageCopy(ctx, t, st, l.inputs)
-			if err != nil {
-				return err
-			}
-			if slices.Contains(predictedRefusalSkipped, plan.code) {
-				continue
-			}
-			l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-				Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: srv.ID, Image: name, Version: version,
-				Remedy: plan.remedy, Since: st.Since, Actions: []string{ProblemActionDismiss},
-			}, digest: digest}, digest, "")
+	}
+	return nil
+}
+
+// addServerMissingRefusals is addMissingRefusals for the workload server
+// serverID, on which the caller has the workload right.
+func (l *imageProblemList) addServerMissingRefusals(ctx context.Context, serverID string) error {
+	wanted, err := l.desire.set(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	view := l.s.imageServerViewOf(serverID)
+	for _, ref := range slices.Sorted(maps.Keys(wanted)) {
+		if !wanted[ref] {
+			continue
+		}
+		if err := l.addMissingRefusal(ctx, serverID, ref, view); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// addMissingRefusal adds the predicted_refusal problem of the wanted
+// reference ref when serverID misses it (view: the server's sample) and its
+// self-heal copy meets a refusal.
+func (l *imageProblemList) addMissingRefusal(ctx context.Context, serverID, ref string, view imageServerView) error {
+	name, digest, ok := routing.ParseImageReference(ref)
+	if !ok {
+		return nil
+	}
+	st, known := l.states[imageServerKey{IndexDigest: digest, ServerID: serverID}]
+	if (known && st.State != WorkloadImageStateMissing) || (!known && view.entries[digest].State != imageEntryMissing) {
+		return nil
+	}
+	_, version, catalogued := l.catalogVersion(digest)
+	if !catalogued {
+		return nil
+	}
+	t := imageCopyTarget{name: name, version: version, digest: digest, serverID: serverID}
+	_, plan, err := l.s.planAutoImageCopy(ctx, t, st, l.inputs)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(predictedRefusalSkipped, plan.code) {
+		return nil
+	}
+	l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+		Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: serverID, Image: name, Version: version,
+		Remedy: plan.remedy, Since: st.Since, Actions: []string{ProblemActionDismiss},
+	}, digest: digest}, digest, "")
 	return nil
 }
 
@@ -796,22 +860,7 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 		return err
 	}
 	for _, sw := range open {
-		if code := blockedSwitchCode(sw, l.states); code != "" {
-			if err := l.addSwitchProblem(ctx, sw, ProblemKindSwitchBlocked, code, []string{ProblemActionDismiss}); err != nil {
-				return err
-			}
-			continue
-		}
-		if sw.State != routing.WorkloadImageSwitchWaitingIdle || l.now.Sub(sw.UpdatedAt) <= imageSwitchWaitWarnAfter {
-			continue
-		}
-		var actions []string
-		if ok, err := l.rights.switchRight(ctx, sw.ContainerID); err != nil {
-			return err
-		} else if ok {
-			actions = []string{ProblemActionSwitchNow}
-		}
-		if err := l.addSwitchProblem(ctx, sw, ProblemKindWaitingIdle, CodeImageSwitchWaitingIdle, actions); err != nil {
+		if err := l.addOpenSwitchProblem(ctx, sw); err != nil {
 			return err
 		}
 	}
@@ -820,23 +869,47 @@ func (l *imageProblemList) addSwitchProblems(ctx context.Context) error {
 		return err
 	}
 	for _, id := range slices.Sorted(maps.Keys(defs)) {
-		c := defs[id]
-		if _, _, catalog := routing.ParseImageReference(c.Image); !catalog {
-			continue
-		}
-		switches, err := l.s.routes.WorkloadImageSwitchesByContainer(ctx, c.ID)
-		if err != nil {
+		if err := l.addAutoRollbackProblem(ctx, defs[id]); err != nil {
 			return err
 		}
-		i := slices.IndexFunc(switches, func(sw routing.WorkloadImageSwitch) bool { return sw.Mode == routing.WorkloadImageSwitchAuto })
-		if i < 0 {
-			continue
-		}
-		if sw := switches[i]; sw.State == routing.WorkloadImageSwitchRolledBack && sw.ErrorCode != "" {
-			if err := l.addSwitchProblem(ctx, sw, ProblemKindAutoRollback, sw.ErrorCode, []string{ProblemActionDismiss}); err != nil {
-				return err
-			}
-		}
+	}
+	return nil
+}
+
+// addOpenSwitchProblem adds the switch_blocked problem of the open switch
+// sw, else its waiting_idle problem when it waits for idle too long.
+func (l *imageProblemList) addOpenSwitchProblem(ctx context.Context, sw routing.WorkloadImageSwitch) error {
+	if code := blockedSwitchCode(sw, l.states); code != "" {
+		return l.addSwitchProblem(ctx, sw, ProblemKindSwitchBlocked, code, []string{ProblemActionDismiss})
+	}
+	if sw.State != routing.WorkloadImageSwitchWaitingIdle || l.now.Sub(sw.UpdatedAt) <= imageSwitchWaitWarnAfter {
+		return nil
+	}
+	var actions []string
+	if ok, err := l.rights.switchRight(ctx, sw.ContainerID); err != nil {
+		return err
+	} else if ok {
+		actions = []string{ProblemActionSwitchNow}
+	}
+	return l.addSwitchProblem(ctx, sw, ProblemKindWaitingIdle, CodeImageSwitchWaitingIdle, actions)
+}
+
+// addAutoRollbackProblem adds the auto_rollback problem of the definition c
+// when its newest auto switch was rolled back with a code.
+func (l *imageProblemList) addAutoRollbackProblem(ctx context.Context, c routing.WorkloadContainer) error {
+	if _, _, catalog := routing.ParseImageReference(c.Image); !catalog {
+		return nil
+	}
+	switches, err := l.s.routes.WorkloadImageSwitchesByContainer(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(switches, func(sw routing.WorkloadImageSwitch) bool { return sw.Mode == routing.WorkloadImageSwitchAuto })
+	if i < 0 {
+		return nil
+	}
+	if sw := switches[i]; sw.State == routing.WorkloadImageSwitchRolledBack && sw.ErrorCode != "" {
+		return l.addSwitchProblem(ctx, sw, ProblemKindAutoRollback, sw.ErrorCode, []string{ProblemActionDismiss})
 	}
 	return nil
 }
@@ -896,60 +969,73 @@ func (l *imageProblemList) addDefinitionProblems(ctx context.Context) error {
 		return err
 	}
 	for _, t := range targets {
-		if ok, err := l.rights.workloadRight(ctx, t.serverID); err != nil || !ok {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		_, plan, err := l.s.planAutoImageCopy(ctx, t, l.states[imageServerKey{IndexDigest: t.digest, ServerID: t.serverID}], l.inputs)
-		if err != nil {
+		if err := l.addPreCopyRefusal(ctx, t); err != nil {
 			return err
 		}
-		if slices.Contains(predictedRefusalSkipped, plan.code) {
-			continue
-		}
-		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-			Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: t.serverID, Image: t.name, Version: t.version,
-			Remedy: plan.remedy, Since: l.latestSince(t.name), Actions: []string{ProblemActionDismiss},
-		}, digest: t.digest}, t.digest, "")
 	}
 	defs, err := l.definitions(ctx)
 	if err != nil {
 		return err
 	}
 	for _, id := range slices.Sorted(maps.Keys(defs)) {
-		c := defs[id]
-		if c.ImageAutoUpdate {
-			continue
-		}
-		name, digest, ok := routing.ParseImageReference(c.Image)
-		if !ok {
-			continue
-		}
-		latest, newer := newerLatestImage(l.versions[name], digest)
-		if !newer {
-			continue
-		}
-		if ok, err := l.rights.definition(ctx, c.ID, c.ServerID); err != nil || !ok {
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		actions := []string{ProblemActionDismiss}
-		if ok, err := l.rights.switchRight(ctx, c.ID); err != nil {
+		if err := l.addOldVersionProblem(ctx, defs[id]); err != nil {
 			return err
-		} else if ok {
-			actions = []string{ProblemActionSwitch, ProblemActionDismiss}
 		}
-		l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
-			Kind: ProblemKindOldVersion, Severity: ProblemSeverityInfo, Code: CodeImageNewerVersionAvailable, ServerID: c.ServerID,
-			Image: name, Version: imageVersionLabel(l.versions, c.Image), DefinitionID: c.ID, DefinitionName: c.Name,
-			LatestVersion: imageVersionLabel(l.versions, routing.ImageReference(name, latest)), Since: l.latestSince(name),
-			Actions: actions,
-		}, digest: latest}, latest, c.ID)
 	}
+	return nil
+}
+
+// addPreCopyRefusal adds the predicted_refusal problem of the pre-copy
+// target t, when the caller has the workload right on its server and the
+// pre-copy would be refused.
+func (l *imageProblemList) addPreCopyRefusal(ctx context.Context, t imageCopyTarget) error {
+	if ok, err := l.rights.workloadRight(ctx, t.serverID); err != nil || !ok {
+		return err
+	}
+	_, plan, err := l.s.planAutoImageCopy(ctx, t, l.states[imageServerKey{IndexDigest: t.digest, ServerID: t.serverID}], l.inputs)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(predictedRefusalSkipped, plan.code) {
+		return nil
+	}
+	l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+		Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: t.serverID, Image: t.name, Version: t.version,
+		Remedy: plan.remedy, Since: l.latestSince(t.name), Actions: []string{ProblemActionDismiss},
+	}, digest: t.digest}, t.digest, "")
+	return nil
+}
+
+// addOldVersionProblem adds the old_version info row of the definition c,
+// when it has auto-update off on a version older than the latest and the
+// caller sees it.
+func (l *imageProblemList) addOldVersionProblem(ctx context.Context, c routing.WorkloadContainer) error {
+	if c.ImageAutoUpdate {
+		return nil
+	}
+	name, digest, ok := routing.ParseImageReference(c.Image)
+	if !ok {
+		return nil
+	}
+	latest, newer := newerLatestImage(l.versions[name], digest)
+	if !newer {
+		return nil
+	}
+	if ok, err := l.rights.definition(ctx, c.ID, c.ServerID); err != nil || !ok {
+		return err
+	}
+	actions := []string{ProblemActionDismiss}
+	if ok, err := l.rights.switchRight(ctx, c.ID); err != nil {
+		return err
+	} else if ok {
+		actions = []string{ProblemActionSwitch, ProblemActionDismiss}
+	}
+	l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+		Kind: ProblemKindOldVersion, Severity: ProblemSeverityInfo, Code: CodeImageNewerVersionAvailable, ServerID: c.ServerID,
+		Image: name, Version: imageVersionLabel(l.versions, c.Image), DefinitionID: c.ID, DefinitionName: c.Name,
+		LatestVersion: imageVersionLabel(l.versions, routing.ImageReference(name, latest)), Since: l.latestSince(name),
+		Actions: actions,
+	}, digest: latest}, latest, c.ID)
 	return nil
 }
 

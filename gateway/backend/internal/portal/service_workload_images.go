@@ -213,23 +213,28 @@ func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]W
 		}
 	}
 	for _, name := range names {
-		versions := cat.images[name]
-		dto := WorkloadImageDTO{Name: name, Versions: len(versions), Platforms: []string{}, Problems: counts[name]}
-		if latest := latestImageVersion(versions); latest != nil {
-			dto.LatestVersion = latest.head.Version
-			if latest.hasMeta {
-				dto.LatestIndexDigest = latest.meta.IndexDigest
-				for _, p := range latest.meta.Platforms {
-					dto.Platforms = append(dto.Platforms, p.Platform)
-				}
-			}
-		}
-		for _, v := range versions {
-			dto.InUse += len(v.users)
-		}
-		out = append(out, dto)
+		out = append(out, workloadImageSummary(name, cat.images[name], counts[name]))
 	}
 	return out, nil
+}
+
+// workloadImageSummary is the list row of the image name with its versions
+// (newest first) and the count of its open problems.
+func workloadImageSummary(name string, versions []*workloadImageVersion, problems int) WorkloadImageDTO {
+	dto := WorkloadImageDTO{Name: name, Versions: len(versions), Platforms: []string{}, Problems: problems}
+	if latest := latestImageVersion(versions); latest != nil {
+		dto.LatestVersion = latest.head.Version
+		if latest.hasMeta {
+			dto.LatestIndexDigest = latest.meta.IndexDigest
+			for _, p := range latest.meta.Platforms {
+				dto.Platforms = append(dto.Platforms, p.Platform)
+			}
+		}
+	}
+	for _, v := range versions {
+		dto.InUse += len(v.users)
+	}
+	return dto
 }
 
 // WorkloadImage is one image with its versions, newest first, each with its
@@ -279,20 +284,30 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 	hints := s.newImageHintSource()
 	for _, v := range versions {
 		vdto := workloadImageVersionDTO(v, cat.serverNames)
-		for i := range vdto.UsedBy {
-			c, ok := byID[vdto.UsedBy[i].ContainerID]
-			if !ok {
-				continue
-			}
-			vdto.UsedBy[i].ImageAutoUpdate = c.ImageAutoUpdate
-			if vdto.UsedBy[i].LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
-				return WorkloadImageDetailDTO{}, err
-			}
+		if err := hintImageUsers(ctx, hints, vdto.UsedBy, byID); err != nil {
+			return WorkloadImageDetailDTO{}, err
 		}
 		vdto.Servers = imageMatrix(vdto.IndexDigest, servers, states, readable)
 		dto.Versions = append(dto.Versions, vdto)
 	}
 	return dto, nil
+}
+
+// hintImageUsers sets the auto-update flag and the latest applied switch of
+// each of users that is one of the definitions byID.
+func hintImageUsers(ctx context.Context, hints *imageHintSource, users []WorkloadImageUserDTO, byID map[string]routing.WorkloadContainer) error {
+	for i := range users {
+		c, ok := byID[users[i].ContainerID]
+		if !ok {
+			continue
+		}
+		users[i].ImageAutoUpdate = c.ImageAutoUpdate
+		var err error
+		if users[i].LatestAppliedSwitch, err = hints.latestApplied(ctx, c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // workloadImageVersionDTO is v as the API shows it: its head copy speaks for
@@ -354,6 +369,14 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 	if err != nil {
 		return workloadImageCatalog{}, err
 	}
+	cat.addUsers(defs, byKey)
+	settleImageVersions(cat.images)
+	return cat, nil
+}
+
+// addUsers adds each of defs that pins a version of byKey (by digest) to
+// that version's users.
+func (cat workloadImageCatalog) addUsers(defs []routing.WorkloadContainer, byKey map[string]*workloadImageVersion) {
 	for _, c := range defs {
 		name, digest, ok := reservedImageDigest(c.Image)
 		if !ok {
@@ -366,8 +389,6 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 			})
 		}
 	}
-	settleImageVersions(cat.images)
-	return cat, nil
 }
 
 // addCatalogImagePackages adds the image packages of the storage server
@@ -477,6 +498,9 @@ var errWorkloadImageReferenced = errors.New("retention: a definition runs the im
 // target).
 var errWorkloadImageHeld = errors.New("retention: a workload server holds the image")
 
+// retentionSkippedMsg is the log line of a package retention skips.
+const retentionSkippedMsg = "retention: package skipped"
+
 // The fixed codes of a package retention skips (the code of a
 // "retention: package skipped" line).
 const (
@@ -551,7 +575,7 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 		case err == nil:
 			logImageStep(ctx, slog.LevelInfo, "retention: package deleted", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "deleted"})
 		case retentionRefusal(err) || errors.Is(err, errWorkloadImageReferenced) || errors.Is(err, errWorkloadImageHeld):
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(err)})
+			logImageStep(ctx, slog.LevelInfo, retentionSkippedMsg, imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(err)})
 		default:
 			logImageStep(ctx, slog.LevelWarn, "retention: delete failed", imageLogFields{Actor: imageActorSystem, Image: name, Package: id, Server: serverID, Outcome: "failed", Code: imageErrCode(err)})
 		}
@@ -587,28 +611,7 @@ func (s *Service) imageRetentionRanking(ctx context.Context, serverID, name stri
 		if err != nil {
 			return nil, err
 		}
-		for _, p := range pkgs {
-			if p.Kind != routing.StorageKindImage || p.Name != name || !slices.Contains(workloadImageCatalogStates, p.State) {
-				continue
-			}
-			meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
-			if !ok {
-				if p.ServerID == serverID && p.State == routing.StoragePackageReady {
-					logImageStep(ctx, slog.LevelWarn, "retention: a ready image has no readable metadata; it is kept", imageLogFields{Actor: imageActorSystem, Image: name, Package: p.ID, Version: p.Version, Server: serverID, Outcome: "kept"})
-				}
-				continue
-			}
-			if at, seen := first[meta.IndexDigest]; !seen || p.CreatedAt.Before(at) {
-				first[meta.IndexDigest] = p.CreatedAt
-			}
-			if p.ServerID == serverID && p.State == routing.StoragePackageReady {
-				e := imageRetentionEntry{pkg: p, digest: meta.IndexDigest}
-				if meta.BuiltAt != nil {
-					e.newness = *meta.BuiltAt
-				}
-				out = append(out, e)
-			}
-		}
+		out = append(out, retentionEntriesOf(ctx, pkgs, serverID, name, first)...)
 	}
 	for i := range out {
 		if out[i].newness.IsZero() {
@@ -619,6 +622,45 @@ func (s *Service) imageRetentionRanking(ctx context.Context, serverID, name stri
 		return cmp.Or(b.newness.Compare(a.newness), strings.Compare(b.pkg.Version, a.pkg.Version), cmp.Compare(a.pkg.ID, b.pkg.ID))
 	})
 	return out, nil
+}
+
+// retentionEntriesOf notes in first, per index digest, the earliest creation
+// of any catalogued image package of name in pkgs and returns the ready ones
+// on serverID as retention entries (imageRetentionRanking).
+func retentionEntriesOf(ctx context.Context, pkgs []routing.StoragePackage, serverID, name string, first map[string]time.Time) []imageRetentionEntry {
+	var out []imageRetentionEntry
+	for _, p := range pkgs {
+		if p.Kind != routing.StorageKindImage || p.Name != name || !slices.Contains(workloadImageCatalogStates, p.State) {
+			continue
+		}
+		meta, ok := retentionMeta(ctx, p, serverID)
+		if !ok {
+			continue
+		}
+		if at, seen := first[meta.IndexDigest]; !seen || p.CreatedAt.Before(at) {
+			first[meta.IndexDigest] = p.CreatedAt
+		}
+		if p.ServerID != serverID || p.State != routing.StoragePackageReady {
+			continue
+		}
+		e := imageRetentionEntry{pkg: p, digest: meta.IndexDigest}
+		if meta.BuiltAt != nil {
+			e.newness = *meta.BuiltAt
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// retentionMeta reads the metadata of the image package p; ok is false for
+// one that does not parse, which is logged when it is a ready package of
+// serverID (it is kept).
+func retentionMeta(ctx context.Context, p routing.StoragePackage, serverID string) (routing.StorageImageMeta, bool) {
+	meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
+	if !ok && p.ServerID == serverID && p.State == routing.StoragePackageReady {
+		logImageStep(ctx, slog.LevelWarn, "retention: a ready image has no readable metadata; it is kept", imageLogFields{Actor: imageActorSystem, Image: p.Name, Package: p.ID, Version: p.Version, Server: serverID, Outcome: "kept"})
+	}
+	return meta, ok
 }
 
 // workloadImageRetentionPlan lists the ranked ready image packages of name
@@ -637,11 +679,11 @@ func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name
 	for i := len(ranked) - 1; i >= keep; i-- {
 		e := ranked[i]
 		if pinned[e.digest] {
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageReferenced)})
+			logImageStep(ctx, slog.LevelInfo, retentionSkippedMsg, imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageReferenced)})
 			continue
 		}
 		if held[e.digest] {
-			logImageStep(ctx, slog.LevelInfo, "retention: package skipped", imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageHeld)})
+			logImageStep(ctx, slog.LevelInfo, retentionSkippedMsg, imageLogFields{Actor: imageActorSystem, Image: name, Package: e.pkg.ID, Version: e.pkg.Version, Digest: e.digest, Server: serverID, Outcome: "skipped", Code: retentionSkipCode(errWorkloadImageHeld)})
 			continue
 		}
 		ids = append(ids, e.pkg.ID)

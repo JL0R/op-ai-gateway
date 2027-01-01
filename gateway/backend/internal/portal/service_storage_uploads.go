@@ -931,14 +931,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		return "", err
 	}
 	if out.State != routing.StorageJobDone {
-		code := out.ErrorCode
-		if code == "" {
-			code = storageErrJobFailed
-			if out.State == routing.StorageJobCancelled {
-				code = StorageErrJobCancelled
-			}
-		}
-		return "", s.failIngestPackage(ctx, pkg, code)
+		return "", s.failIngestPackage(ctx, pkg, unsettledIngestCode(out))
 	}
 	hfPaths := map[string]string{}
 	var reference *StorageImageReference
@@ -979,6 +972,18 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		SizeBytes:      size,
 		UnpackedBytes:  unpacked,
 	})
+}
+
+// unsettledIngestCode is the error code of an ingest job that did not end
+// done: the outcome's own, else job-cancelled or job-failed by its state.
+func unsettledIngestCode(out storageOutcome) string {
+	if out.ErrorCode != "" {
+		return out.ErrorCode
+	}
+	if out.State == routing.StorageJobCancelled {
+		return StorageErrJobCancelled
+	}
+	return storageErrJobFailed
 }
 
 // ingestRefusal is a done ingest result settleIngestPackageLocked refuses
@@ -1233,22 +1238,32 @@ func imageResultMismatch(res *AgentTransferJobResult) string {
 	named := map[string]struct{}{img.IndexDigest: {}}
 	maxLayers, sumLayers := 0, 0
 	for _, p := range img.Platforms {
-		if !slices.Contains(storageImagePlatforms, p.Platform) {
-			return "the agent reported an image platform other than linux/amd64 or linux/arm64"
-		}
-		if msg := imagePlatformOversize(p); msg != "" {
+		if msg := imagePlatformMismatch(p, blobs, named); msg != "" {
 			return msg
-		}
-		for _, d := range []string{p.ManifestDigest, p.ConfigDigest} {
-			if _, ok := blobs[d]; !ok {
-				return "a manifest or config of the image is not in the reported layout"
-			}
-			named[d] = struct{}{}
 		}
 		maxLayers, sumLayers = max(maxLayers, p.Layers), sumLayers+p.Layers
 	}
 	if layers := len(blobs) - len(named); layers > sumLayers || (maxLayers > 0 && layers == 0) {
 		return "the reported layout's blobs are not the image's layers"
+	}
+	return ""
+}
+
+// imagePlatformMismatch checks one reported platform ("" when it holds): a
+// supported platform within the metadata's bounds whose manifest and config
+// are among the blobs, which it adds to named.
+func imagePlatformMismatch(p AgentImagePlatformDTO, blobs map[string]int64, named map[string]struct{}) string {
+	if !slices.Contains(storageImagePlatforms, p.Platform) {
+		return "the agent reported an image platform other than linux/amd64 or linux/arm64"
+	}
+	if msg := imagePlatformOversize(p); msg != "" {
+		return msg
+	}
+	for _, d := range []string{p.ManifestDigest, p.ConfigDigest} {
+		if _, ok := blobs[d]; !ok {
+			return "a manifest or config of the image is not in the reported layout"
+		}
+		named[d] = struct{}{}
 	}
 	return ""
 }
@@ -1290,12 +1305,9 @@ func imageLayoutBlobs(files []AgentFileSpecDTO) (map[string]int64, string) {
 		if f.RelPath == storageImageLayoutFile || f.RelPath == storageImageIndexFile {
 			continue
 		}
-		hex, ok := strings.CutPrefix(f.RelPath, storageImageBlobsDir)
-		if !ok || !validStorageSHA256(hex) {
-			return nil, "the agent reported a file outside the image layout"
-		}
-		if f.SHA256 != hex {
-			return nil, "the agent reported a blob whose SHA-256 is not its name"
+		hex, msg := layoutBlobHex(f)
+		if msg != "" {
+			return nil, msg
 		}
 		blobs["sha256:"+hex] = f.Size
 	}
@@ -1305,6 +1317,19 @@ func imageLayoutBlobs(files []AgentFileSpecDTO) (map[string]int64, string) {
 		}
 	}
 	return blobs, ""
+}
+
+// layoutBlobHex returns the hex a reported blob file is named by, or the
+// mismatch when it lies outside blobs/sha256 or its SHA-256 is not its name.
+func layoutBlobHex(f AgentFileSpecDTO) (string, string) {
+	hex, ok := strings.CutPrefix(f.RelPath, storageImageBlobsDir)
+	if !ok || !validStorageSHA256(hex) {
+		return "", "the agent reported a file outside the image layout"
+	}
+	if f.SHA256 != hex {
+		return "", "the agent reported a blob whose SHA-256 is not its name"
+	}
+	return hex, ""
 }
 
 // ingestFilesMismatch compares the reported files with the wanted ones and

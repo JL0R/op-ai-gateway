@@ -277,32 +277,46 @@ func addExhaustedUncopied(ctx context.Context, desire *imageDesire, v imageServe
 		if seen[digest] || e.State != imageEntryMissing {
 			continue
 		}
-		reset, err := desire.healReset(ctx, v.serverID, digest)
+		st, ok, err := exhaustedUncopiedState(ctx, desire, v, jobs, digest, e, now)
 		if err != nil {
 			return err
 		}
-		if selfHealAttempts(jobs, digest, now, reset) < imageSelfHealLimit {
-			continue
+		if ok {
+			out[imageServerKey{IndexDigest: digest, ServerID: v.serverID}] = st
 		}
-		refs, err := desire.set(ctx, v.serverID)
-		if err != nil {
-			return err
-		}
-		name, _, _ := routing.ParseImageReference(e.Image)
-		if !refs[routing.ImageReference(name, digest)] {
-			continue
-		}
-		st := WorkloadImageServerState{State: WorkloadImageStateFailed, Code: CodeImageDriftExhausted}
-		if i := slices.IndexFunc(jobs, func(j routing.StorageJob) bool { _, d, ok := imageCopyVersion(j); return ok && d == digest }); i >= 0 {
-			j := jobs[i]
-			st.JobID, st.SourceServerID, st.BytesTotal, st.Since = j.ID, j.SourceServerID, j.BytesTotal, j.CreatedAt
-			if j.FinishedAt != nil {
-				st.Since = *j.FinishedAt
-			}
-		}
-		out[imageServerKey{IndexDigest: digest, ServerID: v.serverID}] = st
 	}
 	return nil
+}
+
+// exhaustedUncopiedState is the failed image.drift_retries_exhausted state
+// of the version digest the sample v reports missing as e, when the gateway
+// wants it on the server and imageSelfHealLimit self-heal copies of it were
+// created (see addExhaustedUncopied); ok is false otherwise.
+func exhaustedUncopiedState(ctx context.Context, desire *imageDesire, v imageServerView, jobs []routing.StorageJob, digest string, e WorkloadImageEntry, now time.Time) (st WorkloadImageServerState, ok bool, err error) {
+	reset, err := desire.healReset(ctx, v.serverID, digest)
+	if err != nil {
+		return st, false, err
+	}
+	if selfHealAttempts(jobs, digest, now, reset) < imageSelfHealLimit {
+		return st, false, nil
+	}
+	refs, err := desire.set(ctx, v.serverID)
+	if err != nil {
+		return st, false, err
+	}
+	name, _, _ := routing.ParseImageReference(e.Image)
+	if !refs[routing.ImageReference(name, digest)] {
+		return st, false, nil
+	}
+	st = WorkloadImageServerState{State: WorkloadImageStateFailed, Code: CodeImageDriftExhausted}
+	if i := slices.IndexFunc(jobs, func(j routing.StorageJob) bool { _, d, ok := imageCopyVersion(j); return ok && d == digest }); i >= 0 {
+		j := jobs[i]
+		st.JobID, st.SourceServerID, st.BytesTotal, st.Since = j.ID, j.SourceServerID, j.BytesTotal, j.CreatedAt
+		if j.FinishedAt != nil {
+			st.Since = *j.FinishedAt
+		}
+	}
+	return st, true, nil
 }
 
 // selfHealAttempts counts the self-heal copies of the version digest among
@@ -457,11 +471,7 @@ func (s *Service) driftTargets(ctx context.Context, serverID string, desire *ima
 	if err := s.addImageServerStatesFrom(ctx, v, jobs, now, desire, states); err != nil {
 		return nil, err
 	}
-	refs, err := desire.set(ctx, serverID)
-	if err != nil {
-		return nil, err
-	}
-	versions, err := desire.catalog(ctx)
+	refs, versions, err := desire.setAndCatalog(ctx, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -473,26 +483,74 @@ func (s *Service) driftTargets(ctx context.Context, serverID string, desire *ima
 		}
 		key := imageServerKey{IndexDigest: digest, ServerID: serverID}
 		st, known := states[key]
-		switch {
-		case known && st.Code == CodeImageDriftExhausted:
+		switch driftVerdictOf(st, known, v.entries[digest]) {
+		case driftExhausted:
 			exhausted[key] = name
 			continue
-		case known && st.State == WorkloadImageStateMissing:
-		case !known && v.entries[digest].State == imageEntryMissing:
-		default:
+		case driftSettled:
 			continue
 		}
-		reset, err := desire.healReset(ctx, serverID, digest)
+		backingOff, err := driftBackingOff(ctx, desire, jobs, serverID, digest, now)
 		if err != nil {
 			return nil, err
 		}
-		if selfHealBackingOff(jobs, digest, now, reset) {
+		if backingOff {
 			continue
 		}
 		t := imageCopyTarget{name: name, version: imageVersionLabel(versions, ref), digest: digest, serverID: serverID}
 		out = append(out, driftTarget{imageCopyTarget: t, st: st})
 	}
 	return out, nil
+}
+
+// setAndCatalog returns the image references the gateway wants on serverID
+// and the catalog's versions.
+func (d *imageDesire) setAndCatalog(ctx context.Context, serverID string) (map[string]bool, map[string][]*workloadImageVersion, error) {
+	refs, err := d.set(ctx, serverID)
+	if err != nil {
+		return nil, nil, err
+	}
+	versions, err := d.catalog(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return refs, versions, nil
+}
+
+// driftBackingOff reports whether the self-heal of the version digest on
+// serverID is backing off at now (selfHealBackingOff), given its copies jobs
+// and the bound's reset point.
+func driftBackingOff(ctx context.Context, desire *imageDesire, jobs []routing.StorageJob, serverID, digest string, now time.Time) (bool, error) {
+	reset, err := desire.healReset(ctx, serverID, digest)
+	if err != nil {
+		return false, err
+	}
+	return selfHealBackingOff(jobs, digest, now, reset), nil
+}
+
+// driftVerdict is what the drift pass finds of one wanted version.
+type driftVerdict int
+
+const (
+	// driftMissing: the version is missing on the server and may be healed.
+	driftMissing driftVerdict = iota
+	// driftExhausted: the self-heal's retries for it are exhausted.
+	driftExhausted
+	// driftSettled: the version needs no self-heal copy.
+	driftSettled
+)
+
+// driftVerdictOf judges a wanted version from its state st (known): the
+// retries are exhausted, the state says missing, or, without a state, the
+// sample's entry e reports it missing.
+func driftVerdictOf(st WorkloadImageServerState, known bool, e WorkloadImageEntry) driftVerdict {
+	switch {
+	case known && st.Code == CodeImageDriftExhausted:
+		return driftExhausted
+	case known && st.State == WorkloadImageStateMissing, !known && e.State == imageEntryMissing:
+		return driftMissing
+	}
+	return driftSettled
 }
 
 // noteDriftExhausted logs each (version, server) pair of exhausted (by
@@ -622,28 +680,13 @@ func (s *Service) DetectWorkloadImageStalls(ctx context.Context, now time.Time) 
 		if !srv.HasRole(routing.ServerRoleWorkload) {
 			continue
 		}
-		jobs, err := s.routes.StorageJobsByTargetKind(ctx, srv.ID, routing.StorageJobCopy, true, 0)
+		found, err := s.stalledCopiesOn(ctx, srv.ID, now, running)
 		if err != nil {
-			logImageStep(ctx, slog.LevelWarn, "reading copies for the stall detection failed", imageLogFields{
-				Actor:  imageActorSystem,
-				Server: srv.ID, Code: imageErrCode(err),
-			})
 			unread[srv.ID] = true
 			errs = append(errs, err)
 			continue
 		}
-		for _, j := range jobs {
-			if j.State != routing.StorageJobRunning {
-				continue
-			}
-			if _, _, ok := imageCopyVersion(j); !ok {
-				continue
-			}
-			running[j.ID] = true
-			if s.noteCopyProgress(j, now) {
-				stalled = append(stalled, j)
-			}
-		}
+		stalled = append(stalled, found...)
 	}
 	s.forgetCopyProgress(running, unread)
 	inputs := map[[2]string]imagePlanInput{}
@@ -665,6 +708,48 @@ func (s *Service) DetectWorkloadImageStalls(ctx context.Context, now time.Time) 
 	return errors.Join(errs...)
 }
 
+// selfHealBoundReached reports whether imageSelfHealLimit self-heal copies
+// of the version digest were created onto serverID in the window before now.
+func (s *Service) selfHealBoundReached(ctx context.Context, serverID, digest string, now time.Time) (bool, error) {
+	history, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobCopy, false, 0)
+	if err != nil {
+		return false, err
+	}
+	reset, err := s.newImageDesire().healReset(ctx, serverID, digest)
+	if err != nil {
+		return false, err
+	}
+	return selfHealAttempts(history, digest, now, reset) >= imageSelfHealLimit, nil
+}
+
+// stalledCopiesOn reads the running image copies onto serverID at now, notes
+// their progress (adding them to running) and returns those that stalled. A
+// failed read is logged and returned.
+func (s *Service) stalledCopiesOn(ctx context.Context, serverID string, now time.Time, running map[string]bool) ([]routing.StorageJob, error) {
+	jobs, err := s.routes.StorageJobsByTargetKind(ctx, serverID, routing.StorageJobCopy, true, 0)
+	if err != nil {
+		logImageStep(ctx, slog.LevelWarn, "reading copies for the stall detection failed", imageLogFields{
+			Actor:  imageActorSystem,
+			Server: serverID, Code: imageErrCode(err),
+		})
+		return nil, err
+	}
+	var stalled []routing.StorageJob
+	for _, j := range jobs {
+		if j.State != routing.StorageJobRunning {
+			continue
+		}
+		if _, _, ok := imageCopyVersion(j); !ok {
+			continue
+		}
+		running[j.ID] = true
+		if s.noteCopyProgress(j, now) {
+			stalled = append(stalled, j)
+		}
+	}
+	return stalled, nil
+}
+
 // endStalledCopy ends the stalled running copy j at now
 // (DetectWorkloadImageStalls) and, for a first stall, inserts its retry
 // (autoImageCopy), returned for the caller to start; nil when j was a
@@ -681,15 +766,10 @@ func (s *Service) endStalledCopy(ctx context.Context, j routing.StorageJob, now 
 	// counts, and the bound decides before the copy ends.
 	bounded := false
 	if !isRetry && snap.Reason == ImageCopyReasonSelfHeal {
-		history, err := s.routes.StorageJobsByTargetKind(ctx, j.TargetServerID, routing.StorageJobCopy, false, 0)
-		if err != nil {
+		var err error
+		if bounded, err = s.selfHealBoundReached(ctx, j.TargetServerID, digest, now); err != nil {
 			return nil, err
 		}
-		reset, err := s.newImageDesire().healReset(ctx, j.TargetServerID, digest)
-		if err != nil {
-			return nil, err
-		}
-		bounded = selfHealAttempts(history, digest, now, reset) >= imageSelfHealLimit
 	}
 	err := s.endStorageJob(ctx, j, state, CodeImageCopyStalled, msgImageCopyStalled)
 	if errors.Is(err, routing.ErrStorageJobFinished) {

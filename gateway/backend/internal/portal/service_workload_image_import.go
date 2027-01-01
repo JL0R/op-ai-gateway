@@ -700,24 +700,36 @@ func (s *Service) planReferenceImportsOnServers(ctx context.Context, m Reference
 		if onto != nil && !onto[srv.ID] {
 			continue
 		}
-		if err := s.seedReferenceLedger(ctx, srv.ID); err != nil {
-			return nil, err
-		}
-		pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
+		imports, err := s.planReferenceImportsOnServer(ctx, srv, m, ref, now, onto != nil)
 		if err != nil {
 			return nil, err
 		}
-		for _, img := range m.Images {
-			if referenceEntryCode(img) != "" {
-				continue
-			}
-			imp, ok, err := s.planReferenceImport(ctx, srv, pkgs, img, ref, now, onto != nil)
-			if err != nil {
-				return nil, err
-			}
-			if ok {
-				out = append(out, imp)
-			}
+		out = append(out, imports...)
+	}
+	return out, nil
+}
+
+// planReferenceImportsOnServer starts the uploads of m's images onto srv
+// (planReferenceImportsOnServers), after the ledger of srv is seeded.
+func (s *Service) planReferenceImportsOnServer(ctx context.Context, srv routing.AIServer, m ReferenceImageManifest, ref *StorageImageReference, now time.Time, manual bool) ([]ReferenceImageImport, error) {
+	if err := s.seedReferenceLedger(ctx, srv.ID); err != nil {
+		return nil, err
+	}
+	pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
+	if err != nil {
+		return nil, err
+	}
+	var out []ReferenceImageImport
+	for _, img := range m.Images {
+		if referenceEntryCode(img) != "" {
+			continue
+		}
+		imp, ok, err := s.planReferenceImport(ctx, srv, pkgs, img, ref, now, manual)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, imp)
 		}
 	}
 	return out, nil
@@ -932,29 +944,11 @@ func (s *Service) requestReferenceImageImport(ctx context.Context, principal aut
 		return err
 	}
 	if problem != "" {
-		if _, manages, err := s.storageServerRights(ctx, principal); err != nil {
-			return err
-		} else if !manages {
-			return ErrStorageManageForbidden
-		}
-		if problem == ImageReasonStorageImagesUnsupported {
-			return ErrReferenceStorageImagesUnsupported
-		}
-		return ErrReferenceNoStorageServer
+		return s.referenceImportProblemError(ctx, principal, problem)
 	}
-	onto := map[string]bool{}
-	for _, srv := range servers {
-		if only != "" && srv.ID != only {
-			continue
-		}
-		_, err := s.authorizeStorageManage(ctx, principal, srv.ID)
-		if err == nil {
-			onto[srv.ID] = true
-			continue
-		}
-		if !errors.Is(err, ErrServerNotFound) && !errors.Is(err, ErrStorageManageForbidden) {
-			return err
-		}
+	onto, err := s.manageableImageServers(ctx, principal, servers, only)
+	if err != nil {
+		return err
 	}
 	if len(onto) == 0 {
 		return ErrStorageManageForbidden
@@ -976,6 +970,42 @@ func (s *Service) requestReferenceImageImport(ctx context.Context, principal aut
 	return nil
 }
 
+// referenceImportProblemError is the refusal of a manual import while no
+// image storage server is usable (problem): a caller who manages no storage
+// server is refused, anyone else learns the problem.
+func (s *Service) referenceImportProblemError(ctx context.Context, principal auth.Token, problem string) error {
+	if _, manages, err := s.storageServerRights(ctx, principal); err != nil {
+		return err
+	} else if !manages {
+		return ErrStorageManageForbidden
+	}
+	if problem == ImageReasonStorageImagesUnsupported {
+		return ErrReferenceStorageImagesUnsupported
+	}
+	return ErrReferenceNoStorageServer
+}
+
+// manageableImageServers returns the ids of the servers (or of only, when
+// set) the caller may manage storage on; a server that is gone or that the
+// caller may not manage is left out.
+func (s *Service) manageableImageServers(ctx context.Context, principal auth.Token, servers []routing.AIServer, only string) (map[string]bool, error) {
+	onto := map[string]bool{}
+	for _, srv := range servers {
+		if only != "" && srv.ID != only {
+			continue
+		}
+		_, err := s.authorizeStorageManage(ctx, principal, srv.ID)
+		if err == nil {
+			onto[srv.ID] = true
+			continue
+		}
+		if !errors.Is(err, ErrServerNotFound) && !errors.Is(err, ErrStorageManageForbidden) {
+			return nil, err
+		}
+	}
+	return onto, nil
+}
+
 // WorkloadImageImports is the state of the reference image import
 // (WorkloadImageImportsDTO) as the caller sees it: the servers and their
 // rows are the image storage servers the caller may read. A caller who may
@@ -993,29 +1023,20 @@ func (s *Service) WorkloadImageImports(ctx context.Context, principal auth.Token
 	pkgs := map[string][]routing.StoragePackage{}
 	var readable []routing.AIServer
 	for _, srv := range servers {
-		_, canManage, err := s.authorizeStorageCatalog(ctx, principal, srv.ID)
-		if errors.Is(err, ErrServerNotFound) {
-			continue
-		}
+		canManage, ok, err := s.readableImageServerPackages(ctx, principal, srv.ID, pkgs)
 		if err != nil {
 			return WorkloadImageImportsDTO{}, err
 		}
-		if pkgs[srv.ID], err = s.routes.StoragePackagesByServer(ctx, srv.ID); err != nil {
-			return WorkloadImageImportsDTO{}, err
+		if !ok {
+			continue
 		}
 		out.CanImport = out.CanImport || canManage
 		readable = append(readable, srv)
 		out.Servers = append(out.Servers, ReferenceImportServerDTO{ServerID: srv.ID, ServerName: srv.Name})
 	}
 	if len(readable) == 0 {
-		if problem != "" {
-			reads, _, err := s.storageServerRights(ctx, principal)
-			if err != nil {
-				return WorkloadImageImportsDTO{}, err
-			}
-			if reads {
-				out.Problem = problem
-			}
+		if out.Problem, err = s.readerImageProblem(ctx, principal, problem); err != nil {
+			return WorkloadImageImportsDTO{}, err
 		}
 		return out, nil
 	}
@@ -1030,20 +1051,56 @@ func (s *Service) WorkloadImageImports(ctx context.Context, principal auth.Token
 	out.BuiltAt, out.GitRevision = rt.manifest.BuiltAt, rt.manifest.GitRevision
 	now := s.clock().UTC()
 	for _, img := range rt.manifest.Images {
-		row := ReferenceImageImportDTO{Name: img.Name, Servers: []ReferenceImageServerImportDTO{}}
-		if code := referenceEntryCode(img); code != "" {
-			row.Error = code
-			out.Images = append(out.Images, row)
-			continue
-		}
-		row.Version, row.IndexDigest = referenceVersion(img.VersionLabel, img.IndexDigest), img.IndexDigest
-		for _, srv := range readable {
-			row.Servers = append(row.Servers, rt.serverImportLocked(img, row.Version, srv.ID, pkgs[srv.ID], now))
-		}
-		out.Images = append(out.Images, row)
+		out.Images = append(out.Images, rt.imageImportRowLocked(img, readable, pkgs, now))
 	}
 	slices.SortStableFunc(out.Images, func(a, b ReferenceImageImportDTO) int { return cmp.Compare(a.Name, b.Name) })
 	return out, nil
+}
+
+// readerImageProblem is the image storage problem a caller who may read no
+// image storage server sees: problem when the caller may read another
+// storage server, else none.
+func (s *Service) readerImageProblem(ctx context.Context, principal auth.Token, problem string) (string, error) {
+	if problem == "" {
+		return "", nil
+	}
+	reads, _, err := s.storageServerRights(ctx, principal)
+	if err != nil || !reads {
+		return "", err
+	}
+	return problem, nil
+}
+
+// readableImageServerPackages adds the packages of serverID to pkgs when the
+// caller may read its catalog (ok) and reports whether the caller may manage
+// it; a server that is gone is not readable.
+func (s *Service) readableImageServerPackages(ctx context.Context, principal auth.Token, serverID string, pkgs map[string][]routing.StoragePackage) (canManage, ok bool, err error) {
+	_, canManage, err = s.authorizeStorageCatalog(ctx, principal, serverID)
+	if errors.Is(err, ErrServerNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if pkgs[serverID], err = s.routes.StoragePackagesByServer(ctx, serverID); err != nil {
+		return false, false, err
+	}
+	return canManage, true, nil
+}
+
+// imageImportRowLocked is the row of img with its state on each readable
+// server, at now. Call with mu held.
+func (rt *referenceImportRuntime) imageImportRowLocked(img ReferenceImage, readable []routing.AIServer, pkgs map[string][]routing.StoragePackage, now time.Time) ReferenceImageImportDTO {
+	row := ReferenceImageImportDTO{Name: img.Name, Servers: []ReferenceImageServerImportDTO{}}
+	if code := referenceEntryCode(img); code != "" {
+		row.Error = code
+		return row
+	}
+	row.Version, row.IndexDigest = referenceVersion(img.VersionLabel, img.IndexDigest), img.IndexDigest
+	for _, srv := range readable {
+		row.Servers = append(row.Servers, rt.serverImportLocked(img, row.Version, srv.ID, pkgs[srv.ID], now))
+	}
+	return row
 }
 
 // serverImportLocked is the row of img (catalog version) on serverID, whose

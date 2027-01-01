@@ -1548,26 +1548,9 @@ func imageCopyResultMismatch(snap StorageJobSnapshot, files []AgentFileSpecDTO) 
 	if img == nil {
 		return "the job's image is unreadable"
 	}
-	want := make(map[string]StorageSnapshotFile, len(snap.Files))
-	for _, f := range snap.Files {
-		want[f.RelPath] = f
-	}
-	seen := make(map[string]struct{}, len(files))
-	for _, f := range files {
-		w, ok := want[f.RelPath]
-		if !ok {
-			return "the target reported a file the job does not have"
-		}
-		if _, dup := seen[f.RelPath]; dup {
-			return "the target reported a file twice"
-		}
-		seen[f.RelPath] = struct{}{}
-		if f.Size != w.Size {
-			return "the target reported a different file size"
-		}
-		if f.SHA256 != w.SHA256 {
-			return "the target reported a SHA-256 other than the manifest's"
-		}
+	seen, msg := reportedSnapshotFiles(snap, files)
+	if msg != "" {
+		return msg
 	}
 	head := map[string]struct{}{}
 	for _, rel := range []string{storageImageLayoutFile, storageImageIndexFile, imageBlobRel(img.IndexDigest), imageBlobRel(img.ManifestDigest), imageBlobRel(img.ConfigDigest)} {
@@ -1588,6 +1571,34 @@ func imageCopyResultMismatch(snap StorageJobSnapshot, files []AgentFileSpecDTO) 
 		return "the reported blobs are not the platform's layers"
 	}
 	return ""
+}
+
+// reportedSnapshotFiles checks that every reported file is a snapshot file
+// of equal size and SHA-256, reported once. It returns the set of reported
+// paths, or the mismatch message.
+func reportedSnapshotFiles(snap StorageJobSnapshot, files []AgentFileSpecDTO) (map[string]struct{}, string) {
+	want := make(map[string]StorageSnapshotFile, len(snap.Files))
+	for _, f := range snap.Files {
+		want[f.RelPath] = f
+	}
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		w, ok := want[f.RelPath]
+		if !ok {
+			return nil, "the target reported a file the job does not have"
+		}
+		if _, dup := seen[f.RelPath]; dup {
+			return nil, "the target reported a file twice"
+		}
+		seen[f.RelPath] = struct{}{}
+		if f.Size != w.Size {
+			return nil, "the target reported a different file size"
+		}
+		if f.SHA256 != w.SHA256 {
+			return nil, "the target reported a SHA-256 other than the manifest's"
+		}
+	}
+	return seen, ""
 }
 
 // copyWantedFile is the size and SHA-256 a copied file must have.

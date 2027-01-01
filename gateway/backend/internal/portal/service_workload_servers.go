@@ -159,10 +159,19 @@ func parseWorkloadImages(raw json.RawMessage) *WorkloadImageReport {
 	var entries, verdicts []json.RawMessage
 	_ = json.Unmarshal(w.Entries, &entries)   // wrong-typed: no entries
 	_ = json.Unmarshal(w.Verdicts, &verdicts) // wrong-typed: no verdicts
+	out.Entries = parseWorkloadImageEntries(entries)
+	out.Verdicts = parseWorkloadImageVerdicts(verdicts)
+	return out
+}
+
+// parseWorkloadImageEntries reads the entries of an image status (see
+// parseWorkloadImages), dropping the ones that do not parse alone.
+func parseWorkloadImageEntries(entries []json.RawMessage) []WorkloadImageEntry {
+	out := []WorkloadImageEntry{}
 	seen := map[string]bool{}
 	for _, item := range entries {
 		var e workloadImageEntryWire
-		if len(out.Entries) >= maxWorkloadImageEntries || json.Unmarshal(item, &e) != nil || seen[e.Image] ||
+		if len(out) >= maxWorkloadImageEntries || json.Unmarshal(item, &e) != nil || seen[e.Image] ||
 			!slices.Contains(workloadImageStates, e.State) {
 			continue
 		}
@@ -173,17 +182,25 @@ func parseWorkloadImages(raw json.RawMessage) *WorkloadImageReport {
 		if !workloadImageCodePattern.MatchString(e.Code) {
 			e.Code = ""
 		}
-		out.Entries = append(out.Entries, WorkloadImageEntry(e))
+		out = append(out, WorkloadImageEntry(e))
 	}
+	return out
+}
+
+// parseWorkloadImageVerdicts reads the allowlist verdicts of an image
+// status (see parseWorkloadImages), dropping the ones that do not parse,
+// repeat or are beyond the bound alone.
+func parseWorkloadImageVerdicts(verdicts []json.RawMessage) map[string]bool {
+	out := map[string]bool{}
 	for _, item := range verdicts {
 		var v workloadImageVerdictWire
-		if len(out.Verdicts) >= maxWorkloadImageEntries || json.Unmarshal(item, &v) != nil || !routing.ValidImageName(v.Name) {
+		if len(out) >= maxWorkloadImageEntries || json.Unmarshal(item, &v) != nil || !routing.ValidImageName(v.Name) {
 			continue
 		}
-		if _, dup := out.Verdicts[v.Name]; dup {
+		if _, dup := out[v.Name]; dup {
 			continue
 		}
-		out.Verdicts[v.Name] = v.Allowed
+		out[v.Name] = v.Allowed
 	}
 	return out
 }
