@@ -70,11 +70,8 @@ export function serverLabel(t: Translation, row: ServerLabelRow): ServerLabel {
   const name = row.account_name?.trim();
   const deleted = row.account_deleted === true;
   const shortId = shortAccountId(row.account_id);
-  const text = name
-    ? `${vendorText} · ${name}`
-    : shortId
-      ? `${vendorText} · ${shortId}`
-      : vendorText;
+  const suffix = name || shortId;
+  const text = suffix ? `${vendorText} · ${suffix}` : vendorText;
   const idTitle = !name && shortId ? row.account_id : undefined;
 
   if (!deleted) return idTitle ? { text, title: idTitle } : { text };
