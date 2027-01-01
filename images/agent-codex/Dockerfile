@@ -7,10 +7,15 @@
 # images/agent-codex/. Build it with:
 #   docker build -f images/agent-codex/Dockerfile -t op-agent-codex:dev .
 #
+# The block between the BEGIN and END markers is byte-identical to the same block in
+# gateway/deploy/Dockerfile.agent-builder, which builds this rootfs for the reference image
+# (images/agent-codex/dockerfile_sync_test.sh checks it). Change both together.
+#
 # Go 1.26, pinned by digest (the multi-arch index digest, resolved from the Docker Hub
 # registry API on 2026-12-31). The Go stage runs on the build platform and cross-compiles,
 # so a build for another architecture needs no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS setup-build
+# BEGIN agent-codex stages
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS agent-codex-setup-build
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -23,11 +28,14 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -o /out/op-codex-setup ./cmd/op-codex-setup
 
 # Node 24.24.0 slim, pinned by digest (resolved from the Docker Hub registry API).
-FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex
 
 # The exact codex-acp version Task 13 verified CODEX_CONFIG handling against.
 ARG CODEX_ACP_VERSION=2.16.1
 ARG TARGETARCH
+# The Docker-built image carries the same version label as the packed descriptor
+# (images/agent-codex/image.json).
+LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -50,9 +58,10 @@ ENV CODEX_PATH=/usr/local/bin/codex-vendored
 # The base image ships a non-root "node" user (uid 1000); the workspace belongs to it.
 RUN mkdir -p /workspace && chown node:node /workspace
 
-COPY --from=setup-build /out/op-codex-setup /usr/local/bin/op-codex-setup
+COPY --from=agent-codex-setup-build /out/op-codex-setup /usr/local/bin/op-codex-setup
 COPY --chmod=0755 images/agent-codex/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 USER node
 WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# END agent-codex stages

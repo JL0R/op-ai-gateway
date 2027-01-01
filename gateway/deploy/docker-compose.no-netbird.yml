@@ -58,6 +58,10 @@ services:
   # time (the VSIX is packaged in a Node stage), so a new agent, gateway-connect or
   # extension needs an image rebuild, not only BUILD_AGENTS=true:
   # `docker compose build agent-builder && BUILD_AGENTS=true docker compose up -d`.
+  # The same image also holds the root filesystems of the reference workload images
+  # (images/agent-codex), packed at container start into images/ on the volume with a
+  # manifest.json; the update flow is the same command. A second architecture is built
+  # with AGENT_IMAGE_OTHER_ARCH=amd64|arm64 at image build (it needs QEMU binfmt on the host).
   agent-builder:
     build:
       context: ../..

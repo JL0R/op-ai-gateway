@@ -46,5 +46,54 @@ check "$(ls -l "$out3/vscode/manifest.json" | awk '{print $1}' | cut -c8)" "r" "
 check "$(ls -l "$out3/vscode/op-ai-gateway.vsix" | awk '{print $1}' | cut -c8)" "r" "VSIX is world-readable"
 check "$(ls -A "$out3/vscode" | wc -l | tr -d ' ')" "2" "no temp files left in vscode/"
 
+# Case iv: reference images. A fake rootfs under IMAGE_ROOTFS_DIR is packed with
+# op-image-pack into images/agent-codex/ and listed in images/manifest.json.
+descs="$(mktemp -d)"; mkdir -p "$descs/agent-codex"
+cp "$repo_root/images/agent-codex/image.json" "$descs/agent-codex/image.json"
+run_images() { # <out> <rootfs dir> <meta dir>
+  BUILD_AGENTS=true AGENT_TARGETS="linux/amd64" AGENT_BUILT_AT="2026-12-31T00:00:00Z" \
+    AGENT_OUT_DIR="$1" AGENT_SRC_DIR="$repo_root/server-agent" CONNECT_SRC_DIR="$repo_root/gateway-connect" \
+    VSIX_DIR="$1/no-such-vsix-dir" IMAGE_ROOTFS_DIR="$2" IMAGE_META_DIR="$3" IMAGE_DESCRIPTOR_DIR="$descs" \
+    sh "$script" >/dev/null 2>&1
+}
+out4="$(mktemp -d)"; rootfs4="$(mktemp -d)"; meta4="$(mktemp -d)"
+mkdir -p "$rootfs4/agent-codex/amd64/usr/local/bin"
+mkdir -p "$rootfs4/agent-codex/none"
+printf 'hello' > "$rootfs4/agent-codex/amd64/usr/local/bin/tool"
+printf 'abc123\n' > "$meta4/git_revision"
+run_images "$out4" "$rootfs4" "$meta4"
+check "$(grep -c '"name":"agent-codex"' "$out4/images/manifest.json")" "1" "images: a fake rootfs gives images/manifest.json with agent-codex"
+check "$(grep -Ec '"index_digest":"sha256:[0-9a-f]{64}"' "$out4/images/manifest.json")" "1" "images: the manifest entry has an index_digest"
+check "$(grep -c '"git_revision":"abc123"' "$out4/images/manifest.json")" "1" "images: the git revision reaches the manifest"
+check "$(grep -c '"built_at":"2026-12-31T00:00:00Z"' "$out4/images/manifest.json")" "1" "images: built_at reaches the manifest"
+check "$([ -f "$out4/images/agent-codex/index.json" ] && echo yes || echo no)" "yes" "images: the OCI layout is written"
+check "$(ls -A "$out4/images" | sort | tr '\n' ' ')" "agent-codex manifest.json " "images: no entry or temp files left behind"
+check "$([ -f "$out4/server-agent-linux-amd64" ] && echo yes || echo no)" "yes" "images: the agents are built too"
+# A second run over the same output replaces the layout instead of failing on it.
+run_images "$out4" "$rootfs4" "$meta4"
+check "$(grep -Ec '"index_digest":"sha256:[0-9a-f]{64}"' "$out4/images/manifest.json")" "1" "images: a rebuild over an existing layout succeeds"
+
+# An unreadable rootfs gives an error entry; the script goes on and builds the agents.
+out5="$(mktemp -d)"; rootfs5="$(mktemp -d)"
+mkdir -p "$rootfs5/agent-codex/amd64"
+printf 'secret' > "$rootfs5/agent-codex/amd64/file"
+chmod 000 "$rootfs5/agent-codex/amd64/file"
+if [ "$(id -u)" = "0" ]; then
+  echo "skip: images: an unreadable rootfs (running as root, chmod does not bite)"
+else
+  run_images "$out5" "$rootfs5" "$meta4"
+  check "$(grep -Ec '"name":"agent-codex".*"error":"[a-z_.]+"' "$out5/images/manifest.json")" "1" "images: an unreadable rootfs gives an error entry"
+  check "$(grep -c 'index_digest' "$out5/images/manifest.json")" "0" "images: the error entry has no index_digest"
+  check "$([ -f "$out5/server-agent-linux-amd64" ] && echo yes || echo no)" "yes" "images: an unreadable rootfs still builds the agents"
+  chmod 644 "$rootfs5/agent-codex/amd64/file"
+fi
+
+# No rootfs: no images manifest.
+out6="$(mktemp -d)"
+run_images "$out6" "$out6/no-such-rootfs" "$meta4"
+check "$([ -e "$out6/images/manifest.json" ] && echo yes || echo no)" "no" "images: no rootfs writes no images manifest"
+check "$([ -f "$out6/server-agent-linux-amd64" ] && echo yes || echo no)" "yes" "images: no rootfs still builds the agents"
+
+rm -rf "$out4" "$out5" "$out6" "$rootfs4" "$rootfs5" "$meta4" "$descs"
 rm -rf "$out1" "$out2" "$out3" "$vsix3"
 [ "$fail" = "0" ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

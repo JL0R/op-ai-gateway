@@ -16,6 +16,9 @@
 # The OP AI Gateway VS Code extension (vscode-extension/) is packaged to a VSIX in a
 # node stage at IMAGE build time (npm dependencies and vsce baked in, so the container
 # start stays offline); build-agents.sh publishes it into /agents/vscode at run time.
+# The other architecture of the reference images; "none" builds only the builder's own.
+ARG AGENT_IMAGE_OTHER_ARCH=none
+
 FROM node:26 AS vsix
 WORKDIR /ext
 COPY vscode-extension/package.json vscode-extension/package-lock.json ./
@@ -40,7 +43,148 @@ COPY server-agent/guest/ /guest-src/
 RUN sh /guest-src/fetch.sh amd64 /guest-inputs/amd64 \
  && sh /guest-src/fetch.sh arm64 /guest-inputs/arm64
 
+# Reference workload images (images/agent-codex). The agent-codex stages below are the
+# same block as in images/agent-codex/Dockerfile (dockerfile_sync_test.sh checks that);
+# the final stage takes their root filesystems, and build-agents.sh packs them at
+# container start with op-image-pack into /agents/images.
+# BEGIN agent-codex stages
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS agent-codex-setup-build
+
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /src/gateway-connect
+COPY gateway-connect/go.mod gateway-connect/go.sum ./
+RUN go mod download
+COPY gateway-connect/ ./
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -o /out/op-codex-setup ./cmd/op-codex-setup
+
+# Node 24.24.0 slim, pinned by digest (resolved from the Docker Hub registry API).
+FROM node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex
+
+# The exact codex-acp version Task 13 verified CODEX_CONFIG handling against.
+ARG CODEX_ACP_VERSION=2.16.1
+ARG TARGETARCH
+# The Docker-built image carries the same version label as the packed descriptor
+# (images/agent-codex/image.json).
+LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --omit=dev "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+    && npm cache clean --force
+
+# The Codex binary codex-acp vendors for this architecture, under a stable path that
+# CODEX_PATH can name (ENV cannot branch on TARGETARCH). The build fails if it is missing.
+RUN case "$TARGETARCH" in \
+      amd64) pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl ;; \
+      arm64) pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
+    && test -x "$codex" \
+    && ln -s "$codex" /usr/local/bin/codex-vendored
+ENV CODEX_PATH=/usr/local/bin/codex-vendored
+
+# The base image ships a non-root "node" user (uid 1000); the workspace belongs to it.
+RUN mkdir -p /workspace && chown node:node /workspace
+
+COPY --from=agent-codex-setup-build /out/op-codex-setup /usr/local/bin/op-codex-setup
+COPY --chmod=0755 images/agent-codex/entrypoint.sh /usr/local/bin/entrypoint.sh
+
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+# END agent-codex stages
+
+# The other architecture, built by emulation (the host needs QEMU binfmt for it, for
+# example `docker run --privileged --rm tonistiigi/binfmt --install all`):
+#   AGENT_IMAGE_OTHER_ARCH=arm64 docker compose build agent-builder
+# With "none" (the default) nothing is built or copied. These stages repeat the
+# agent-codex steps with a fixed --platform, because a stage cannot be rebased onto
+# another platform; keep them in step with the block above.
+FROM scratch AS agent-codex-other-none
+
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS agent-codex-setup-build-other-amd64
+WORKDIR /src/gateway-connect
+COPY gateway-connect/go.mod gateway-connect/go.sum ./
+RUN go mod download
+COPY gateway-connect/ ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -o /out/op-codex-setup ./cmd/op-codex-setup
+
+FROM --platform=linux/amd64 node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex-other-amd64
+ARG CODEX_ACP_VERSION=2.16.1
+ARG TARGETARCH
+LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --omit=dev "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+    && npm cache clean --force
+RUN case "$TARGETARCH" in \
+      amd64) pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl ;; \
+      arm64) pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
+    && test -x "$codex" \
+    && ln -s "$codex" /usr/local/bin/codex-vendored
+ENV CODEX_PATH=/usr/local/bin/codex-vendored
+RUN mkdir -p /workspace && chown node:node /workspace
+COPY --from=agent-codex-setup-build-other-amd64 /out/op-codex-setup /usr/local/bin/op-codex-setup
+COPY --chmod=0755 images/agent-codex/entrypoint.sh /usr/local/bin/entrypoint.sh
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS agent-codex-setup-build-other-arm64
+WORKDIR /src/gateway-connect
+COPY gateway-connect/go.mod gateway-connect/go.sum ./
+RUN go mod download
+COPY gateway-connect/ ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+    go build -trimpath -o /out/op-codex-setup ./cmd/op-codex-setup
+
+FROM --platform=linux/arm64 node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex-other-arm64
+ARG CODEX_ACP_VERSION=2.16.1
+ARG TARGETARCH
+LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --omit=dev "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+    && npm cache clean --force
+RUN case "$TARGETARCH" in \
+      amd64) pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl ;; \
+      arm64) pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
+    && test -x "$codex" \
+    && ln -s "$codex" /usr/local/bin/codex-vendored
+ENV CODEX_PATH=/usr/local/bin/codex-vendored
+RUN mkdir -p /workspace && chown node:node /workspace
+COPY --from=agent-codex-setup-build-other-arm64 /out/op-codex-setup /usr/local/bin/op-codex-setup
+COPY --chmod=0755 images/agent-codex/entrypoint.sh /usr/local/bin/entrypoint.sh
+USER node
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+FROM agent-codex-other-${AGENT_IMAGE_OTHER_ARCH} AS agent-codex-other
+
+# The git revision of the build, for the images manifest. Empty when it cannot be
+# determined (for example a worktree, whose .git is a file). It is read from the build
+# context and never enters an image.
+FROM golang:1.26.5 AS gitrev
+RUN mkdir /image-meta
+RUN --mount=type=bind,source=.git,target=/git git --git-dir=/git rev-parse HEAD > /image-meta/git_revision || true
+
 FROM golang:1.26.5
+ARG TARGETARCH
+ARG AGENT_IMAGE_OTHER_ARCH
 WORKDIR /src
 # Dependency layer cached separately from the source. NOTE: no BuildKit cache
 # mount here — a cache mount is ephemeral and NOT baked into the image, which would
@@ -58,7 +202,13 @@ RUN go mod download
 COPY gateway-connect/ ./
 COPY --from=vsix /vsix/ /vsix/
 COPY --from=guest /guest-inputs/ /guest-inputs/
+# The reference images' root filesystems (COPY keeps ownership, modes and links) and the
+# image descriptors; build-agents.sh packs them. Nothing of the images is built at run time.
+COPY --from=agent-codex / /image-rootfs/agent-codex/${TARGETARCH}/
+COPY --from=agent-codex-other / /image-rootfs/agent-codex/${AGENT_IMAGE_OTHER_ARCH}/
+COPY --from=gitrev /image-meta/ /image-meta/
+COPY images/agent-codex/image.json /image-descriptors/agent-codex/image.json
 COPY gateway/deploy/build-agents.sh /usr/local/bin/build-agents.sh
 RUN chmod +x /usr/local/bin/build-agents.sh
-ENV AGENT_SRC_DIR=/src CONNECT_SRC_DIR=/src-connect AGENT_OUT_DIR=/agents VSIX_DIR=/vsix GUEST_INPUTS_DIR=/guest-inputs
+ENV AGENT_SRC_DIR=/src CONNECT_SRC_DIR=/src-connect AGENT_OUT_DIR=/agents VSIX_DIR=/vsix GUEST_INPUTS_DIR=/guest-inputs IMAGE_ROOTFS_DIR=/image-rootfs IMAGE_META_DIR=/image-meta IMAGE_DESCRIPTOR_DIR=/image-descriptors
 ENTRYPOINT ["/usr/local/bin/build-agents.sh"]

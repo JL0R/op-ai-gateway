@@ -5,7 +5,9 @@
 # Cross-compile the server-agent for all supported targets into $AGENT_OUT_DIR and
 # write manifest.json; do the same for gateway-connect (the second Go module) into
 # $AGENT_OUT_DIR/connect. Before the agents it builds the VM guest bundle into
-# $AGENT_OUT_DIR/guest and compiles its hashes into the Linux agents (build_guest).
+# $AGENT_OUT_DIR/guest and compiles its hashes into the Linux agents (build_guest), and
+# packs the reference workload images from their root filesystems into
+# $AGENT_OUT_DIR/images (build_images, with op-image-pack).
 # Gated by BUILD_AGENTS: unless true/1/yes this is a no-op
 # (exit 0) so a deploy that does not need a rebuild stays fast and keeps the
 # existing volume contents.
@@ -21,6 +23,13 @@ VSIX_DIR="${VSIX_DIR:-/vsix}"
 # mke2fs,SOURCES}), fetched and verified at IMAGE build time by the Dockerfile's guest
 # stage (server-agent/guest/fetch.sh). Unset or absent: no bundle is built.
 GUEST_INPUTS_DIR="${GUEST_INPUTS_DIR:-}"
+# The reference workload images' inputs, baked in at IMAGE build time by the Dockerfile:
+# <IMAGE_ROOTFS_DIR>/<image>/<goarch>/ (a root filesystem per architecture),
+# <IMAGE_DESCRIPTOR_DIR>/<image>/image.json and <IMAGE_META_DIR>/git_revision (may be
+# absent or empty). No rootfs: no images are packed.
+IMAGE_ROOTFS_DIR="${IMAGE_ROOTFS_DIR:-/image-rootfs}"
+IMAGE_DESCRIPTOR_DIR="${IMAGE_DESCRIPTOR_DIR:-/image-descriptors}"
+IMAGE_META_DIR="${IMAGE_META_DIR:-/image-meta}"
 TARGETS="${AGENT_TARGETS:-linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64}"
 
 case "${BUILD_AGENTS:-false}" in
@@ -138,7 +147,69 @@ build_guest() {
   echo "build-agents: [guest] wrote $out/manifest.json (version=$version)"
 }
 
+# build_images packs every reference image that has a root filesystem under
+# $IMAGE_ROOTFS_DIR/<image>/<goarch>/ into the OCI layout $OUT/images/<image>/ and lists
+# them in $OUT/images/manifest.json (op-image-pack). A pack that fails leaves an error entry
+# in the manifest and the script goes on, so the agent binaries are still built. Without
+# any rootfs no manifest is written (and an earlier one is removed).
+build_images() {
+  out="$OUT/images"
+  rm -f "$out/manifest.json"
+  found=""
+  for imgdir in "$IMAGE_ROOTFS_DIR"/*/; do
+    [ -d "$imgdir" ] || continue
+    name="$(basename "$imgdir")"
+    rootfs_args=""
+    for archdir in "${imgdir}"*/; do
+      [ -d "$archdir" ] || continue
+      arch="$(basename "$archdir")"
+      case "$arch" in
+        amd64|arm64) ;;
+        *) continue ;;
+      esac
+      # An empty directory is a placeholder (no other architecture was built).
+      [ -n "$(ls -A "$archdir")" ] || continue
+      rootfs_args="$rootfs_args -rootfs linux/$arch=${archdir%/}"
+    done
+    [ -n "$rootfs_args" ] || continue
+    if [ ! -f "$IMAGE_DESCRIPTOR_DIR/$name/image.json" ]; then
+      echo "build-agents: [images] no descriptor for $name in $IMAGE_DESCRIPTOR_DIR — skipping it"
+      continue
+    fi
+    if [ -z "$found" ]; then
+      mkdir -p "$out"
+      chmod 0755 "$out"
+      entries="$(mktemp -d)"
+      # A failed build (set -e) must not leave the entries dir behind.
+      trap 'rm -rf "$entries"' EXIT
+      found=1
+    fi
+    echo "build-agents: [images] packing $name"
+    # The layout dir must be absent or empty: replace an earlier run's.
+    rm -rf "$out/$name"
+    cd "$SRC"
+    # shellcheck disable=SC2086 # rootfs_args is a word list on purpose
+    go run ./cmd/op-image-pack pack -descriptor "$IMAGE_DESCRIPTOR_DIR/$name/image.json" \
+      $rootfs_args -out "$out/$name" -entry "$entries/$name.json"
+  done
+  if [ -z "$found" ]; then
+    echo "build-agents: [images] no image root filesystem in $IMAGE_ROOTFS_DIR — no images manifest"
+    return 0
+  fi
+  revision=""
+  if [ -f "$IMAGE_META_DIR/git_revision" ]; then
+    revision="$(tr -d ' \r\n' < "$IMAGE_META_DIR/git_revision")"
+  fi
+  cd "$SRC"
+  go run ./cmd/op-image-pack manifest -entries "$entries" -built-at "$BUILT_AT" \
+    -git-revision "$revision" -out "$out/manifest.json"
+  rm -rf "$entries"
+  trap - EXIT
+  echo "build-agents: [images] wrote $out/manifest.json"
+}
+
 build_guest
+build_images
 build_set agent "$SRC" "$OUT" server-agent internal/agent/agent.go agent_version
 build_set connect "$CONNECT_SRC" "$OUT/connect" gateway-connect internal/version/version.go version
 
