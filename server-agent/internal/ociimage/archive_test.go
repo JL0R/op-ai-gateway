@@ -187,6 +187,9 @@ func TestReadArchiveRefusals(t *testing.T) {
 		{"unknown layer media type", ocitest.Tar(t, amd.WithManifest(0, func(m map[string]any) {
 			m["layers"].([]any)[0].(map[string]any)["mediaType"] = "application/x-evil"
 		}).BuildxEntries()...), DefaultLimits, CodeMediaType},
+		{"zstd layer", ocitest.Tar(t, amd.WithManifest(0, func(m map[string]any) {
+			m["layers"].([]any)[0].(map[string]any)["mediaType"] = "application/vnd.oci.image.layer.v1.tar+zstd"
+		}).BuildxEntries()...), DefaultLimits, CodeMediaType},
 		{"only windows", ocitest.Image(t, "windows/amd64").BuildxTar(), DefaultLimits, CodeNoPlatform},
 		{"duplicate platform", ocitest.Image(t, "linux/amd64", "linux/amd64").BuildxTar(), DefaultLimits, CodePlatformDuplicate},
 		{"too many blobs", whole, manyBlobs, CodeTooManyBlobs},

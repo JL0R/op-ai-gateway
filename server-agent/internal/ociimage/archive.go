@@ -21,8 +21,12 @@ const (
 	attestationManifest     = "attestation-manifest"
 )
 
+// layerTypes are the layer media types an image may carry. zstd is left out on
+// purpose: Docker's classic image store (and any daemon before 25) cannot load
+// a zstd layer, so the copy to such a host would fail late and opaquely; an
+// image with one is refused at ingest with image.media_type instead.
 var layerTypes = []string{
-	ocipull.MediaTypeOCILayer, ocipull.MediaTypeOCILayerGzip, ocipull.MediaTypeOCILayerZstd, ocipull.MediaTypeDockerLayerGzip,
+	ocipull.MediaTypeOCILayer, ocipull.MediaTypeOCILayerGzip, ocipull.MediaTypeDockerLayerGzip,
 }
 
 func fail(code string) error { return &ImageError{Code: code} }
