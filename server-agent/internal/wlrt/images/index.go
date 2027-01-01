@@ -62,7 +62,7 @@ func loadIndex(path string, now func() time.Time) map[string]*Entry {
 		// Only once the original is safe aside: a write over it would lose
 		// what the malformed entries held.
 		if err := writeIndex(path, out); err != nil {
-			slog.Warn("images: the image index could not be written")
+			logImageStep(slog.LevelWarn, "index write failed", imageLogFields{})
 		}
 	}
 	return out
@@ -73,11 +73,10 @@ func loadIndex(path string, now func() time.Time) map[string]*Entry {
 func setAside(path string, now func() time.Time, class string) bool {
 	aside := path + ".corrupt-" + strconv.FormatInt(now().Unix(), 10)
 	if err := os.Rename(path, aside); err != nil {
-		slog.Warn("images: the image index is unusable and could not be moved aside; starting without it", "err_class", class)
+		logImageStep(slog.LevelWarn, "index unusable, not moved aside", imageLogFields{Code: "index:" + class})
 		return false
 	}
-	slog.Warn("images: the image index is unusable; moved it aside to <index>.corrupt-<time> and starting without it",
-		"err_class", class, "suffix", filepath.Ext(aside))
+	logImageStep(slog.LevelWarn, "index unusable, moved aside", imageLogFields{Code: "index:" + class})
 	return true
 }
 

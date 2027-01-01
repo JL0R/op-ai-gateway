@@ -334,12 +334,12 @@ func (s *Store) adopt(ref, jobID string) {
 func (s *Store) open(ctx context.Context, r Request) (*os.Root, string, ociimage.PlatformImage, error) {
 	rel, err := filepath.Rel(s.opts.Dir, r.Path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		slog.Warn("images: the staged layout lies outside the images root", "job", r.JobID)
+		logImageStep(slog.LevelWarn, "staged layout rejected", imageLogFields{Image: r.Name, Version: r.Version, Job: r.JobID, Code: CodeImportFailed})
 		return nil, "", ociimage.PlatformImage{}, &Error{Code: CodeImportFailed}
 	}
 	root, err := os.OpenRoot(s.opts.Dir)
 	if err != nil {
-		slog.Warn("images: the images root cannot be opened", "job", r.JobID)
+		logImageStep(slog.LevelWarn, "images root unavailable", imageLogFields{Image: r.Name, Version: r.Version, Job: r.JobID, Code: CodeImportFailed})
 		return nil, "", ociimage.PlatformImage{}, &Error{Code: CodeImportFailed}
 	}
 	pi, err := ociimage.OpenPlatform(ctx, root, rel, r.Image.Platform, ociimage.DefaultLimits)
@@ -421,13 +421,13 @@ func (s *Store) LocalImage(ctx context.Context, ref string) (ocipull.Image, map[
 		if se, ok := errors.AsType[*Error](err); ok {
 			code = se.Code
 		}
-		slog.Warn("images: a delivered image is unavailable to the VM", "image", e.Name, "version", e.Version, "code", code)
+		logImageStep(slog.LevelWarn, "unavailable to the VM", imageLogFields{Image: e.Name, Version: e.Version, Code: code})
 		return ocipull.Image{}, nil, false
 	}
 	defer root.Close()
 	img, layers, err := localImage(root, s.opts.Dir, rel, indexDigest, pi)
 	if err != nil {
-		slog.Warn("images: a delivered image is unavailable to the VM", "image", e.Name, "version", e.Version, "code", CodeImportFailed)
+		logImageStep(slog.LevelWarn, "unavailable to the VM", imageLogFields{Image: e.Name, Version: e.Version, Code: CodeImportFailed})
 		return ocipull.Image{}, nil, false
 	}
 	return img, layers, true
@@ -504,7 +504,7 @@ func (s *Store) finish(ctx context.Context, e *Entry, loaded *DockerEntry) error
 			delete(s.entries, e.Ref)
 		}
 		s.mu.Unlock()
-		slog.Warn("images: the image index could not be written", "job", e.jobs())
+		logImageStep(slog.LevelWarn, "index write failed", imageLogFields{Image: e.Name, Version: e.Version, Job: e.jobs(), Code: CodeImportFailed})
 		return s.fail(ctx, e, loaded, &Error{Code: CodeImportFailed})
 	}
 	delete(s.inflight, e.Ref)
@@ -615,7 +615,7 @@ func (s *Store) release(ref string) {
 // next change writes it again.
 func (s *Store) persistLocked() {
 	if err := writeIndex(s.opts.IndexPath, s.entries); err != nil {
-		slog.Warn("images: the image index could not be written")
+		logImageStep(slog.LevelWarn, "index write failed", imageLogFields{})
 	}
 }
 
@@ -642,7 +642,7 @@ func (s *Store) logEntry(e *Entry, state, code string) {
 	if state == StateFailed || state == StateMissing || state == "kept" {
 		level = slog.LevelWarn
 	}
-	slog.Log(context.Background(), level, "images: image state", "image", e.Name, "version", e.Version, "job", e.jobs(), "state", state, "code", code)
+	logImageStep(level, "state", imageLogFields{Image: e.Name, Version: e.Version, Job: e.jobs(), State: state, Code: code})
 }
 
 func (s *Store) logState(r Request, state, code string) {

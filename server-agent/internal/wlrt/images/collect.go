@@ -119,7 +119,7 @@ func (s *Store) logKept(e *Entry, step, code string) {
 	if repeat {
 		level = slog.LevelDebug
 	}
-	slog.Log(context.Background(), level, "images: image state", "image", e.Name, "version", e.Version, "job", e.jobs(), "state", "kept", "code", code)
+	logImageStep(level, "state", imageLogFields{Image: e.Name, Version: e.Version, Job: e.jobs(), State: "kept", Code: code})
 }
 
 // clearKept forgets what logKept logged for ref at step.

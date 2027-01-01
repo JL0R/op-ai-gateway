@@ -137,7 +137,7 @@ func (s *Store) cleanupTag(ctx context.Context, d DockerEntry) {
 	}
 	d.ImageID = got.ID
 	if err := s.dropDocker(cctx, "", d); err != nil {
-		slog.Warn("images: a tag a failed load left could not be removed", "reason", docker.ReasonOf(err))
+		logImageStep(slog.LevelWarn, "stale tag not removed", imageLogFields{Code: "docker:" + docker.ReasonOf(err)})
 	}
 }
 
@@ -156,6 +156,6 @@ func (s *Store) dockerErr(ctx, lctx context.Context, err error, step string) err
 	if reason == "" {
 		reason = "archive"
 	}
-	slog.Warn("images: the Docker import failed", "step", step, "reason", reason)
+	logImageStep(slog.LevelWarn, "docker "+step+" failed", imageLogFields{Code: "docker:" + reason})
 	return &Error{Code: CodeImportFailed}
 }
