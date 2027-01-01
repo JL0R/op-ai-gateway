@@ -54,9 +54,11 @@ const maxImageSwitchDefinitions = 64
 // ImageSwitchRequest switches 1 to 64 definitions to version ToVersion of
 // the image Name; an empty ToVersion means the latest. ImageAutoUpdate, when
 // set, also sets the auto-update of every definition the apply does not
-// refuse, together with its switch (one already on the target included), so
-// a move onto the catalog can put a definition on the automatic chain in one
-// step; nil keeps each definition's setting. The preview ignores it.
+// refuse, together with its switch, so a move onto the catalog can put a
+// definition on the automatic chain in one step; nil keeps each
+// definition's setting. For a definition already on the target the request
+// only sets the flag (the catalog's auto-update toggle): it ends no open
+// switch and no refusal applies. The preview ignores it.
 type ImageSwitchRequest struct {
 	DefinitionIDs   []string `json:"definition_ids"`
 	Name            string   `json:"name"`
@@ -429,7 +431,9 @@ func (s *Service) PreviewWorkloadImageSwitch(ctx context.Context, principal auth
 // Under imageSwitchMu each definition is read again: one that is gone or
 // moved to another server since the preview is left out. The definition's
 // open switches are superseded first, so the caller's latest choice wins,
-// and one already on the target gets nothing more. Any other gets a switch
+// and one already on the target gets nothing more (endOpenImageSwitchesOffTarget:
+// a switch whose image is written is kept, and a request with
+// ImageAutoUpdate set ends none). Any other gets a switch
 // initiated by the caller, manual, or move when the catalog does not know
 // its image. A target ready on the server is applied at once; any other
 // switch is queued, and its copy starts (as the image-rollout system, reason
@@ -448,7 +452,11 @@ func (s *Service) ApplyWorkloadImageSwitch(ctx context.Context, principal auth.T
 		defer s.imageSwitchMu.Unlock()
 		var out []routing.WorkloadImageSwitch
 		for _, row := range plan.rows {
-			if row.preview.Refusal != "" {
+			// A definition already on the target changes nothing on its
+			// server when the request sets the flag: a refusal of the
+			// target does not hold back the auto-update toggle.
+			flagOnly := plan.autoUpdate != nil && row.c.Image == plan.target.ref
+			if row.preview.Refusal != "" && !flagOnly {
 				continue
 			}
 			sw, ok, err := s.switchImageRowLocked(ctx, principal, plan, row, now)
@@ -500,11 +508,11 @@ func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token
 			return routing.WorkloadImageSwitch{}, false, err
 		}
 	}
+	if c.Image == plan.target.ref {
+		return routing.WorkloadImageSwitch{}, false, s.endOpenImageSwitchesOffTarget(ctx, c, plan.autoUpdate != nil, now)
+	}
 	if err := s.endOpenImageSwitches(ctx, c.ID, "", routing.WorkloadImageSwitchSuperseded, now); err != nil {
 		return routing.WorkloadImageSwitch{}, false, err
-	}
-	if c.Image == plan.target.ref {
-		return routing.WorkloadImageSwitch{}, false, nil
 	}
 	sw = routing.WorkloadImageSwitch{
 		ID: "wis_" + compactRandomHex(16), ContainerID: c.ID, ServerID: c.ServerID, ImageName: plan.target.name,
@@ -523,6 +531,37 @@ func (s *Service) switchImageRowLocked(ctx context.Context, principal auth.Token
 		return applied, true, nil
 	}
 	return sw, true, nil
+}
+
+// endOpenImageSwitchesOffTarget is switchImageRowLocked for a definition c
+// that already runs the request's target; the caller holds imageSwitchMu.
+// A request that sets the auto-update (flagOnly: the catalog's toggle sends
+// the definition's current version) changes only the flag and ends no
+// switch. Any other request is the caller choosing the running version
+// again: it supersedes the open switches heading elsewhere, but never one
+// whose image is already written (a generic or MCP switch waiting for idle
+// with c.Image as its target), whose end would drop apply when_idle and
+// restart the container at once.
+func (s *Service) endOpenImageSwitchesOffTarget(ctx context.Context, c routing.WorkloadContainer, flagOnly bool, now time.Time) error {
+	if flagOnly {
+		return nil
+	}
+	list, err := s.routes.WorkloadImageSwitchesByContainer(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	for _, sw := range list {
+		if sw.State != routing.WorkloadImageSwitchQueued && sw.State != routing.WorkloadImageSwitchWaitingIdle {
+			continue
+		}
+		if sw.ToImage == c.Image {
+			continue
+		}
+		if _, _, err := s.endImageSwitch(ctx, sw, routing.WorkloadImageSwitchSuperseded, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // errImageSwitchStale is a switch whose definition changed since it was

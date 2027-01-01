@@ -1201,3 +1201,58 @@ func TestImageSwitchSetsAutoUpdate(t *testing.T) {
 		t.Fatalf("without the field: %+v", c)
 	}
 }
+
+// TestImageSwitchAutoUpdateToggleKeepsOpenSwitches: a request to the
+// version a definition runs with image_auto_update set (the catalog's
+// toggle) changes only the flag: a generic switch waiting for idle with its
+// image written and a queued manual switch elsewhere stay open, and a
+// refusal of the target on the server does not hold the flag back. Without
+// the flag, choosing the running version again still supersedes a switch
+// heading elsewhere but keeps the written one (fix wave re-review N1).
+func TestImageSwitchAutoUpdateToggleKeepsOpenSwitches(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.readyOn(t, x.wl1.ID, "9")
+	x.definition(t, "wlc_idle", x.wl1.ID, testImageRef("9"))
+	x.autoUpdate(t, "wlc_idle")
+	if err := x.e.routes.CreateWorkloadImageSwitch(x.e.ctx, routing.WorkloadImageSwitch{
+		ID: "wis_idle", ContainerID: "wlc_idle", ServerID: x.wl1.ID, ImageName: testImageName,
+		FromImage: testImageRef("1"), ToImage: testImageRef("9"), Mode: routing.WorkloadImageSwitchAuto,
+		State: routing.WorkloadImageSwitchWaitingIdle, InitiatedBy: imageRolloutPrincipal.UserID, CreatedAt: x.e.now, UpdatedAt: x.e.now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	x.definition(t, "wlc_q", x.wl1.ID, testImageRef("1"))
+	x.queuedSwitch(t, "wis_q", "wlc_q", x.wl1.ID, testImageRef("1"), "9")
+	toggle := func(id, version string, on bool) {
+		t.Helper()
+		out, err := x.e.svc.ApplyWorkloadImageSwitch(x.e.ctx, x.owner, ImageSwitchRequest{
+			DefinitionIDs: []string{id}, Name: testImageName, ToVersion: version, ImageAutoUpdate: &on,
+		})
+		if err != nil || len(out) != 0 {
+			t.Fatalf("toggle %s = %+v, %v", id, out, err)
+		}
+		if c := x.container(t, id); c.ImageAutoUpdate != on {
+			t.Fatalf("%s auto-update = %v, want %v", id, c.ImageAutoUpdate, on)
+		}
+	}
+
+	toggle("wlc_idle", "2.17.0", false)
+	x.wantSwitchState(t, "wis_idle", routing.WorkloadImageSwitchWaitingIdle)
+	toggle("wlc_q", "2.16.1", true)
+	x.wantSwitchState(t, "wis_q", routing.WorkloadImageSwitchQueued)
+
+	// The server refuses the image now: the toggle still sets the flag.
+	x.verdicts[x.wl1.ID] = map[string]bool{testImageName: false}
+	x.noteCaps(x.wl1.ID)
+	toggle("wlc_idle", "2.17.0", true)
+	x.wantSwitchState(t, "wis_idle", routing.WorkloadImageSwitchWaitingIdle)
+
+	// Choosing the running version without the flag: the switch heading
+	// elsewhere is superseded, the written one kept.
+	delete(x.verdicts, x.wl1.ID)
+	x.noteCaps(x.wl1.ID)
+	x.apply(t, x.owner, "2.16.1", "wlc_q")
+	x.wantSwitchState(t, "wis_q", routing.WorkloadImageSwitchSuperseded)
+	x.apply(t, x.owner, "2.17.0", "wlc_idle")
+	x.wantSwitchState(t, "wis_idle", routing.WorkloadImageSwitchWaitingIdle)
+}
