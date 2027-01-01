@@ -382,8 +382,9 @@ func indexDigest(root *os.Root, dir string) string {
 // The layout at <Dir>/<name>/<version> is re-verified first (OpenPlatform)
 // and must still be the image the entry names; every layer must be a
 // regular file, never a symlink, so the backend links only verified bytes.
-// ok is false when the store holds no such ref or the layout fails.
-func (s *Store) LocalImage(ref string) (ocipull.Image, map[string]string, bool) {
+// ok is false when the store holds no such ref or the layout fails, and
+// when ctx ends before the verification finished.
+func (s *Store) LocalImage(ctx context.Context, ref string) (ocipull.Image, map[string]string, bool) {
 	_, indexDigest, ok := ociimage.ParseImageRef(ref)
 	if !ok {
 		return ocipull.Image{}, nil, false
@@ -404,8 +405,11 @@ func (s *Store) LocalImage(ref string) (ocipull.Image, map[string]string, bool) 
 			IndexDigest: indexDigest, Platform: e.Platform, ManifestDigest: e.ManifestDigest, ConfigDigest: e.ConfigDigest,
 		},
 	}
-	root, rel, pi, err := s.open(context.Background(), r)
+	root, rel, pi, err := s.open(ctx, r)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ocipull.Image{}, nil, false
+		}
 		code := CodeImportFailed
 		if se, ok := errors.AsType[*Error](err); ok {
 			code = se.Code

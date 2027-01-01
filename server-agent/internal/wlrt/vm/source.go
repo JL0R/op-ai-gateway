@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 )
 
 // ImageConfig is the run configuration of an image.
@@ -92,9 +91,16 @@ func (s *ociSource) Lookup(ref string) (Rootfs, bool) {
 type LocalImages interface {
 	// LocalImage returns the platform image of a storage-delivered ref
 	// (Digest = the index digest) and, by layer digest, the absolute path
-	// of each verified layer blob.
-	LocalImage(ref string) (img ocipull.Image, layers map[string]string, ok bool)
+	// of each verified layer blob. The verification stops when ctx ends
+	// (ok false).
+	LocalImage(ctx context.Context, ref string) (img ocipull.Image, layers map[string]string, ok bool)
 }
+
+// tmpBlobPrefix starts the name of a layer being linked or copied into the
+// blob store. It has the puller's temporary-file prefix, so a leftover of a
+// dead agent is removed by the next GC; while a resolve links, its
+// beginResolve keeps GC from the blob store.
+const tmpBlobPrefix = ".tmp-disk-"
 
 // diskSource resolves the storage-delivered images on the reserved host
 // ociimage.RegistryHost from the image store's verified layouts and every
@@ -111,9 +117,6 @@ type LocalImages interface {
 type diskSource struct {
 	oci   *ociSource
 	local LocalImages
-	// mu serialises the linking, so a resolve never takes a blob another
-	// one is still copying for a truncated one.
-	mu sync.Mutex
 }
 
 var _ ImageSource = (*diskSource)(nil)
@@ -130,7 +133,9 @@ func isDelivered(ref string) bool {
 }
 
 // Resolve prepares the rootfs of a delivered ref from the image store's
-// layout, and hands every other ref to the OCI source.
+// layout, and hands every other ref to the OCI source. A rootfs already
+// prepared is returned without linking the layers again. When ctx ends
+// first, the error is rootfs_prepare_failed.
 func (s *diskSource) Resolve(ctx context.Context, ref, auth string) (Rootfs, error) {
 	if !isDelivered(ref) {
 		return s.oci.Resolve(ctx, ref, auth)
@@ -139,17 +144,23 @@ func (s *diskSource) Resolve(ctx context.Context, ref, auth string) (Rootfs, err
 	if s.local == nil {
 		return Rootfs{}, notDelivered
 	}
-	img, layers, ok := s.local.LocalImage(ref)
+	img, layers, ok := s.local.LocalImage(ctx, ref)
 	if !ok {
+		if ctx.Err() != nil {
+			return Rootfs{}, prepFailed()
+		}
 		return Rootfs{}, notDelivered
 	}
 	if r, err := ocipull.ParseRef(ref); err != nil || r.Digest != img.Digest {
 		return Rootfs{}, notDelivered
 	}
+	if r, ok := s.oci.cache.lookup(img.Digest); ok {
+		return r, nil
+	}
 	// As after a pull: GC keeps every blob until the preparation is
 	// registered.
 	done := s.oci.cache.beginResolve()
-	if err := s.linkLayers(img, layers); err != nil {
+	if err := s.linkLayers(ctx, img, layers); err != nil {
 		done()
 		return Rootfs{}, err
 	}
@@ -158,11 +169,9 @@ func (s *diskSource) Resolve(ctx context.Context, ref, auth string) (Rootfs, err
 
 // linkLayers puts each layer of img into the puller's blob store from its
 // path in layers. A blob already there with the layer's size is kept (the
-// puller's own rule); another file there is replaced. A layer without its
-// file is image_not_delivered; any other failure rootfs_prepare_failed.
-func (s *diskSource) linkLayers(img ocipull.Image, layers map[string]string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// puller's own rule). A layer without its file is image_not_delivered; any
+// other failure, and the end of ctx, rootfs_prepare_failed.
+func (s *diskSource) linkLayers(ctx context.Context, img ocipull.Image, layers map[string]string) error {
 	c := s.oci.cache
 	for _, l := range img.Layers {
 		src, dst := layers[l.Digest], c.puller.BlobPath(l.Digest)
@@ -170,12 +179,15 @@ func (s *diskSource) linkLayers(img ocipull.Image, layers map[string]string) err
 			s.oci.warn("workload: a delivered image lacks a layer", "image", img.Digest, "layer", l.Digest)
 			return &Error{Reason: ReasonImageNotDelivered}
 		}
-		err := linkBlob(c.link, src, dst, l.Size)
-		if errors.Is(err, fs.ErrNotExist) {
+		err := linkBlob(ctx, c.link, src, dst, l.Size)
+		switch {
+		case err == nil:
+		case ctx.Err() != nil:
+			return prepFailed()
+		case errors.Is(err, fs.ErrNotExist):
 			s.oci.warn("workload: a delivered image lacks a layer", "image", img.Digest, "layer", l.Digest)
 			return &Error{Reason: ReasonImageNotDelivered}
-		}
-		if err != nil {
+		default:
 			s.oci.warn("workload: a delivered layer could not be linked", "image", img.Digest, "layer", l.Digest)
 			return prepFailed()
 		}
@@ -184,16 +196,13 @@ func (s *diskSource) linkLayers(img ocipull.Image, layers map[string]string) err
 }
 
 // linkBlob makes dst a link (or a read-only copy) of src unless dst already
-// is a regular file of size bytes. A different file at dst, such as the
-// truncated copy of an interrupted agent, is removed first.
-func linkBlob(link func(oldname, newname string) error, src, dst string, size int64) error {
-	if fi, err := os.Lstat(dst); err == nil {
-		if fi.Mode().IsRegular() && fi.Size() == size {
-			return nil
-		}
-		if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
+// is a regular file of size bytes. The link or copy goes to a temporary
+// file beside dst that is then renamed over it, so dst is never a partial
+// copy and concurrent resolves need no lock: another file at dst, such as
+// a truncated copy of an older agent, is replaced whole.
+func linkBlob(ctx context.Context, link func(oldname, newname string) error, src, dst string, size int64) error {
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() && fi.Size() == size {
+		return nil
 	}
 	// Only a regular file is linked: a symlink would be linked as itself.
 	if fi, err := os.Lstat(src); err != nil {
@@ -201,18 +210,24 @@ func linkBlob(link func(oldname, newname string) error, src, dst string, size in
 	} else if !fi.Mode().IsRegular() {
 		return fs.ErrNotExist
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	err := linkOrCopy(link, src, dst)
-	switch {
-	case err == nil, errors.Is(err, fs.ErrExist):
-		// Present: a pull of the same layer won the race.
-		return nil
-	case !errors.Is(err, fs.ErrNotExist):
-		_ = os.Remove(dst) // an interrupted copy
+	name, err := randomID(tmpBlobPrefix)
+	if err != nil {
+		return err
 	}
-	return err
+	tmp := filepath.Join(dir, name)
+	if err := linkOrCopy(ctx, link, src, tmp); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // Lookup is the OCI source's: the prepared rootfs of the ref's digest.

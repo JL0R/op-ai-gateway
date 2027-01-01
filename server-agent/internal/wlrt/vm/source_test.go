@@ -46,6 +46,8 @@ type fakeLocalImages struct {
 	mu     sync.Mutex
 	images map[string]fakeLocal
 	asked  []string
+	// ctxs are the ctxKey values of the ctxs LocalImage was given.
+	ctxs []string
 }
 
 type fakeLocal struct {
@@ -53,10 +55,18 @@ type fakeLocal struct {
 	layers map[string]string
 }
 
-func (f *fakeLocalImages) LocalImage(ref string) (ocipull.Image, map[string]string, bool) {
+type ctxKey struct{}
+
+func (f *fakeLocalImages) LocalImage(ctx context.Context, ref string) (ocipull.Image, map[string]string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, ref)
+	if v, _ := ctx.Value(ctxKey{}).(string); v != "" {
+		f.ctxs = append(f.ctxs, v)
+	}
+	if ctx.Err() != nil {
+		return ocipull.Image{}, nil, false
+	}
 	l, ok := f.images[ref]
 	return l.img, l.layers, ok
 }
@@ -291,5 +301,116 @@ func TestBackendPreparesDeliveredImagesThroughTheDiskSource(t *testing.T) {
 	assertReason(t, b.Prepare(context.Background(), ref, ""), ReasonImageNotDelivered)
 	if asked := local.askedRefs(); !slices.Equal(asked, []string{ref}) {
 		t.Fatalf("the image store was asked for %v", asked)
+	}
+}
+
+// TestDiskSourcePassesCtxAndStopsOnCancel: LocalImage gets the resolve's
+// ctx, and a ctx that ends reads rootfs_prepare_failed, not
+// image_not_delivered (the image may well be delivered).
+func TestDiskSourcePassesCtxAndStopsOnCancel(t *testing.T) {
+	h := newPrepHarness(t)
+	h.withTransport(noRegistry(t))
+	ref, l, _ := localImage(t, 5)
+	local := &fakeLocalImages{images: map[string]fakeLocal{ref: l}}
+	src := newTestDiskSource(h, local)
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "resolve"))
+	cancel()
+	_, err := src.Resolve(ctx, ref, "")
+	assertReason(t, err, ReasonRootfsPrepareFailed)
+	if got := local.ctxs; !slices.Equal(got, []string{"resolve"}) {
+		t.Fatalf("LocalImage got ctxs %v, want the resolve's", got)
+	}
+	if n := len(h.l.started("qemu")); n != 0 {
+		t.Fatalf("%d preparations started", n)
+	}
+}
+
+// TestDiskSourceCopyStopsOnCancel: a cross-filesystem copy ends with ctx,
+// leaving neither the blob nor a temporary file in the blob store.
+func TestDiskSourceCopyStopsOnCancel(t *testing.T) {
+	h := newPrepHarness(t)
+	h.withTransport(noRegistry(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The link fails across filesystems; the ctx ends just before the copy.
+	h.c.link = func(_, _ string) error {
+		cancel()
+		return &os.LinkError{Op: "link", Err: syscall.EXDEV}
+	}
+	ref, l, _ := localImage(t, 6)
+	src := newTestDiskSource(h, &fakeLocalImages{images: map[string]fakeLocal{ref: l}})
+	_, err := src.Resolve(ctx, ref, "")
+	assertReason(t, err, ReasonRootfsPrepareFailed)
+	blob := h.puller.BlobPath(l.img.Layers[0].Digest)
+	if exists(blob) {
+		t.Fatal("a cancelled copy left the blob")
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(blob), ".tmp-*")); len(m) != 0 {
+		t.Fatalf("temporary files left: %v", m)
+	}
+	if h.c.resolving != 0 {
+		t.Fatalf("resolving = %d after a cancelled resolve", h.c.resolving)
+	}
+	if n := len(h.l.started("qemu")); n != 0 {
+		t.Fatalf("%d preparations started", n)
+	}
+}
+
+// TestDiskSourceLinksWithoutAGlobalLock: while one delivered image's layer
+// is still being linked (or copied), another delivered image resolves.
+func TestDiskSourceLinksWithoutAGlobalLock(t *testing.T) {
+	h := newPrepHarness(t)
+	h.withTransport(noRegistry(t))
+	refA, a, _ := localImage(t, 7)
+	refB, b, _ := localImage(t, 8)
+	slowSrc := a.layers[a.img.Layers[0].Digest]
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.c.link = func(oldname, newname string) error {
+		if oldname == slowSrc {
+			close(entered)
+			<-release
+		}
+		return os.Link(oldname, newname)
+	}
+	src := newTestDiskSource(h, &fakeLocalImages{images: map[string]fakeLocal{refA: a, refB: b}})
+	slow := goAsync(func() error { _, err := src.Resolve(context.Background(), refA, ""); return err })
+	<-entered
+	if err := waitErr(t, goAsync(func() error { _, err := src.Resolve(context.Background(), refB, ""); return err })); err != nil {
+		t.Fatalf("the second image: %v", err)
+	}
+	close(release)
+	if err := waitErr(t, slow); err != nil {
+		t.Fatalf("the first image: %v", err)
+	}
+}
+
+// TestDiskSourceSkipsLinkingWhenPrepared: a rootfs already prepared is
+// returned without linking the layers again.
+func TestDiskSourceSkipsLinkingWhenPrepared(t *testing.T) {
+	h := newPrepHarness(t)
+	h.withTransport(noRegistry(t))
+	ref, l, _ := localImage(t, 9)
+	src := newTestDiskSource(h, &fakeLocalImages{images: map[string]fakeLocal{ref: l}})
+	first, err := src.Resolve(context.Background(), ref, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := h.puller.BlobPath(l.img.Layers[0].Digest)
+	if err := os.Remove(blob); err != nil {
+		t.Fatal(err)
+	}
+	h.c.link = func(_, _ string) error {
+		t.Error("a layer was linked for a prepared rootfs")
+		return errors.New("no link")
+	}
+	again, err := src.Resolve(context.Background(), ref, "")
+	if err != nil || again.Path != first.Path || again.Digest != l.img.Digest || !slices.Equal(again.Config.Cmd, l.img.Config.Cmd) {
+		t.Fatalf("second Resolve = %+v, %v", again, err)
+	}
+	if exists(blob) {
+		t.Fatal("the layer was put back for a prepared rootfs")
+	}
+	if n := len(h.l.started("qemu")); n != 1 {
+		t.Fatalf("%d preparations, want 1", n)
 	}
 }

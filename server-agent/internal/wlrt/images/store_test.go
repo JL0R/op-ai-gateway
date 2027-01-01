@@ -534,15 +534,15 @@ func TestStoreLocalImage(t *testing.T) {
 			ok     bool
 		}
 		var during answer
-		vm.onPrepare = func(image string) {
-			during.img, during.layers, during.ok = ts.LocalImage(image)
+		vm.onPrepare = func(ctx context.Context, image string) {
+			during.img, during.layers, during.ok = ts.LocalImage(ctx, image)
 		}
 		ts.mustImport(t, r)
 		if !during.ok {
 			t.Fatal("LocalImage found nothing while the import prepared the VM")
 		}
 		after := answer{}
-		after.img, after.layers, after.ok = ts.LocalImage(refOf(r))
+		after.img, after.layers, after.ok = ts.LocalImage(t.Context(), refOf(r))
 		if !after.ok || !reflect.DeepEqual(after, during) {
 			t.Fatalf("LocalImage after the import = %+v, during = %+v", after, during)
 		}
@@ -551,7 +551,7 @@ func TestStoreLocalImage(t *testing.T) {
 
 	t.Run("the platform image from the layout", func(t *testing.T) {
 		ts, r := setup(t)
-		img, layers, ok := ts.LocalImage(refOf(r))
+		img, layers, ok := ts.LocalImage(t.Context(), refOf(r))
 		if !ok {
 			t.Fatal("LocalImage found nothing")
 		}
@@ -595,7 +595,7 @@ func TestStoreLocalImage(t *testing.T) {
 			"registry.example/agent-codex@" + r.Image.IndexDigest,
 			"",
 		} {
-			if _, _, ok := ts.LocalImage(ref); ok {
+			if _, _, ok := ts.LocalImage(t.Context(), ref); ok {
 				t.Errorf("LocalImage(%q) found an image", ref)
 			}
 		}
@@ -609,7 +609,7 @@ func TestStoreLocalImage(t *testing.T) {
 		if err := os.WriteFile(path, []byte("tampered"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+		if _, _, ok := ts.LocalImage(t.Context(), refOf(r)); ok {
 			t.Error("LocalImage gave a layout whose layer fails its digest")
 		}
 	})
@@ -625,8 +625,19 @@ func TestStoreLocalImage(t *testing.T) {
 		if err := os.Symlink(filepath.Join("..", "..", "moved-layer"), path); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+		if _, _, ok := ts.LocalImage(t.Context(), refOf(r)); ok {
 			t.Error("LocalImage gave a layer that is a symlink")
+		}
+	})
+	t.Run("a cancelled verification", func(t *testing.T) {
+		ts, r := setup(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, _, ok := ts.LocalImage(ctx, refOf(r)); ok {
+			t.Error("LocalImage gave an image its cancelled verification never finished")
+		}
+		if _, _, ok := ts.LocalImage(t.Context(), refOf(r)); !ok {
+			t.Error("LocalImage found nothing once the ctx was live again")
 		}
 	})
 	t.Run("the layout gone", func(t *testing.T) {
@@ -634,7 +645,7 @@ func TestStoreLocalImage(t *testing.T) {
 		if err := os.RemoveAll(r.Path); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, ok := ts.LocalImage(refOf(r)); ok {
+		if _, _, ok := ts.LocalImage(t.Context(), refOf(r)); ok {
 			t.Error("LocalImage gave an image whose layout is gone")
 		}
 	})
