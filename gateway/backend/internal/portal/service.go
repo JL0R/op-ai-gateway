@@ -1250,8 +1250,9 @@ type Service struct {
 	// through runtimeSpecProcessLive (service_runtime.go), where nil means no.
 	processLive func(serverID, specID string) bool
 	clock       func() time.Time
-	// afterFunc schedules f after d (the late sweep of a vendor account
-	// delete); nil = time.AfterFunc. Tests stub it to run the callback.
+	// afterFunc schedules f after d (the late sweeps of a vendor account
+	// delete); nil = time.AfterFunc. Tests stub it (stubLateSweeps) to record
+	// the callbacks and run them by hand.
 	afterFunc func(d time.Duration, f func())
 	// monotonicMarks makes retention's installed marks use the monotonic
 	// clock (markNow): set when no clock was injected.

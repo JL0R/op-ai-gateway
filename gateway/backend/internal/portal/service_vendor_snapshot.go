@@ -13,11 +13,26 @@ import (
 	"time"
 )
 
-// vendorDeleteLateSweepDelay is when a vendor account delete sweeps its rows
-// one last time: several times the longest upstream request timeout
-// (routing's vendorAccountDefaultTimeout, 120 s), so a request still in
-// flight at the delete has been recorded by then (ADR-198).
-const vendorDeleteLateSweepDelay = 10 * time.Minute
+// vendorDeleteLateSweepDelays are when, after a vendor account delete, its
+// rows are swept again for the requests that were still in flight at the
+// delete and were recorded since. A non-streaming upstream call is bounded
+// (routing's vendorAccountDefaultTimeout, 120 s), but a stream has only a
+// first-byte budget and an idle watchdog, no total bound, so one fixed delay
+// cannot cover it; the sweeps back off instead, the last a day after the
+// delete. All four always fire; each only adds rows still without a
+// snapshot, so one that finds nothing costs a single empty listing (ADR-198).
+var vendorDeleteLateSweepDelays = []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour}
+
+// vendorSnapshotDeadline bounds one run of snapshot work: the delete itself
+// (its pass over every row, the account delete and the sweep right after it,
+// together) and each late sweep. The delete runs detached from its request,
+// so a client that gives up does not stop it half-way (ADR-198).
+const vendorSnapshotDeadline = 10 * time.Minute
+
+// VendorAccountDeleteDeadline is the longest DeleteVendorAccount runs once the
+// caller is authorized, for a handler that must keep its response writable
+// that long.
+const VendorAccountDeleteDeadline = vendorSnapshotDeadline
 
 // vendorSnapshotBatch is how many rows one snapshot pass reads and writes at
 // a time.
@@ -125,14 +140,20 @@ func (w *vendorDeleteSweeper) sweep(ctx context.Context, unsnapshottedOnly bool)
 	return w.s.snapshotVendorAccount(ctx, w.vp, w.info, w.deletedAt, unsnapshottedOnly)
 }
 
-// afterDelete runs the sweeps that follow a successful delete: one now for
-// the rows recorded since the first pass, and one after
-// vendorDeleteLateSweepDelay for requests that were still in flight. Both are
-// best effort (logged); such a row otherwise keeps the deleted-account
-// fallback.
+// afterDelete runs the sweeps that follow a successful delete: one now on ctx
+// for the rows recorded since the first pass, and one after each of
+// vendorDeleteLateSweepDelays for requests that were still in flight, each on
+// its own vendorSnapshotDeadline. All are best effort (logged); a row none of
+// them reaches keeps the deleted-account fallback.
 func (w *vendorDeleteSweeper) afterDelete(ctx context.Context) {
-	w.logSweep(context.WithoutCancel(ctx), "post-delete")
-	w.s.scheduleAfter(vendorDeleteLateSweepDelay, func() { w.logSweep(context.Background(), "late") })
+	w.logSweep(ctx, "post-delete")
+	for _, d := range vendorDeleteLateSweepDelays {
+		w.s.scheduleAfter(d, func() {
+			lctx, cancel := context.WithTimeout(context.Background(), vendorSnapshotDeadline)
+			defer cancel()
+			w.logSweep(lctx, "late")
+		})
+	}
 }
 
 func (w *vendorDeleteSweeper) logSweep(ctx context.Context, which string) {

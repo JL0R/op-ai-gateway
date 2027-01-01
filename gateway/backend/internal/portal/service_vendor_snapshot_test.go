@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
+	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,9 +21,11 @@ import (
 // u1, the override x-model, and an in-memory usage.Recorder.
 
 // enableVendorAccountsOn switches the vendor-accounts master flag on in svc's
-// existing settings store, so DeleteVendorAccount runs.
+// existing settings store, so DeleteVendorAccount runs, and stubs its late
+// sweeps (stubLateSweeps) so a delete starts no real timer.
 func enableVendorAccountsOn(t *testing.T, svc *Service) {
 	t.Helper()
+	stubLateSweeps(svc)
 	if err := svc.settings.SetSystemSetting(context.Background(), vendorAccountsEnabledKey, strconv.FormatBool(true), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
@@ -202,35 +206,174 @@ func TestDeleteSweepsLateRows(t *testing.T) {
 	svc := subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...)
 	svc.clock = func() time.Time { return fixedDeleteClock }
 	enableVendorAccountsOn(t, svc)
-	var scheduled []func()
-	var delays []time.Duration
-	svc.afterFunc = func(d time.Duration, f func()) {
-		delays = append(delays, d)
-		scheduled = append(scheduled, f)
-	}
+	rec := svc.usage.(*usage.Recorder)
+	cu := &ctxUsage{Recorder: rec}
+	svc.usage = cu
+	sweeps := stubLateSweeps(svc)
 	live := usageRowsByID(t, svc)
 
 	deleteAcc(t, svc, "acc_1")
-	if len(scheduled) != 1 || delays[0] != vendorDeleteLateSweepDelay {
-		t.Fatalf("scheduled %d sweeps with delays %v, want one after %v", len(scheduled), delays, vendorDeleteLateSweepDelay)
+	if got := sweeps.scheduled(); !reflect.DeepEqual(got, vendorDeleteLateSweepDelays) {
+		t.Fatalf("scheduled late sweeps after %v, want %v", got, vendorDeleteLateSweepDelays)
 	}
-	// a request still in flight at the delete lands in the same window; the
-	// account's prices are gone, so only the pricer captured before the delete
-	// can still price it
-	late := subRow("late", at(2, 10, 31), 0.80, -1, &resW1, weekMinutes)
-	if err := svc.usage.(*usage.Recorder).Record(late); err != nil {
-		t.Fatal(err)
-	}
-	if s := snapshotsByID(t, svc)["late"]; s != nil {
-		t.Fatalf("late row snapshotted before the sweep: %+v", s)
-	}
-	scheduled[0]()
+	// requests still in flight at the delete land in the same window, one
+	// before each late sweep; the account's prices are gone, so only the
+	// pricer captured before the delete can still price them
+	for i := range vendorDeleteLateSweepDelays {
+		id := fmt.Sprintf("late%d", i)
+		if err := rec.Record(subRow(id, at(2, 10, 31+i), 0.80, -1, &resW1, weekMinutes)); err != nil {
+			t.Fatal(err)
+		}
+		if s := snapshotsByID(t, svc)[id]; s != nil {
+			t.Fatalf("%s snapshotted before its sweep: %+v", id, s)
+		}
+		cu.ctxs = nil
+		sweeps.run(i)
 
-	s := snapshotsByID(t, svc)["late"]
-	wantSnapshotOf(t, "late", "acc", s, live["t"], vendorCostUnitEUR, 1.10, fixedDeleteClock.Truncate(time.Second))
-	if s.VendorCostMethod != "learned" {
-		t.Fatalf("late row method = %q, want learned", s.VendorCostMethod)
+		s := snapshotsByID(t, svc)[id]
+		wantSnapshotOf(t, id, "acc", s, live["t"], vendorCostUnitEUR, 1.10, fixedDeleteClock.Truncate(time.Second))
+		if s.VendorCostMethod != "learned" {
+			t.Fatalf("%s method = %q, want learned", id, s.VendorCostMethod)
+		}
+		wantBoundedContexts(t, fmt.Sprintf("late sweep %d", i), cu.ctxs)
 	}
+}
+
+// lateSweeps records what a Service scheduled through afterFunc, so no test
+// leaves a real timer behind; run(i) fires the i-th callback by hand.
+type lateSweeps struct {
+	mu     sync.Mutex
+	delays []time.Duration
+	funcs  []func()
+}
+
+// stubLateSweeps makes svc schedule its late sweeps into the returned
+// recorder instead of time.AfterFunc.
+func stubLateSweeps(svc *Service) *lateSweeps {
+	ls := &lateSweeps{}
+	svc.afterFunc = func(d time.Duration, f func()) {
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		ls.delays = append(ls.delays, d)
+		ls.funcs = append(ls.funcs, f)
+	}
+	return ls
+}
+
+func (ls *lateSweeps) scheduled() []time.Duration {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return append([]time.Duration(nil), ls.delays...)
+}
+
+func (ls *lateSweeps) run(i int) {
+	ls.mu.Lock()
+	f := ls.funcs[i]
+	ls.mu.Unlock()
+	f()
+}
+
+// ctxUsage records the context of every snapshot listing and write, fails a
+// call whose context is done (as a SQL store would), and runs onList before
+// the first listing.
+type ctxUsage struct {
+	*usage.Recorder
+	onList func()
+	ctxs   []ctxSeen
+}
+
+// ctxSeen is what a store call saw of its context when it ran.
+type ctxSeen struct {
+	left        time.Duration // until the deadline
+	hasDeadline bool
+	err         error
+}
+
+func seeCtx(ctx context.Context) ctxSeen {
+	deadline, ok := ctx.Deadline()
+	return ctxSeen{left: time.Until(deadline), hasDeadline: ok, err: ctx.Err()}
+}
+
+func (c *ctxUsage) VendorRowsForSnapshot(ctx context.Context, accountID string, unsnapshottedOnly bool, afterCreated time.Time, afterID string, limit int) ([]usage.Event, error) {
+	if c.onList != nil {
+		c.onList()
+		c.onList = nil
+	}
+	c.ctxs = append(c.ctxs, seeCtx(ctx))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.Recorder.VendorRowsForSnapshot(ctx, accountID, unsnapshottedOnly, afterCreated, afterID, limit)
+}
+
+func (c *ctxUsage) WriteAccountSnapshots(ctx context.Context, rows []usage.RowSnapshot) error {
+	c.ctxs = append(c.ctxs, seeCtx(ctx))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Recorder.WriteAccountSnapshots(ctx, rows)
+}
+
+// ctxRoutes is a routing store whose account delete fails on a done context
+// and records the context it ran on.
+type ctxRoutes struct {
+	routing.Store
+	deleteCtx ctxSeen
+}
+
+func (c *ctxRoutes) DeleteVendorAccount(ctx context.Context, id string) error {
+	c.deleteCtx = seeCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Store.DeleteVendorAccount(ctx, id)
+}
+
+// wantBoundedContexts checks that every store call ran on a live context
+// whose deadline was no further off than vendorSnapshotDeadline.
+func wantBoundedContexts(t *testing.T, which string, ctxs []ctxSeen) {
+	t.Helper()
+	if len(ctxs) == 0 {
+		t.Fatalf("%s: no store call seen", which)
+	}
+	for i, c := range ctxs {
+		if !c.hasDeadline || c.left <= 0 || c.left > vendorSnapshotDeadline {
+			t.Fatalf("%s: call %d ran %v before its deadline (set %v), want within %v", which, i, c.left, c.hasDeadline, vendorSnapshotDeadline)
+		}
+		if c.err != nil {
+			t.Fatalf("%s: call %d ran on a done context: %v", which, i, c.err)
+		}
+	}
+}
+
+// TestDeleteOutlivesItsRequest: a client (or proxy) that gives up while a
+// large account's rows are being snapshotted does not stop the delete; the
+// passes and the delete run on one detached context with its own deadline.
+func TestDeleteOutlivesItsRequest(t *testing.T) {
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"), vendorStatEvent("e2", "x-model"))
+	enableVendorAccountsOn(t, svc)
+	reqCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cu := &ctxUsage{Recorder: svc.usage.(*usage.Recorder), onList: cancel}
+	svc.usage = cu
+	routes := &ctxRoutes{Store: svc.routes}
+	svc.routes = routes
+
+	if deleted, err := svc.DeleteVendorAccount(reqCtx, vendorStatsPrincipal, "acc_1"); err != nil || !deleted {
+		t.Fatalf("DeleteVendorAccount with the request cancelled mid-pass = %v, %v, want deleted", deleted, err)
+	}
+	if reqCtx.Err() == nil {
+		t.Fatal("the request context was never cancelled")
+	}
+	for id, snap := range snapshotsByID(t, svc) {
+		if snap == nil {
+			t.Fatalf("row %s has no snapshot", id)
+		}
+	}
+	if _, err := routes.Store.VendorAccountByID(context.Background(), "acc_1"); err == nil {
+		t.Fatal("account still there")
+	}
+	wantBoundedContexts(t, "delete", append(cu.ctxs, routes.deleteCtx))
 }
 
 // flakyDeleteRoutes is a routing store whose first DeleteVendorAccount fails.

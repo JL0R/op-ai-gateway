@@ -1622,8 +1622,11 @@ func (s *Service) UpdateVendorAccount(ctx context.Context, principal auth.Token,
 // ErrVendorAccountNotFound (404-no-leak). Before the delete, every spend row of the
 // account gets its snapshot (cost, API-equivalent and name as the read path shows
 // them now, ADR-198); a failed snapshot fails the delete and removes nothing. After
-// it, two best-effort sweeps (now, and after vendorDeleteLateSweepDelay) snapshot
-// the rows of requests that were still in flight; their failures are logged only.
+// it, best-effort sweeps (one now, and one after each of vendorDeleteLateSweepDelays)
+// snapshot the rows of requests that were still in flight; their failures are logged
+// only. Once the caller is authorized, the work runs detached from ctx, bounded by
+// VendorAccountDeleteDeadline, so a caller that gives up early gets an error while
+// the delete still completes.
 // The bool reports that a row was removed (always true on a nil error).
 // ErrVendorAccountsDisabled while the module flag is off. Deleting is not a sharing
 // endpoint, so the sharing flag does not REFUSE it; but the credential gate reads the
@@ -1640,6 +1643,11 @@ func (s *Service) DeleteVendorAccount(ctx context.Context, principal auth.Token,
 	if err := s.authorizeVendorAccountCredential(ctx, principal, acc); err != nil {
 		return false, err
 	}
+	// From here the work scales with the account's rows, so it runs detached
+	// from the request on its own deadline: a client or proxy that gives up
+	// does not stop it half-way (ADR-198).
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vendorSnapshotDeadline)
+	defer cancel()
 	// Freeze the rows' cost and the account's name first (ADR-198), every row
 	// so a retried delete overwrites an earlier attempt's snapshot; without a
 	// snapshot nothing is deleted.
