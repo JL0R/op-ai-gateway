@@ -1389,8 +1389,13 @@ the storage's byte for byte.
   through `ParseImageReference`, `next` is the latest catalogued version when it is newer than
   that definition's version. Task 22 adds switch targets and rollback versions.
   - **Every image copy the gateway has sent to the server** and not yet given up on is also held
-    as `next`: an image copy job of that server that is not `failed` or `cancelled`, whose target
-    version is not the pinned version of a definition on that server. The agent collects every
+    as `next`: an image copy job of that server that is queued or running, whose target
+    version is not the pinned version of a definition on that server. A `done` copy is held only
+    when it is, per image name, the single newest-ranked done copy (the retention ranking of
+    Task 6; a version no longer catalogued is not held) and it ranks newer than every version of
+    that name a definition on the server pins. `failed` and `cancelled` copies are never held.
+    This bounds the holds, so the agent collects superseded deliveries and storage retention
+    is not blocked once Task 22 skips held versions. The agent collects every
     store entry the document does not name (Task 14). Without this rule, a freshly delivered image
     would be removed before anything uses it, for example a rollout of a version that no
     definition pins yet, or a Phase 4 pre-copy.
