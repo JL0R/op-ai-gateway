@@ -6,6 +6,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/usage"
 	"strconv"
@@ -325,5 +326,224 @@ func TestDeleteAbortsWhenPricingInputsFail(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// costView is everything a client sees of a deleted account's money: the
+// Activity rows' cost fields, the stats tiles and the groups.
+type costView struct {
+	rows   map[string]usage.Row
+	totals usage.StatTotals
+	groups map[string]UsageGroupDTO
+	spend  map[string]float64
+}
+
+func viewCosts(t *testing.T, svc *Service) costView {
+	t.Helper()
+	stats, err := svc.UsageStats(vendorStatsPrincipal, usage.Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := costView{rows: usageRowsByID(t, svc), totals: stats.Totals, groups: map[string]UsageGroupDTO{}, spend: map[string]float64{}}
+	for _, dim := range []string{"model", "user"} {
+		groups, err := svc.UsageGroups(vendorStatsPrincipal, usage.Query{}, dim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range groups {
+			v.groups[dim+"/"+g.Key] = g
+		}
+	}
+	for _, cur := range []string{vendorCostUnitEUR, vendorCostUnitUSD} {
+		sp, _ := svc.loadVendorSpend(context.Background(), usage.Query{UserID: "u1"}, cur)
+		if sp.failed {
+			t.Fatalf("vendor spend in %s failed", cur)
+		}
+		v.spend[cur] = sp.amount
+	}
+	return v
+}
+
+func sameFloat(a, b *float64) bool {
+	return (a == nil) == (b == nil) && (a == nil || near(*a, *b))
+}
+
+// wantSameCosts checks that the JSON-visible cost fields are equal (floats
+// within 1e-9), estimated flags and unpriced counters included.
+func wantSameCosts(t *testing.T, before, after costView) {
+	t.Helper()
+	if len(before.rows) != len(after.rows) {
+		t.Fatalf("row count %d -> %d", len(before.rows), len(after.rows))
+	}
+	for id, b := range before.rows {
+		a := after.rows[id]
+		if !sameFloat(a.APIEquivUSD, b.APIEquivUSD) || !sameFloat(a.VendorCost, b.VendorCost) ||
+			a.VendorCostUnit != b.VendorCostUnit || a.VendorCostMethod != b.VendorCostMethod ||
+			!sameFloat(a.VendorCostFactor, b.VendorCostFactor) {
+			t.Fatalf("row %s: before %s, after %s", id, describeRow(b), describeRow(a))
+		}
+	}
+	bt, at := before.totals, after.totals
+	if !near(bt.TotalAPIEquivUSD, at.TotalAPIEquivUSD) || !near(bt.TotalVendorCostEUR, at.TotalVendorCostEUR) ||
+		!near(bt.TotalVendorCostUSD, at.TotalVendorCostUSD) || bt.VendorUnpricedRequests != at.VendorUnpricedRequests ||
+		bt.TotalVendorCostEstimated != at.TotalVendorCostEstimated {
+		t.Fatalf("totals: before %+v, after %+v", bt, at)
+	}
+	if len(before.groups) != len(after.groups) {
+		t.Fatalf("groups %v -> %v", before.groups, after.groups)
+	}
+	for k, b := range before.groups {
+		a, ok := after.groups[k]
+		if !ok || !near(a.APIEquivUSD, b.APIEquivUSD) || !near(a.VendorCostEUR, b.VendorCostEUR) || !near(a.VendorCostUSD, b.VendorCostUSD) ||
+			a.VendorUnpricedRequests != b.VendorUnpricedRequests || a.VendorCostEstimated != b.VendorCostEstimated {
+			t.Fatalf("group %s: before %+v, after %+v", k, b, a)
+		}
+	}
+	for cur, b := range before.spend {
+		if !near(b, after.spend[cur]) {
+			t.Fatalf("spend in %s: before %v, after %v", cur, b, after.spend[cur])
+		}
+	}
+}
+
+func describeRow(r usage.Row) string {
+	f := func(p *float64) any {
+		if p == nil {
+			return nil
+		}
+		return *p
+	}
+	return fmt.Sprintf("equiv=%v cost=%v %q method=%q factor=%v", f(r.APIEquivUSD), f(r.VendorCost), r.VendorCostUnit, r.VendorCostMethod, f(r.VendorCostFactor))
+}
+
+func TestDeletedAccountRowsKeepCost(t *testing.T) {
+	cases := map[string]struct {
+		build func(t *testing.T) (*Service, string)
+		want  func(t *testing.T, v costView)
+	}{
+		"api key": {
+			build: func(t *testing.T) (*Service, string) {
+				return vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"), vendorStatEvent("e3", "no-such-model-xyz")), "acc_1"
+			},
+			want: func(t *testing.T, v costView) {
+				wantRowCost(t, v.rows["e1"], 0.010/1.10, "EUR", vendorCostAPIPrice)
+				if v.totals.VendorUnpricedRequests != 1 {
+					t.Fatalf("totals = %+v", v.totals)
+				}
+			},
+		},
+		"subscription learned": {
+			build: func(t *testing.T) (*Service, string) {
+				events := learnedWindow("a", at(2, 10, 0), resW1, weekMinutes, 2)
+				events = append(events, subRow("t", at(2, 10, 30), 0.80, -1, &resW1, weekMinutes))
+				return subscriptionService(t, 1.10, []routing.VendorAccountPrice{eurPrice("p1", priceFrom, 100, nil)}, events...), "acc_1"
+			},
+			want: func(t *testing.T, v costView) {
+				wantRowCost(t, v.rows["t"], 0.80*2/100*wantWindowPrice(100, weekMinutes), "EUR", vendorCostLearned)
+				if !v.totals.TotalVendorCostEstimated || v.rows["t"].VendorCostFactor == nil {
+					t.Fatalf("estimated %v, factor %v", v.totals.TotalVendorCostEstimated, v.rows["t"].VendorCostFactor)
+				}
+			},
+		},
+		"copilot stated": {
+			build: func(t *testing.T) (*Service, string) {
+				svc := copilotCostService(t, 1.10)
+				rec := usage.NewRecorder()
+				svc.usage = rec
+				stated, statedImage := 0.000105, 0.00594
+				tok := copilotRow("x-model", &stated).Event
+				tok.ID, tok.UserID = "c1", "u1"
+				img := copilotRow("x-model", &statedImage).Event
+				img.ID, img.UserID = "c2", "u1"
+				img.InputTokens, img.OutputTokens = 0, 0
+				img.BillingUnit, img.BillingQuantity = usage.BillingUnitImage, 1
+				for _, e := range []usage.Event{tok, img} {
+					if err := rec.Record(e); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return svc, "acc_c"
+			},
+			want: func(t *testing.T, v costView) {
+				wantRowCost(t, v.rows["c1"], 0.000105/1.10, "EUR", vendorCostStated)
+			},
+		},
+		"unpriced": {
+			build: func(t *testing.T) (*Service, string) {
+				return vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "no-such-model-xyz"), vendorStatEvent("e2", "no-such-model-xyz")), "acc_1"
+			},
+			want: func(t *testing.T, v costView) {
+				if v.totals.VendorUnpricedRequests != 2 || v.rows["e1"].VendorCost != nil || v.rows["e1"].VendorCostMethod != "none" {
+					t.Fatalf("totals %+v, row %s", v.totals, describeRow(v.rows["e1"]))
+				}
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc, acc := tc.build(t)
+			enableVendorAccountsOn(t, svc)
+			before := viewCosts(t, svc)
+			tc.want(t, before)
+
+			deleteAcc(t, svc, acc)
+
+			after := viewCosts(t, svc)
+			wantSameCosts(t, before, after)
+			tc.want(t, after)
+		})
+	}
+}
+
+func TestDeletedAccountBudgetSpendUnchanged(t *testing.T) {
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"), vendorStatEvent("e2", "x-model"))
+	enableVendorAccountsOn(t, svc)
+	q := usage.Query{UserID: "u1"}
+	before, _ := svc.loadVendorSpend(context.Background(), q, vendorCostUnitEUR)
+	if before.failed || !near(before.amount, 0.020/1.10) {
+		t.Fatalf("spend before = %+v, want %v", before, 0.020/1.10)
+	}
+
+	deleteAcc(t, svc, "acc_1")
+
+	after, _ := svc.loadVendorSpend(context.Background(), q, vendorCostUnitEUR)
+	if after.failed || !near(after.amount, before.amount) {
+		t.Fatalf("spend after delete = %+v, want %v", after, before.amount)
+	}
+}
+
+func TestSnapshotIgnoredWhileAccountExists(t *testing.T) {
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, vendorStatEvent("e1", "x-model"))
+	bogus, bogusCost := 99.0, 77.0
+	err := svc.usage.(*usage.Recorder).WriteAccountSnapshots(context.Background(), []usage.RowSnapshot{{EventID: "e1", Snapshot: usage.AccountSnapshot{
+		Name: "old", OwnerUserID: "u1", DeletedAt: fixedDeleteClock, APIEquivUSD: &bogus,
+		VendorCost: &bogusCost, VendorCostUnit: vendorCostUnitUSD, VendorCostMethod: string(vendorCostManual),
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v := viewCosts(t, svc)
+
+	wantRowCost(t, v.rows["e1"], 0.010/1.10, "EUR", vendorCostAPIPrice)
+	if !near(*v.rows["e1"].APIEquivUSD, 0.010) || !near(v.totals.TotalAPIEquivUSD, 0.010) ||
+		!near(v.totals.TotalVendorCostEUR, 0.010/1.10) || v.totals.TotalVendorCostEstimated {
+		t.Fatalf("row %s, totals %+v, want the live 0.010", describeRow(v.rows["e1"]), v.totals)
+	}
+}
+
+func TestAccountDeletedBeforeFeatureKeepsFallback(t *testing.T) {
+	ev := vendorStatEvent("e1", "x-model")
+	ev.AccountID = "acc_gone"
+	svc := vendorStatsService(t, routing.VendorAuthAPIKey, 1.10, ev)
+
+	v := viewCosts(t, svc)
+
+	r := v.rows["e1"]
+	if r.VendorCostMethod != "none" || r.VendorCost != nil || r.APIEquivUSD == nil || !near(*r.APIEquivUSD, 0.010) {
+		t.Fatalf("row = %s, want the API-equivalent only and method none", describeRow(r))
+	}
+	if !near(v.totals.TotalAPIEquivUSD, 0.010) || v.totals.TotalVendorCostEUR != 0 || v.totals.TotalVendorCostUSD != 0 {
+		t.Fatalf("totals = %+v", v.totals)
 	}
 }

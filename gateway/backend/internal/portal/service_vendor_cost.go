@@ -97,6 +97,10 @@ type rowCost struct {
 func (vp *vendorPricer) priceRow(row *usage.Row) {
 	info := vp.account(row.AccountID)
 	row.VendorCostMethod = string(vendorCostNone)
+	if snap := row.AccountSnapshot; !info.found && snap != nil {
+		vp.snapshotRow(row, snap)
+		return
+	}
 	rp := vp.rowPrice(info, row)
 	if rp.equiv != nil {
 		row.APIEquivUSD = rp.equiv
@@ -112,6 +116,24 @@ func (vp *vendorPricer) priceRow(row *usage.Row) {
 	row.VendorCost, row.VendorCostUnit = &cost, unit
 	row.VendorCostMethod = string(rp.cost.method)
 	attachCostEvidence(row, rp.cost.share, vp.evidenceVisible(info.acc))
+}
+
+// snapshotRow shows a row of a deleted account at the figures its delete
+// snapshot froze (ADR-198): the API-equivalent, and the cost converted at the
+// current currency factor like a live one. The evidence is gone with the
+// account; only the factor stays.
+func (vp *vendorPricer) snapshotRow(row *usage.Row, snap *usage.AccountSnapshot) {
+	row.APIEquivUSD = snap.APIEquivUSD
+	if snap.VendorCost == nil {
+		return
+	}
+	cost, unit := toEURIfPossible(*snap.VendorCost, snap.VendorCostUnit, vp.usdPerEUR())
+	if !finite(cost) {
+		return
+	}
+	row.VendorCost, row.VendorCostUnit = &cost, unit
+	row.VendorCostMethod = snap.VendorCostMethod
+	row.VendorCostFactor = snap.VendorCostFactor
 }
 
 // rowPrice is what one vendor row is priced at before the currency
@@ -398,6 +420,10 @@ func (sq *splitQueue) add(pb pricedBucket) {
 // left to splitSubscriptionBuckets.
 func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBucket, split *splitQueue) {
 	info := vp.account(b.AccountID)
+	if !info.found && b.Snapshotted {
+		vp.addSnapshotBucket(sums, b)
+		return
+	}
 	price, ok := vp.price(info, b.ProviderModel)
 	if b.StatedCostRows > 0 && isStatedCostRow(info, usage.Event{VendorCostUSD: &b.StatedCostUSD}) {
 		// The vendor's stated sum is the cost (a bucket is all stated rows, see
@@ -421,6 +447,22 @@ func (vp *vendorPricer) priceBucket(sums *vendorCostSums, b usage.VendorTokenBuc
 		vp.addCost(sums, equiv, vendorCostUnitUSD, false)
 	case info.acc.AuthType == routing.VendorAuthSubscription:
 		vp.priceSubscriptionBucket(sums, info, pricedBucket{bucket: b, price: price}, equiv, split)
+	}
+}
+
+// addSnapshotBucket adds the delete-snapshot sums of a bucket of a deleted
+// account: the frozen API-equivalent and unpriced count (not for a
+// stated-cost bucket), and the frozen cost
+// in its own currency (converted by addCost like a live one).
+func (vp *vendorPricer) addSnapshotBucket(sums *vendorCostSums, b usage.VendorTokenBucket) {
+	sums.APIEquivUSD += b.SnapAPIEquivUSD
+	if b.StatedCostRows == 0 {
+		// a stated-cost bucket never counts an unpriced request (its cost is
+		// the vendor's own), exactly like its live twin
+		sums.Unpriced += int(b.SnapUnpricedRows)
+	}
+	if b.SnapCostRows > 0 {
+		vp.addCost(sums, b.SnapCost, b.SnapCostUnit, b.SnapEstimated)
 	}
 }
 
