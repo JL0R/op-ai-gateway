@@ -23,6 +23,7 @@ export type View =
   | 'storageServers'
   | 'workloadServers'
   | 'workloadContainers'
+  | 'workloadImages'
   | 'mcpServers'
   | 'mcpConnections'
   | 'agents'

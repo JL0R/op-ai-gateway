@@ -671,6 +671,61 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`SystemSettings workload images retention [${locale}]`, () => {
+    it('saves workload images retention', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_images_retention: 3 }),
+      );
+      const field = (await screen.findByLabelText(
+        t.systemWorkloadImagesRetentionLabel,
+      )) as HTMLInputElement;
+      expect(field.value).toBe('3');
+      expect(screen.getByText(t.systemWorkloadImagesRetentionHelp)).toBeInTheDocument();
+      fireEvent.change(field, { target: { value: '5' } });
+      const save = screen.getByRole('button', { name: t.save });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        workload_images_retention: 5,
+      });
+    });
+
+    it('does not send the retention when it was not edited', async () => {
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_images_retention: 3 }),
+      );
+      await screen.findByLabelText(t.systemWorkloadImagesRetentionLabel);
+      fireEvent.change(screen.getByLabelText(t.systemWorkloadContainerIdleTimeoutLabel), {
+        target: { value: '120' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalledTimes(1));
+      expect(updateSystemSettings.mock.calls[0][0]).not.toHaveProperty('workload_images_retention');
+    });
+
+    it('shows the invalid-range error and the backend refusal', async () => {
+      const err = new PortalApiError(400, 'system.workload_images_retention_invalid', 'invalid');
+      const { updateSystemSettings } = renderSystemSettings(
+        makeSettings({ workload_images_retention: 3 }),
+      );
+      const field = (await screen.findByLabelText(
+        t.systemWorkloadImagesRetentionLabel,
+      )) as HTMLInputElement;
+      const save = screen.getByRole('button', { name: t.save });
+      fireEvent.change(field, { target: { value: '0' } });
+      expect(screen.getByText(t.errorWorkloadImagesRetentionInvalid)).toBeInTheDocument();
+      expect(save).toBeDisabled();
+      fireEvent.change(field, { target: { value: '101' } });
+      expect(save).toBeDisabled();
+
+      updateSystemSettings.mockRejectedValueOnce(err);
+      fireEvent.change(field, { target: { value: '7' } });
+      fireEvent.click(save);
+      expect(await screen.findByText(formatPortalError(err, t))).toBeInTheDocument();
+    });
+  });
+
   describe(`SystemSettings vendor subscriptions [${locale}]`, () => {
     it('places the subscriptions toggle directly beneath the providers toggle, ON by default', async () => {
       renderSystemSettings(makeSettings());

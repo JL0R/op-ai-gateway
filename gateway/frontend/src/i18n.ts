@@ -971,6 +971,95 @@ const de = {
     'Docker-Container einmal definieren und auf einem Workload-Server ausführen. Das Gateway reicht Anfragen unter /containers/<Slug>/ an den Container weiter.',
   workloadContainersListTitle: 'Container-Liste',
   workloadContainersEmpty: 'Noch keine Container definiert.',
+  workloadImages: 'Workload-Images',
+  workloadImagesIntro:
+    'Container-Images, die auf Storage-Servern als geprüfte OCI-Archive liegen. Jede Version hat eine feste Referenz, die du in einer Container-Definition als Image einträgst; der Workload-Server lädt sie direkt vom Storage-Server, nie aus einer Registry.',
+  workloadImagesListTitle: 'Images',
+  workloadImagesEmpty: 'Noch keine Images vorhanden. Lade ein Image-Archiv hoch, um zu beginnen.',
+  workloadImagesColImage: 'Image',
+  workloadImagesColLatest: 'Neueste Version',
+  workloadImagesColPlatforms: 'Plattformen',
+  workloadImagesColInUse: 'In Verwendung',
+  workloadImagesColVersions: 'Versionen',
+  workloadImagesNoLatest: 'Keine fertige Version',
+  workloadImagesOpen: 'Details öffnen',
+  workloadImagesBack: 'Zurück zur Liste',
+  workloadImageUploadAction: 'Image hochladen',
+  workloadImageDetailTitle: (name: string) => `Versionen von ${name}`,
+  workloadImageNoVersions: 'Dieses Image hat keine sichtbaren Versionen mehr.',
+  workloadImageVersionPending: 'Noch ohne Metadaten (wird verarbeitet oder fehlgeschlagen)',
+  workloadImageLabelLabel: 'Bezeichnung',
+  workloadImageOriginLabel: 'Herkunft',
+  workloadImageOriginUpload: 'Upload',
+  workloadImageOriginBuild: 'Referenz-Build',
+  workloadImageReferenceLabel: 'Referenz',
+  workloadImageCopyReference: 'Referenz kopieren',
+  workloadImagePlatformsLabel: 'Plattformen',
+  workloadImageStorageLabel: 'Storage-Server',
+  workloadImageUsedByLabel: 'Verwendet von',
+  workloadImageNotUsed: 'Keine deiner Container-Definitionen nutzt diese Version.',
+  workloadImageLayers: (n: number) => `${n} Layer`,
+  workloadImageUploadTitle: 'Image hochladen',
+  workloadImageUploadServer: 'Storage-Server',
+  workloadImageUploadNoServers:
+    'Kein Storage-Server, den du verwaltest, kann Images speichern. Der Agent muss storage_images unterstützen; aktualisiere ihn gegebenenfalls.',
+  workloadImageUploadName: 'Image-Name',
+  workloadImageUploadNameHelp:
+    'Kleinbuchstaben, Ziffern, Punkt, Unterstrich und Bindestrich; maximal 63 Zeichen.',
+  workloadImageUploadVersion: 'Version',
+  workloadImageUploadChoose: 'Archiv wählen (.tar)',
+  workloadImageUploadFileHelp:
+    'Ein OCI-Layout als .tar, zum Beispiel aus „docker save“ oder „skopeo copy … oci-archive:“.',
+  workloadImageUploadErrName: 'Der Image-Name ist ungültig.',
+  workloadImageUploadErrVersion: 'Die Version ist ungültig.',
+  workloadImageUploadErrFile: 'Wähle ein nicht leeres .tar-Archiv.',
+  workloadImageUploadStart: 'Hochladen',
+  workloadImageUploadCancel: 'Upload abbrechen',
+  workloadImageUploadClose: 'Schließen',
+  workloadImageUploadProcessing: 'Upload abgeschlossen, der Storage-Server prüft das Image …',
+  workloadImageUploadDone: 'Das Image ist hochgeladen und geprüft.',
+  workloadImageUploadFailed: 'Das Image wurde abgelehnt.',
+  systemWorkloadImagesRetentionLabel: 'Aufbewahrte Image-Versionen',
+  systemWorkloadImagesRetentionHelp:
+    'Wie viele fertige Versionen jedes Workload-Images der Storage-Server behält; ältere, ungenutzte Versionen werden entfernt. 1 bis 100, Standard 3.',
+  errorWorkloadImagesRetentionInvalid:
+    'Die Anzahl aufbewahrter Versionen muss zwischen 1 und 100 liegen.',
+  storageCatalogImages: 'Images',
+  storageKindImage: 'Image',
+  errorStorageImageInvalid:
+    'Die Image-Angaben sind ungültig. Prüfe Name, Version und das Archivformat.',
+  errorStorageImagesUnsupported:
+    'Der Agent dieses Storage-Servers kann keine Container-Images speichern. Aktualisiere den Agent.',
+  errorImageDuplicate:
+    'Dieses Image ist bereits vorhanden und wurde nicht erneut gespeichert. Verwende die vorhandene Version.',
+  errorWorkloadImageNotFound:
+    'Dieses Image gibt es nicht oder du darfst keine Version davon sehen.',
+  errorWorkloadImageRequestFailed:
+    'Die Workload-Images konnten nicht geladen werden. Versuche es erneut.',
+  errorContainerImageReferenceInvalid:
+    'Die Image-Referenz ist ungültig. Für ein Image vom Storage-Server kopiere die Referenz aus der Workload-Images-Ansicht unverändert.',
+  errorImageArchiveCorrupt:
+    'Das Archiv ist beschädigt oder kein gültiges Tar. Exportiere das Image erneut und lade es noch einmal hoch.',
+  errorImageBlobMissing:
+    'Im Archiv fehlt eine Datei, auf die das Image verweist. Exportiere das Image vollständig erneut.',
+  errorImageDigestMismatch:
+    'Der Inhalt einer Datei im Archiv passt nicht zu ihrem Digest. Das Archiv ist beschädigt; exportiere es erneut.',
+  errorImageForeignLayer:
+    'Das Image verweist auf Layer, die von anderswo geladen werden müssten. Baue es ohne fremde Layer, sodass alle Layer im Archiv liegen.',
+  errorImageManifestInvalid:
+    'Das Manifest des Images ist ungültig. Baue das Image neu und exportiere es als OCI-Archiv.',
+  errorImageMediaType:
+    'Das Archiv enthält einen Medientyp, der nicht unterstützt wird. Verwende ein OCI- oder Docker-v2-Image mit gzip- oder unkomprimierten Layern.',
+  errorImageNoPlatform:
+    'Das Archiv enthält keine Variante für linux/amd64 oder linux/arm64. Baue das Image für mindestens eine dieser Plattformen.',
+  errorImagePlatformDuplicate:
+    'Das Archiv enthält dieselbe Plattform mehrfach. Baue es so, dass jede Plattform nur einmal vorkommt.',
+  errorImageTooLarge:
+    'Das Image ist größer als erlaubt. Verkleinere es, zum Beispiel mit einem schlankeren Basis-Image.',
+  errorImageTooManyBlobs:
+    'Das Image besteht aus zu vielen Dateien. Fasse Layer zusammen und exportiere es erneut.',
+  errorImageUnexpectedEntry:
+    'Das Archiv enthält einen Eintrag, der in einem OCI-Layout nicht vorkommen darf. Exportiere das Image als OCI-Archiv.',
   workloadContainerCreate: 'Container anlegen',
   workloadContainerEditTitle: 'Container bearbeiten',
   workloadContainerNameLabel: 'Name',
@@ -8023,6 +8112,91 @@ const en: PortalMessages = {
     'Define Docker containers once and run them on a workload server. The gateway forwards requests under /containers/<slug>/ to the container.',
   workloadContainersListTitle: 'Container list',
   workloadContainersEmpty: 'No containers defined yet.',
+  workloadImages: 'Workload images',
+  workloadImagesIntro:
+    'Container images held on storage servers as verified OCI archives. Every version has a pinned reference you enter as the image of a container definition; the workload server fetches it straight from the storage server, never from a registry.',
+  workloadImagesListTitle: 'Images',
+  workloadImagesEmpty: 'No images yet. Upload an image archive to get started.',
+  workloadImagesColImage: 'Image',
+  workloadImagesColLatest: 'Latest',
+  workloadImagesColPlatforms: 'Platforms',
+  workloadImagesColInUse: 'In use',
+  workloadImagesColVersions: 'Versions',
+  workloadImagesNoLatest: 'No ready version',
+  workloadImagesOpen: 'Open details',
+  workloadImagesBack: 'Back to the list',
+  workloadImageUploadAction: 'Upload image',
+  workloadImageDetailTitle: (name: string) => `Versions of ${name}`,
+  workloadImageNoVersions: 'This image has no visible versions any more.',
+  workloadImageVersionPending: 'No metadata yet (still processing or failed)',
+  workloadImageLabelLabel: 'Label',
+  workloadImageOriginLabel: 'Origin',
+  workloadImageOriginUpload: 'Upload',
+  workloadImageOriginBuild: 'Reference build',
+  workloadImageReferenceLabel: 'Reference',
+  workloadImageCopyReference: 'Copy reference',
+  workloadImagePlatformsLabel: 'Platforms',
+  workloadImageStorageLabel: 'Storage servers',
+  workloadImageUsedByLabel: 'Used by',
+  workloadImageNotUsed: 'None of your container definitions uses this version.',
+  workloadImageLayers: (n: number) => `${n} layers`,
+  workloadImageUploadTitle: 'Upload an image',
+  workloadImageUploadServer: 'Storage server',
+  workloadImageUploadNoServers:
+    'None of the storage servers you manage can hold images. The agent must support storage_images; update it if needed.',
+  workloadImageUploadName: 'Image name',
+  workloadImageUploadNameHelp:
+    'Lowercase letters, digits, dot, underscore and hyphen; at most 63 characters.',
+  workloadImageUploadVersion: 'Version',
+  workloadImageUploadChoose: 'Choose archive (.tar)',
+  workloadImageUploadFileHelp:
+    'An OCI layout as a .tar, for example from "docker save" or "skopeo copy ... oci-archive:".',
+  workloadImageUploadErrName: 'The image name is not valid.',
+  workloadImageUploadErrVersion: 'The version is not valid.',
+  workloadImageUploadErrFile: 'Choose a non-empty .tar archive.',
+  workloadImageUploadStart: 'Upload',
+  workloadImageUploadCancel: 'Cancel upload',
+  workloadImageUploadClose: 'Close',
+  workloadImageUploadProcessing: 'Upload finished, the storage server is verifying the image ...',
+  workloadImageUploadDone: 'The image is uploaded and verified.',
+  workloadImageUploadFailed: 'The image was rejected.',
+  systemWorkloadImagesRetentionLabel: 'Image versions kept',
+  systemWorkloadImagesRetentionHelp:
+    'How many ready versions of each workload image a storage server keeps; older versions that nothing uses are removed. 1 to 100, default 3.',
+  errorWorkloadImagesRetentionInvalid: 'The number of versions to keep must be between 1 and 100.',
+  storageCatalogImages: 'Images',
+  storageKindImage: 'Image',
+  errorStorageImageInvalid:
+    'The image details are not valid. Check the name, the version and the archive format.',
+  errorStorageImagesUnsupported:
+    'The agent of this storage server cannot store container images. Update the agent.',
+  errorImageDuplicate:
+    'This image already exists and was not stored again. Use the existing version.',
+  errorWorkloadImageNotFound: 'This image does not exist, or you may not see any version of it.',
+  errorWorkloadImageRequestFailed: 'The workload images could not be loaded. Try again.',
+  errorContainerImageReferenceInvalid:
+    'The image reference is not valid. For an image from a storage server, copy the reference unchanged from the Workload images view.',
+  errorImageArchiveCorrupt:
+    'The archive is damaged or not a valid tar. Export the image again and upload it again.',
+  errorImageBlobMissing:
+    'The archive lacks a file the image refers to. Export the complete image again.',
+  errorImageDigestMismatch:
+    'The content of a file in the archive does not match its digest. The archive is damaged; export it again.',
+  errorImageForeignLayer:
+    'The image refers to layers that would have to be downloaded from elsewhere. Build it without foreign layers so that every layer is inside the archive.',
+  errorImageManifestInvalid:
+    'The image manifest is not valid. Rebuild the image and export it as an OCI archive.',
+  errorImageMediaType:
+    'The archive contains an unsupported media type. Use an OCI or Docker v2 image with gzip or uncompressed layers.',
+  errorImageNoPlatform:
+    'The archive holds no variant for linux/amd64 or linux/arm64. Build the image for at least one of those platforms.',
+  errorImagePlatformDuplicate:
+    'The archive contains the same platform more than once. Build it so that every platform appears only once.',
+  errorImageTooLarge:
+    'The image is larger than allowed. Make it smaller, for example with a slimmer base image.',
+  errorImageTooManyBlobs: 'The image consists of too many files. Merge layers and export it again.',
+  errorImageUnexpectedEntry:
+    'The archive contains an entry that does not belong in an OCI layout. Export the image as an OCI archive.',
   workloadContainerCreate: 'Create container',
   workloadContainerEditTitle: 'Edit container',
   workloadContainerNameLabel: 'Name',

@@ -25,8 +25,8 @@ export const STORAGE_MODEL_CATEGORIES = [
 ] as const;
 export type StorageModelCategory = (typeof STORAGE_MODEL_CATEGORIES)[number];
 
-export type StoragePackageKind = 'binary' | 'model';
-export type StorageArchiveFormat = 'zip' | 'tar.gz';
+export type StoragePackageKind = 'binary' | 'model' | 'image';
+export type StorageArchiveFormat = 'zip' | 'tar.gz' | 'oci';
 
 export interface StoragePackageFile {
   rel_path: string;
@@ -77,6 +77,30 @@ export interface StoragePackage {
   // Shared packages that already hold some of this package's contents (the
   // sha256 of those) and that it does not depend on yet.
   shared_suggestions: StorageSharedSuggestion[];
+  // An image package's metadata; absent or null for other kinds and while an
+  // image has none yet.
+  image?: StorageImage | null;
+}
+
+export interface StorageImagePlatform {
+  platform: string;
+  manifest_digest: string;
+  config_digest: string;
+  bytes: number;
+  layers: number;
+  created: string;
+}
+
+// The pinned reference is op-images.invalid/<name>@<index digest>.
+export interface StorageImage {
+  index_digest: string;
+  reference: string;
+  platforms: StorageImagePlatform[];
+  version_label: string;
+  // upload or reference_build; built_at and git_revision are a reference build's.
+  origin: string;
+  built_at: string | null;
+  git_revision: string;
 }
 
 export interface StorageSharedSuggestion {
@@ -104,6 +128,9 @@ export interface StorageAgentStatus {
   // The agent can list and download GitHub releases; false hides the GitHub
   // sources and their download dialog.
   github: boolean;
+  // The agent can hold container image packages (storage_images); false
+  // refuses an image upload. Optional so older fixtures compile.
+  images?: boolean;
 }
 
 // One content (by SHA-256) every compared package holds; paths maps each
@@ -193,21 +220,22 @@ export interface UploadFileRequest {
   rel_path: string;
   size: number;
   // Optional: 64 lowercase hex digits; the agent fails the upload on a mismatch.
-  expected_sha256: string;
+  expected_sha256?: string;
 }
 
 export interface StorageUploadRequest {
   kind: StoragePackageKind;
-  // A model's category; '' for a binary.
-  category: string;
+  // A model's category; '' for a binary. Left out for an image.
+  category?: string;
   name: string;
-  // A binary's version (required); a model's is optional.
+  // A binary's version (required); a model's is optional; an image's is required.
   version: string;
-  // Optional, a safe segment; a model's variant needs a version.
-  variant: string;
+  // Optional, a safe segment; a model's variant needs a version. Left out for an image.
+  variant?: string;
   // A binary's platform (linux-x86_64 ...); '' when unknown and for a model.
-  platform: string;
-  // A binary's archive format; '' for a model.
+  // Left out for an image.
+  platform?: string;
+  // A binary's archive format; '' for a model; oci for an image.
   archive_format: StorageArchiveFormat | '';
   // Makes the package a shared package other packages can depend on.
   shared?: boolean;

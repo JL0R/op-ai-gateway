@@ -113,6 +113,8 @@ export function SystemSettings({
   const [pendingMcpRetention, setPendingMcpRetention] = useState<string | null>(null);
   // The container path's idle timeout (seconds). Null = untouched.
   const [pendingWorkloadIdleTimeout, setPendingWorkloadIdleTimeout] = useState<string | null>(null);
+  // Ready versions kept per workload image (1..100). Null = untouched.
+  const [pendingImagesRetention, setPendingImagesRetention] = useState<string | null>(null);
   const [pendingMirrorEnabled, setPendingMirrorEnabled] = useState<boolean | null>(null);
   const [pendingVendorRoutingMode, setPendingVendorRoutingMode] =
     useState<VendorAccountRoutingMode | null>(null);
@@ -225,6 +227,11 @@ export function SystemSettings({
     Number.isInteger(workloadIdleTimeoutNum) &&
     workloadIdleTimeoutNum >= 60 &&
     workloadIdleTimeoutNum <= 86400;
+  const imagesRetentionValue =
+    pendingImagesRetention ?? String(settings?.workload_images_retention ?? 3);
+  const imagesRetentionNum = Number(imagesRetentionValue);
+  const imagesRetentionValid =
+    Number.isInteger(imagesRetentionNum) && imagesRetentionNum >= 1 && imagesRetentionNum <= 100;
   const mcpEnabled = pendingMcpEnabled ?? settings?.mcp_enabled ?? false;
   // The RAW stored flag: kept and saved while workload is off, where it has no effect.
   const agentsEnabled = pendingAgentsEnabled ?? settings?.agents_enabled ?? false;
@@ -349,6 +356,9 @@ export function SystemSettings({
         ...(pendingWorkloadIdleTimeout !== null
           ? { workload_container_idle_timeout_seconds: workloadIdleTimeoutNum }
           : {}),
+        ...(pendingImagesRetention !== null
+          ? { workload_images_retention: imagesRetentionNum }
+          : {}),
         vendor_account_routing_mode: vendorRoutingMode,
         // Only when edited: the loaded value is the EFFECTIVE one, so re-sending it
         // on every unrelated save would pin today's built-in default and stop a
@@ -396,6 +406,7 @@ export function SystemSettings({
       setPendingMirrorEnabled(null);
       setPendingWorkloadEnabled(null);
       setPendingWorkloadIdleTimeout(null);
+      setPendingImagesRetention(null);
       setPendingMcpEnabled(null);
       setPendingAgentsEnabled(null);
       setPendingMcpRetention(null);
@@ -699,6 +710,21 @@ export function SystemSettings({
                 : t.errorWorkloadContainerIdleTimeoutInvalid
             }
             inputProps={{ min: 60, max: 86400, step: 1 }}
+            sx={{ mt: 2 }}
+          />
+          <Field
+            id="system-workload-images-retention"
+            type="number"
+            label={t.systemWorkloadImagesRetentionLabel}
+            value={imagesRetentionValue}
+            onChange={(event) => setPendingImagesRetention(event.target.value)}
+            error={!imagesRetentionValid}
+            helperText={
+              imagesRetentionValid
+                ? t.systemWorkloadImagesRetentionHelp
+                : t.errorWorkloadImagesRetentionInvalid
+            }
+            inputProps={{ min: 1, max: 100, step: 1 }}
             sx={{ mt: 2 }}
           />
         </Panel>
@@ -1112,6 +1138,7 @@ export function SystemSettings({
               !intervalValid ||
               !agentPresenceTimeoutValid ||
               !workloadIdleTimeoutValid ||
+              !imagesRetentionValid ||
               !mcpRetentionValid ||
               !currencyFactorValid ||
               !energyPricePerKwhValid ||

@@ -22,6 +22,7 @@ import {
   FolderOpen,
   HardDrive,
   KeyRound,
+  Layers,
   Vault as VaultIcon,
   LayoutDashboard,
   MessageSquare,
@@ -53,6 +54,7 @@ import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
+import { WorkloadImagesView } from './WorkloadImagesView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { McpConnectionsView } from './McpConnectionsView';
 import { McpServersView } from './McpServersView';
@@ -385,6 +387,16 @@ export const viewRegistry: Record<View, ViewEntry> = {
         )}
       />
     ),
+  },
+  // Container images held on storage servers and deployed to workload servers
+  // by a pinned reference: needs both modules.
+  workloadImages: {
+    id: 'workloadImages',
+    labelKey: 'workloadImages',
+    href: '/workload-images',
+    icon: Layers,
+    gate: (ctx) => ctx.workloadEnabled && ctx.storageEnabled,
+    render: (ctx) => <WorkloadImagesView t={ctx.t} api={ctx.api} />,
   },
   // MCP servers (built-in web search and image tools served through the MCP
   // endpoint): managing instances needs the admin scope, and the whole area the
