@@ -11,7 +11,7 @@ the server, and the server's agent imports it into its local Docker daemon or pr
 its VM backend. A definition that names the image then starts from that local copy; the
 reserved host is never pulled.
 
-This chapter describes what the first four stages of that feature do. The first: the reference
+This chapter describes what the five stages of that feature do. The first: the reference
 form, the storage kind and its on-disk layout, the upload and its verification, the catalog and
 its "latest", retention ([§1](#1-the-reference-form) to [§5](#5-retention)). The second: the
 rollout and its predicted refusals ([§8](#8-rollout-to-workload-servers)), the copy onto the
@@ -25,8 +25,10 @@ auto-rollback ([§17](#17-switching-image-versions)). The fourth: the **referenc
 agent-builder packs the reference image deterministically), its **automatic import** onto the
 image storage servers and the **pre-copy** of a new version to the servers that run an older one
 ([§19](#19-the-reference-build-and-the-automatic-import)). The API, the portal view, the failure
-table, the operator notes and the codes cover all four. The last stage (the monitoring) is listed
-in [§18](#18-later-phases); nothing in it is described as behaviour here.
+table, the operator notes and the codes cover all five. The fifth: the **monitoring**, one state
+model with stable codes, drift with its self-heal, stall detection, the problems list and the
+attention badge ([§18](#18-monitoring)); every code with its operator text and remedy is in
+[§20](#20-codes-and-remedies).
 
 Decision records: [ADR-198](../09-architecture-decisions.md#adr-198--workload-images-are-storage-packages-kept-as-a-canonical-oci-layout-and-referenced-under-the-reserved-host-op-imagesinvalid)
 (the storage kind and the reference form),
@@ -35,7 +37,9 @@ Decision records: [ADR-198](../09-architecture-decisions.md#adr-198--workload-im
 [ADR-200](../09-architecture-decisions.md#adr-200--a-definition-switches-image-versions-through-recorded-switches-agent-definitions-switch-gateway-side-when-no-session-is-live-generic-and-mcp-definitions-agent-side-when-idle)
 (switching) and
 [ADR-201](../09-architecture-decisions.md#adr-201--the-reference-images-are-built-as-stages-of-the-agent-builder-and-packed-deterministically-with-volatile-metadata-kept-out-of-the-image)
-(the reference build).
+(the reference build) and
+[ADR-202](../09-architecture-decisions.md#adr-202--workload-images-keep-one-state-model-with-stable-codes-drift-heals-itself-at-most-three-times-a-day-and-every-problem-is-listed-in-the-portal)
+(the monitoring).
 Related chapters: [Storage Servers](storage-servers.md) (the catalog, uploads, ledger and
 copy jobs this builds on) and [Workload Containers](workload-containers.md) (the definitions
 that pin an image, the agent's local image policy and the VM backend).
@@ -118,10 +122,23 @@ move onto the storage servers, which the deployment already has.
 - The pre-copy delivers a version to a server **once**: it never retries a copy that finished,
   and never starts a copy a predicted refusal stops.
 
+**Guarantees** (the fifth stage, the monitoring):
+
+- Every step (the build, the import, the copy and the local import per server, the switch) keeps a
+  persisted record and reports a fixed code; nothing that can go wrong is visible only in a log.
+  A code never carries a request value, a path, a registry URL or daemon text.
+- A version the gateway wants on a server and the server lost is copied again by the gateway, at
+  most **three times per 24 hours** per version and server, spaced by a backoff; after that it waits
+  as `failed` with `image.drift_retries_exhausted` until an operator retries it.
+- An image the agent reports `failed` keeps the agent's code and is never retried by the gateway on
+  its own, and a copy that stalled twice stays failed until an operator retries it.
+- Every open problem is listed in one place, from the persisted states on every read; only the
+  dismissals are stored, and a problem that recurs is a new one.
+
 **Not in scope of these stages:** changing any agent-local image policy (the allowlist `workload_docker_allowed_images` stays the
 only gate, [Workload Containers](workload-containers.md)), building images inside the gateway (the agent-builder builds them),
-pulling images from a registry into storage, re-copying an image a server lost (drift and
-self-heal), and signatures or attestations (the trust root is the operator's own build plus the
+pulling images from a registry into storage, notifications outside the portal (e-mail, webhooks),
+maintenance windows, and signatures or attestations (the trust root is the operator's own build plus the
 authenticated upload; digests bind every step after that).
 
 | Question | Chosen | Rejected, and why |
@@ -145,6 +162,9 @@ authenticated upload; digests bind every step after that).
 | What makes the digest reproducible | **A packer** that writes one canonical layer per platform with sorted entries, epoch mtimes and volatile paths stripped ([§19.2](#192-the-packer-and-the-build-manifest)) | The layers `docker build` exports: they carry build-time metadata, so every build would be a new version |
 | How the reference image gets into storage | **The gateway uploads it itself** from the agents volume after an update, through the normal upload, onto the image storage servers ([§19.4](#194-the-automatic-import-and-its-backoff)) | A manual upload of the build: the step that was forgotten for the registry |
 | How a new version reaches the servers that use an older one | **A pre-copy** queued by the system once per server, so a later switch finds the image ready ([§19.6](#196-the-pre-copy)) | Copying on switch only: every switch would wait for a copy |
+| What happens when a server loses an image | **A self-heal copy**, at most three per version and server in 24 hours, then `image.drift_retries_exhausted` and an operator's retry ([§18.2](#182-drift-and-the-self-heal)) | Copying until it holds: a server that cannot keep an image would copy gigabytes in a loop. Showing `missing` only: the loss would wait for a person |
+| A copy that stops moving | **Cancelled after 10 minutes without progress and retried once**, the retry's stall fails it ([§18.3](#183-stalls)) | Waiting: a hung transfer holds the version's state for ever. Retrying without a limit: a broken network path is retried for ever |
+| Where problems are shown | **One list computed on every read**, with dismissals as the only stored part, shown as a panel, a column and a badge ([§18.4](#184-the-problems-list)) | Stored problem rows: their own resolve logic, able to disagree with the states they describe. E-mail or webhooks: outside this project, the monitoring stays in the portal |
 
 ## 1. The reference form
 
@@ -189,7 +209,7 @@ variant or platform; the platform set is metadata.
 | `version` | required, a safe segment; an operator's own label (the portal defaults it to the upload time, `YYYYMMDD-HHMM`) |
 | Files | the canonical OCI layout: `oci-layout`, `index.json` and `blobs/sha256/<64 hex>`, one file per distinct blob |
 | On disk (agent) | `<binaries root>/.images/<name>/<version>/` (`oci-layout`, `index.json`, `blobs/sha256/<hex>`) |
-| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 172](../reference/data-model.md#4-migration-history-174-migrations)) |
+| Metadata | `storage_packages.image_json` ([Data Model](../reference/data-model.md#storage-servers), [migration 172](../reference/data-model.md#4-migration-history-175-migrations)) |
 | Agent feature | `storage_images`, since agent 0.43.0 ([Agent Runtime §7](agent-runtime-manager.md#7-feature-negotiation)) |
 
 The layout lives below the **binaries directory** (`storage_binaries_dir`); a storage server
@@ -338,13 +358,15 @@ The catalog routes answer `GET` only, the rollout and switch routes `POST` only,
 
 | Route | Answer |
 |---|---|
-| `GET /api/portal/workload-images` | `{"data":[…]}`, one item per image name, ordered by name: `name`, `latest_version` (empty while none is ready), `latest_index_digest`, `versions`, `platforms` (of the latest version), `in_use` |
+| `GET /api/portal/workload-images` | `{"data":[…]}`, one item per image name, ordered by name: `name`, `latest_version` (empty while none is ready), `latest_index_digest`, `versions`, `platforms` (of the latest version), `in_use`, `problems` (the open problems of the image the caller sees, info rows not counted, [§18.4](#184-the-problems-list)) |
 | `GET /api/portal/workload-images/{name}` | One image: `name`, `latest_version` and `versions[]` newest first, each with `version`, `reference`, `index_digest`, `image` (the package's image metadata), `created_at`, `storage[]` (`server_id`, `server_name`, `package_id`, `state`), `used_by[]` (`container_id`, `name`, `workload_type`, `server_id`, `server_name`, `image_auto_update`, `latest_applied_switch`, [§17.8](#178-moving-onto-the-catalog-hints-and-the-picker)) and `servers[]`, the version's row of the matrix ([§13](#13-states-and-the-matrix)) |
 | `POST /api/portal/workload-images/{name}/versions/{version}/rollouts` | Body `{"server_ids":[…]}`, 1 to 32 workload servers (each a safe segment; a repeated id counts once, request order kept). Answers `{"data":[…]}`, one row per server: `server_id`, `server_name`, `platform` (the image platform the server would receive, empty when its host platform is unknown), `bytes` (that platform's bytes), `eligible`, `reason` (the refusal code), `remedy` (what to do about it) and `job_id`. Without a query it is a **preview**; with `?confirm=1` every eligible row gets its queued copy job ([§8](#8-rollout-to-workload-servers)) |
 | `POST /api/portal/workload-images/switches` | Body `{"definition_ids":[…], "name", "to_version"}`: 1 to 64 definitions (each a safe segment; a repeated id counts once, request order kept), an image name, and a version (empty for the latest). Without a query a **preview**, `{"data":[…]}` with one row per definition: `definition_id`, `definition_name`, `workload_type`, `server_id`, `server_name`, `from_image`, `from_version` (empty for a reference the catalog does not know), `to_image`, `to_version`, `ready_on_server`, `wait_reason` (`image.not_ready_on_server` while the target is not ready there), `live_sessions` (an agent definition's live sessions), `live_instances` (what the agent reports pulling, starting or running), `refusal` (`image.no_platform` or `image.not_allowed`). With `?confirm=1` the switches are recorded and applied or queued, and the answer is `{"data":[…]}` with one recorded switch per definition that got one ([§17.2](#172-preview-apply-and-the-editors)) |
 | `POST /api/portal/workload-images/switches/{id}/rollback` | Rolls the switch back ([§17.7](#177-rollback)); answers the recorded rollback switch |
 | `POST /api/portal/workload-images/switches/{id}/force` | "Switch now": applies a `waiting_idle` switch at once ([§17.3](#173-who-waits-the-idle-rules-per-kind)); answers the switch |
 | `GET /api/portal/workload-image-choices` | The editors' picker: `{"data":[{name, versions:[{version, reference, built_at, latest}]}]}`, every image with a ready version with metadata, by name, versions newest first (`built_at` is what "newest" compares: the build time, else when the version was first catalogued). It shows names, versions and references only, so it needs no storage right; with the storage module off the list is empty ([§17.8](#178-moving-onto-the-catalog-hints-and-the-picker)) |
+| `GET /api/portal/workload-image-problems` | The open problems the caller sees, `{"data":[{key, kind, severity, code, server_id, server_name, image, version, definition_id, job_id, switch_id, remedy, since, actions, retry_at?}]}` ([§18.4](#184-the-problems-list)) |
+| `POST /api/portal/workload-image-problems/{key}/retry`, `…/{key}/dismiss` | Run an action of a problem; `204`. `404 workload_image.problem_not_found`, `409 workload_image.problem_action_unavailable`, `409 workload_image.retry_refused` ([§18.4](#184-the-problems-list)) |
 | `GET /api/portal/workload-image-imports` | The state of the reference image import ([§19.5](#195-the-import-view-and-import-now)) |
 | `POST /api/portal/workload-image-imports` | "Import now" ([§19.5](#195-the-import-view-and-import-now)); `202` without a body |
 | `PUT /api/portal/storage-servers/{id}/workload-images` | Body `{"enabled":true|false}`: marks or unmarks the storage server as an image storage server ([§19.3](#193-the-image-storage-servers)); `204` |
@@ -533,7 +555,7 @@ chosen source, natively (no WSL target), through the same insert as a storage ca
   `image_layers` (the platform's layer count), `image_other_blobs` (the manifest and config
   digests of the image's other platforms) and `reason` (`rollout`, or `switch` for the copy a
   switch or an editor save needs, [§17.2](#172-preview-apply-and-the-editors); `pre_copy` for the
-  pre-copy of a new version, [§19.6](#196-the-pre-copy); `self_heal` is reserved for the monitoring stage). The package platform of the snapshot is the
+  pre-copy of a new version, [§19.6](#196-the-pre-copy); `self_heal` for the copy the drift self-heal queues, [§18.2](#182-drift-and-the-self-heal)). The package platform of the snapshot is the
   image platform;
 - `bytes_total` is the platform's bytes plus `oci-layout`, `index.json` and the index blob;
 - a package that changed or became busy since the verdict is that row's code
@@ -857,7 +879,14 @@ was there):
 | done | `failed` | `failed`, with the agent's code |
 | done | `importing`, `preparing` | `importing`, `preparing` |
 | done | none, and no sample of the server arrived after the job finished (gateway receive time) | `importing` |
-| done | none in a later sample, or `missing` | no state |
+| done | none in a later sample, or `missing` | `missing` while the gateway wants the version there and the sample judges the copy ([§18.2](#182-drift-and-the-self-heal)), else no state |
+| running | no progress for 10 minutes in a phase that can stall | `stalled` ([§18.3](#183-stalls)) |
+| done, or failed but not by a stall | the agent reports it `missing`, or leaves it out of a sample that has an images block | `missing`; `failed` with `image.drift_retries_exhausted` once the self-heal bound is used up |
+
+The two states of the monitoring, `missing` and `stalled`, are judged from the same copy job and the
+newest sample ([§18](#18-monitoring)). A cancelled copy never decides a state, so a version whose
+only copies were cancelled and that the agent reports `missing` has no state below the self-heal
+bound, and `failed` with `image.drift_retries_exhausted` at it.
 
 A done copy the agent has **not reported yet** reads `importing` until a sample received after
 the job finished says otherwise: the agent reports an image's status only with its next sample.
@@ -874,7 +903,7 @@ right on ([§6](#6-api)).
 |---|---|
 | Agent stopped between the commit and the end of the import | The record stays; the job, still in the document, hands it over again at start ([§9](#9-the-copy-on-the-workload-server)). A job the gateway dropped meanwhile loses its record at the startup reconcile or after the first live document |
 | Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample |
-| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout. The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again. No automatic re-copy in this stage |
+| Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The gateway shows no state for the version and admits a new rollout. The state is `missing` and the self-heal queues a copy, within its bound ([§18.2](#182-drift-and-the-self-heal)). The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again |
 | Docker image store switched (classic to containerd) | The entries of the old store read `missing` |
 | Image in use at collection | Docker refuses the removal; the entry is kept and retried at the next collection |
 | Index unreadable | Moved aside to `<index>.corrupt-<time>`; the well-formed entries are kept. Images of lost entries stay in Docker untracked |
@@ -893,7 +922,11 @@ right on ([§6](#6-api)).
 | The build manifest is unreadable, of another schema or without a valid build time | Nothing is imported from it; the import view shows `workload_image.reference_build_invalid` with the last good build marked stale; an unreadable file is not read again until its mtime changes |
 | A layout changed while it streams | The stream fails (`import.stream_failed`), the upload is cancelled, the image backs off and the manifest is read again |
 | An import the storage server or its agent fails | The image backs off on that server (one minute, doubling, at most one hour) with the job's code; a manual "import now" ignores the backoff |
-| The pre-copy's copy finished, but the image later goes missing on the server | Not delivered again by the pre-copy, which delivers once; re-delivery belongs to the monitoring stage ([§19.6](#196-the-pre-copy)) |
+| The pre-copy's copy finished, but the image later goes missing on the server | Not delivered again by the pre-copy, which delivers once; the self-heal delivers it ([§18.2](#182-drift-and-the-self-heal), [§19.6](#196-the-pre-copy)) |
+| A copy makes no progress for 10 minutes | Cancelled as `image.copy_stalled` and retried once; a stalled retry fails with the same code and waits for an operator ([§18.3](#183-stalls)) |
+| Gateway restart | The copy jobs, switches and dismissals are rows, so the self-heal bound, the copy history and the dismissals survive. The stall measure and the once-per-change log marks are in memory: a copy's 10 minutes start again from the first pass that sees it |
+| The self-heal bound used up | `failed` / `image.drift_retries_exhausted`, shown in the problems list with a retry that resets the bound ([§18.4](#184-the-problems-list)); nothing is copied until then |
+| An allowlist entry removed later | The start reads `image_not_allowed` as before, and the problems list shows the copy or the predicted refusal with the entry to add (`image.not_allowed`) |
 
 ## 15. Operator notes
 
@@ -1078,7 +1111,7 @@ auto-update and auto-rollback in `service_workload_image_autoswitch.go`, the pic
 ### 17.1 Switches, their modes and states
 
 A switch is a row of `workload_image_switches`
-([Data Model](../reference/data-model.md#workload-servers), [migration 173](../reference/data-model.md#4-migration-history-174-migrations)):
+([Data Model](../reference/data-model.md#workload-servers), [migration 173](../reference/data-model.md#4-migration-history-175-migrations)):
 `id` (`wis_` + 32 hex), the definition (`container_id`), its `server_id`, the `image_name`, the
 `from_image` and `to_image` references, `mode`, `state`, `initiated_by` (the user, or
 `system:image-rollout`), `error_code`, `created_at`, `updated_at` and `applied_at` (null until it
@@ -1236,7 +1269,7 @@ holds it.
 
 ### 17.5 Auto-update
 
-`workload_containers.image_auto_update` ([migration 174](../reference/data-model.md#4-migration-history-174-migrations),
+`workload_containers.image_auto_update` ([migration 174](../reference/data-model.md#4-migration-history-175-migrations),
 an integer 0 or 1, default 0) moves a definition to the latest catalog version automatically.
 
 - **Defaults.** A definition created without the field gets it **on** when it is an agent
@@ -1358,13 +1391,193 @@ runs on the old image until its instance is replaced. Manual switches and editor
 same window. The gate guarantees that no live session is ended by an automatic switch, not that
 the first session after it runs the new image.
 
-## 18. Later phases
+## 18. Monitoring
 
-The fifth and last stage of the same feature adds the monitoring (none of it is behaviour of
-these stages):
+The fifth stage makes every step of the feature visible and lets the gateway repair what it can.
+**Principle:** every step has a persisted state and a stable code; nothing that can go wrong is
+visible only in a log. Both modules (workload and storage) must be on, else the monitoring passes
+do nothing and the problems list is refused like the rest of the catalog.
 
-- **Monitoring:** drift detection (`missing`) with self-heal, stall detection, the warning for a
-  switch waiting for idle too long, and a problems overview.
+### 18.1 One state model
+
+Each step keeps the record it always had and reports a state and a fixed code from it:
+
+| Step | Record | States | Codes |
+|---|---|---|---|
+| Build | the manifest entry, or the manifest itself | ok, or an `error` | `pack.failed`, `pack.rootfs_missing`, `import.entry_invalid`, `workload_image.reference_build_invalid` ([§19.1](#191-the-reference-image-and-the-agent-builder), [§19.4](#194-the-automatic-import-and-its-backoff)) |
+| Import | the reference upload job | queued, running, done, failed, cancelled | `import.*`, `image.*` of the ingest, `upload.*`, `storage.*` ([§19.4](#194-the-automatic-import-and-its-backoff)) |
+| Copy and import per server | the copy job, and the phases and entry the agent reports | `queued`, `copying`, `verifying`, `importing`, `preparing`, `ready`, `failed`, `missing`, `stalled` | `copy.*`, `install.*`, `image.*` ([§13](#13-states-and-the-matrix)) |
+| Switch | the switch record | `queued`, `waiting_idle`, `applied`, `failed`, `rolled_back`, `superseded`, `cancelled` | `start_failed`, `crashed`, `backoff`, copy codes ([§17.1](#171-switches-their-modes-and-states)) |
+
+The codes are the `image.*` codes of every stage plus the existing `storage.*`, `copy.*`, `install.*`,
+`import.*` and `upload.*` ones; each has a fixed operator text and remedy in
+[§20](#20-codes-and-remedies). The rollout loop ([§17.6](#176-auto-rollback)) runs the passes of this
+section once a minute, in this order at its end: the pre-copy, the **stall detection**
+(`DetectWorkloadImageStalls`) and the **drift self-heal** (`HealWorkloadImageDrift`). A failing pass is
+logged and does not stop the next; a server whose state cannot be read is skipped for the pass.
+
+### 18.2 Drift and the self-heal
+
+**The desired set** of a workload server is what its workload document names: the references its
+definitions pin plus its held images ([§12](#12-held-images-and-collection)). The **report** is the
+`images` block of the server's newest sample ([§13](#13-states-and-the-matrix)). A version is
+**drifted** when
+
+- the newest copy of it onto the server that was not cancelled **finished**: it is done, or it failed
+  with any code but `image.copy_stalled`;
+- the server's newest sample arrived more than two minutes after that copy finished (until then the
+  agent's document may not yet hold the version, and the done copy reads `importing`);
+- that sample reports the version `missing`, or carries an images block without an entry for it (a
+  sample without an images block, from an agent that does not report images, judges nothing); and
+- the version is in the desired set.
+
+A version the agent reports `failed` keeps its code and **never drifts**, and neither does a copy that
+failed with `image.copy_stalled` (a stalled retry waits for an operator). A version the agent reports
+`missing` that no copy ever sent, or only cancelled ones, also counts, and so does a version whose copy
+an operator cancelled: while the gateway wants it there and the agent reports it missing, the self-heal
+copies it again. An unreported version whose copy never finished is not judged: there is no moment its
+silence could be measured from.
+
+**The self-heal pass** queues, for each drifted version, a copy as the system principal
+`system:image-rollout` with the reason `self_heal`, the same copy as a rollout (the plan of
+[§8](#8-rollout-to-workload-servers), with its verdicts), started together with the others of the pass
+in one NetBird policy pass. It takes no switch lock. Its bound:
+
+- at most **three** `self_heal` copies per version and server whose creation falls in the last 24
+  hours, whatever their state;
+- a backoff between them: the next may be queued 10 minutes after the first ended (or, not ended,
+  was created), and one hour after the second, so copies that fail fast do not use up the bound in
+  minutes;
+- at the bound the state is `failed` with **`image.drift_retries_exhausted`**, a warning is logged
+  once per change, and nothing is queued until an operator retries ([§18.4](#184-the-problems-list)).
+  The retry writes a **reset point** for the version and server, and the bound then counts only the
+  copies created after it.
+
+A copy whose verdict refuses it (offline, allowlist, space, no source) is not queued; the state stays
+`missing` and the pass judges again on the next tick. The remedy of a refusal is shown by the problems
+list. An agent without the feature `workload_images` or without an images block is not judged.
+
+### 18.3 Stalls
+
+The gateway measures, in memory, the progress (phase and bytes) of every running image copy onto a
+workload server, from the first pass that sees it. A copy whose progress has not changed for
+**10 minutes** in a phase that can stall (the transfer and its verification, and a phase not reported
+yet) is **stalled**: its state shows `stalled` until the pass ends it. A copy waiting for its slot on the
+agent (`queued`), and the import and the VM preparation, which run under the agent's own bounds (15 and
+6 minutes, `image.import_timeout` and `image.prepare_timeout`), are never judged a stall.
+
+- The first stall of a copy **cancels** it with `image.copy_stalled` (through the portal's job cancel
+  path) and queues **one retry** of the same version and reason as
+  `system:image-rollout`, its snapshot naming the stalled copy (`retry_of`). A self-heal copy is
+  retried only while the self-heal bound admits another attempt.
+- A stall of that retry ends it as **failed** with `image.copy_stalled`. Nothing retries it
+  automatically: neither the self-heal nor the pre-copy ([§19.6](#196-the-pre-copy)) starts another
+  copy of that version onto the server until an operator retries it.
+
+A switch that waits for its definition to be idle for **more than 24 hours** is a problem
+(`image.switch_waiting_idle`) with a "switch now" action ([§17.3](#173-who-waits-the-idle-rules-per-kind)).
+There are no maintenance windows: a definition that is never idle waits.
+
+### 18.4 The problems list
+
+`GET /api/portal/workload-image-problems` lists every open problem the caller sees, as
+`{"data":[…]}`. It is computed from the persisted states on every read; **only the dismissals are
+stored** (`workload_image_problem_dismissals`, [Data Model](../reference/data-model.md)). A row has
+`key`, `kind`, `severity` (`problem`, or `info`), `code`, `server_id`, `server_name`, `image`,
+`version`, `definition_id`, `job_id`, `switch_id`, a fixed English `remedy`, `since` and `actions`
+(never null). The list shows problems before info rows, then by kind in the order below, server name,
+image and version.
+
+| Kind | Code | Open while | Actions |
+|---|---|---|---|
+| `build_error` | the manifest entry's error (`pack.failed`, `pack.rootfs_missing`), `import.entry_invalid`, or `workload_image.reference_build_invalid` for a manifest that cannot be read (the last good build's rows stay) | the build manifest carries it | dismiss |
+| `import_failed` | the code of the newest failed or cancelled reference upload of the image onto an image storage server, or of the refusal to start one | no package of the version is ready or being written there; it is read from the persisted upload history, so a restart, or the automatic import being off, keeps it. `retry_at` is when the backoff lets the next attempt run | retry (imports now), for a caller with the manage right on the storage server |
+| `no_image_storage` | `image.no_storage_server` or `image.storage_images_unsupported` | the problem stops every import ([§19.3](#193-the-image-storage-servers)) | none |
+| `copy_failed` | the state's code (the job's or the agent's), `storage.copy_failed` without one | a version's state on a server is `failed` | retry, dismiss |
+| `stalled` | `image.copy_stalled` | a copy is stalled, or its retry stalled | retry, dismiss |
+| `drift_exhausted` | `image.drift_retries_exhausted` | the self-heal bound is used up | retry |
+| `auto_rollback` | the state that rolled the switch back (`start_failed`, `crashed`, `backoff`) | a definition's newest automatic switch is `rolled_back` | dismiss |
+| `waiting_idle` | `image.switch_waiting_idle` | a switch has waited for idle more than 24 hours | switch now |
+| `predicted_refusal` | the verdict the pre-copy meets (`image.not_allowed`, `image.no_platform`, `install.no_space`, `image.server_offline`, `copy.agent_too_old`, `copy.kind_not_configured`, `image.no_source`, …) | a server whose definitions run an older version would refuse the latest version; a version ready or on its way is none | dismiss |
+| `old_version` (info) | `image.newer_version_available` | a definition with auto-update off runs a version older than the latest | dismiss |
+
+A copy, stall or drift row is kept only while its version is catalogued **and** the gateway still
+wants it on the server (a definition pins it, or it is held: the pre-copy target of a pinned version, an
+open switch's target, a rollback, the newest delivery, a copy on its way); a version no longer wanted,
+or deleted, is no problem.
+
+**Visibility and actions.** A server's problem is visible to a caller with the workload right on the
+server, or the storage catalog read right on the storage server its copy came from; a switch's or
+definition's problem also to whoever manages the definition. The build and import problems need the
+read right on an image storage server, `no_image_storage` the read right on any storage server. A row
+offers only the actions the caller may run; `dismiss` is for whoever sees the row.
+
+**The key** is `kind|server|subject|code|id`, where the subject is the index digest (the image name for
+a build entry, empty when neither applies) and the id is the job, switch, definition or build the
+problem comes from (the manifest's mtime, or a digest of its content, for an unreadable manifest).
+A problem that recurs after a dismissal therefore has a new key. The key holds `|`, so it travels
+path-escaped.
+
+- `POST /api/portal/workload-image-problems/{key}/dismiss` hides the problem **for everyone**, and
+  dismissing again is harmless. Dismissals are global and never pruned.
+- `POST …/{key}/retry`:
+  - an `import_failed` retry imports the build now, like "import now"
+    ([§19.5](#195-the-import-view-and-import-now));
+  - a `copy_failed` or `stalled` retry queues a copy of the version onto the server for the caller
+    (the plan of [§8](#8-rollout-to-workload-servers)). A stalled copy still running is ended only
+    once the new copy's verdict admits it;
+  - a `drift_exhausted` retry queues a self-heal copy at once as the system principal, and only after
+    its verdict admits it resets the bound (the reset point is stored in the dismissals table under
+    `drift_reset|<server>|<digest>`, which no problem key starts with).
+- Both answer `204`. `404 workload_image.problem_not_found` is a key the caller sees no open problem of
+  (including a problem that closed meanwhile), `409 workload_image.problem_action_unavailable` an action
+  the problem does not offer, and `409 workload_image.retry_refused` a retry whose copy is refused, with
+  the refusal code as its message and nothing changed.
+
+The image list's `problems` ([§6](#6-api)) is the number of open problems of each image that the caller
+sees; an info row is not counted.
+
+### 18.5 The portal
+
+The Workload images view ([§7](#7-portal)) gains three things:
+
+- a **problems panel** at the top of the view. It lists the open problems with their server, image and
+  version, the code's text, the remedy, when the state began, the time of the next automatic import
+  attempt where there is one, and the actions the server offers (retry, switch now, dismiss). For
+  `image.not_allowed` it names the exact `workload_docker_allowed_images` entry and copies it. The info
+  rows are folded under "Notices". An action re-reads the list and the badge, and a stale row (404 or
+  409) is shown as an error and re-read;
+- a **"Status" column** in the image list: the number of open problems of the image, or "OK";
+- an **attention badge** with the count of open problems (info rows excluded) on the Workload images
+  navigation entry. The count is read once and then every 60 seconds while both modules are on, and
+  after an action in the panel; a failed poll keeps the last count silently.
+
+The remedies are shown in German or English by code, then by kind, mirroring the gateway's fixed
+English ones; a code outside both tables shows the server's text. The matrix ([§7](#7-portal)) shows
+the two new states, "Missing" and "Stalled".
+
+### 18.6 Logs
+
+The ServerAgent writes **one structured line per state change** of an image: the message
+`workload image: <step>` with the attributes `image` (the name), `version`, `job` (the job ids), `state`
+and `code`, each only when it has a value. Never a path, a registry URL, daemon text or a request value:
+the image is a name, the code a fixed code or reason class.
+
+### 18.7 Failure and restart behaviour
+
+The table of [§14](#14-failure-and-restart-behaviour) holds the rows of the whole feature; in short:
+
+- **Gateway restart:** the switches, jobs, catalog and dismissals are persisted, so a queued
+  auto-switch or pre-copy resumes, the self-heal bound is counted again from the copy jobs, and a
+  dismissal holds. The in-memory stall measure restarts: a running copy is judged from its first pass.
+- **Agent restart:** the ledger reconciles the staged and committed images, the persisted image index
+  re-attaches Docker images by ID and the prepared VM images, and every entry is re-verified before the
+  next sample. An image gone meanwhile is reported `missing` and healed.
+- **Storage server offline:** a copy takes another image storage server that holds the version, else
+  it waits as `queued` with the reason (`image.no_source`).
+- **Docker pruned by hand:** `missing` at the next sample or start, then the self-heal, within its bound.
+- **Allowlist entry removed later:** the start reads `image_not_allowed` as before, and the problems
+  list shows the refusal with the entry.
 
 ## 19. The reference build and the automatic import
 
@@ -1569,14 +1782,137 @@ The pre-copy **delivers a version to a server once**. A server is skipped when
 - L is ready there, or a copy of it is queued or running;
 - a copy of L onto it is **done**, whatever its reason: a version the agent then reports failed is
   not retried automatically, and one the agent no longer reports is the drift self-heal's to
-  deliver again (the next stage, [§18](#18-later-phases));
+  deliver again ([§18.2](#182-drift-and-the-self-heal));
 - a `pre_copy` job of L onto it failed less than an hour ago;
+- a copy of L onto it **failed with `image.copy_stalled`**, whatever its reason and age: a stalled
+  retry waits for an operator ([§18.3](#183-stalls));
 - the verdict refuses the copy ([§8](#8-rollout-to-workload-servers): offline, too old an agent,
-  allowlist, space, no source, and so on): the refusal is left to the monitoring and the next pass
-  judges again.
+  allowlist, space, no source, and so on): the next pass judges again, and the problems list shows
+  the refusal as a predicted refusal ([§18.4](#184-the-problems-list)).
 
 Each pass reads a target server's copy history once, each version's plan input once, and starts
 the copies it queued **together** in one NetBird policy pass. It takes no image switch lock (a copy
 changes no definition) and does nothing while either module is off. The pre-copy does not depend on
 the automatic import: it also delivers versions that were uploaded by hand, and it runs with the
 import switched off.
+
+## 20. Codes and remedies
+
+Every code of the feature with its fixed operator text and remedy, in the style of
+[Workload Containers §10](workload-containers.md#10-operator-notes). A code appears as a job's error
+code, a verdict's reason, a state's code or a problem's code, as [§16](#16-error-codes) and
+[§18.4](#184-the-problems-list) say; it never carries a request value, a path, a registry URL or daemon
+text. The portal shows the text in German or English by code; the remedies of the problems list are
+fixed.
+
+**The archive and the upload**
+
+| Code | Meaning and remedy |
+|---|---|
+| `storage.image_invalid` | The upload request is invalid: the message states the fixed reason (name, version, archive format, file count, or an archive over 64 GiB). Fix the request |
+| `storage.images_unsupported` | The storage server's ServerAgent does not declare `storage_images`; update it to 0.43.0 or later |
+| `image.archive_corrupt` | The tar is unreadable or damaged; build and upload it again |
+| `image.unexpected_entry` | The tar holds an entry the layout does not allow, for example an old `docker save` layout; build with `docker buildx --output type=oci` or Docker 25 or later ([§15](#15-operator-notes)) |
+| `image.digest_mismatch` | A blob's bytes do not match its digest: the archive is damaged, or (on a copy) the layout changed; upload or copy again |
+| `image.blob_missing` | A manifest names a blob the archive (or the copied layout) does not hold; build the archive again |
+| `image.manifest_invalid` | An index or manifest is malformed or disagrees with a size, digest or platform it declares; build the archive again |
+| `image.media_type` | A media type is not one of the known OCI or Docker types; build with a current builder |
+| `image.foreign_layer` | A config or layer points at external URLs; build an archive that holds its layers |
+| `image.no_platform` | No `linux/amd64` or `linux/arm64` image in the archive (upload), or the image has no variant of the server's platform (rollout); upload a build for that platform |
+| `image.platform_duplicate` | Two entries for one platform; build the archive with one image per platform |
+| `image.too_many_blobs` | More than 512 blobs; squash layers |
+| `image.too_large` | More than 64 GiB, or a document above 4 MiB; slim the image |
+| `image.duplicate` | The image's index digest is already a ready package of the same name on this storage server; the message names that version. Nothing to do |
+| `upload.result_mismatch` | The agent's done report does not match the request; the package was removed, upload again |
+| `upload.no_space` | The binaries volume of the storage server cannot hold the layout; free space there |
+| `upload.io_failed` | The archive or layout could not be read or written; the storage agent's log has the cause |
+| `container.image_reference_invalid` | A definition's image on `op-images.invalid` is not exactly `op-images.invalid/<name>@sha256:<64 hex>`; pin the catalog's `reference` |
+| `system.workload_images_retention_invalid` | `workload_images_retention` is outside 1 to 100; correct it |
+
+**Rollout and copy to a workload server**
+
+| Code | Meaning and remedy |
+|---|---|
+| `server.not_found` | The caller lacks the workload right on the server, or it does not exist; ask for the right |
+| `image.server_offline` | The server's ServerAgent is offline, or its features are not known yet; bring it online and retry |
+| `copy.agent_too_old` | The ServerAgent does not declare `workload_images` (or, for an auto switch of a generic or MCP definition, `workload_image_apply_when_idle`); update it to 0.43.0 or later |
+| `copy.kind_not_configured` | The server has no image root, or no usable Docker or VM kind; set `workload_allow_docker` or `workload_allow_qemu` (and `workload_image_dir` when the default collides) and restart the agent |
+| `image.not_allowed` | The agent's allowlist does not admit `op-images.invalid/<name>`; add that entry **once per image name** to `workload_docker_allowed_images` on the server (the problems panel copies it). The gateway never changes the list |
+| `install.no_space` | The image root's volume lacks about three times the platform's bytes; free space on it |
+| `image.no_source` | No ready copy of the version on a storage server the caller may read has a network path to the server; make a storage server that holds it reachable, or upload the version there |
+| `copy.already_present` | The version is ready on the server. Nothing to do |
+| `copy.already_running` | A copy of the version onto the server is on its way, or done and not yet reported. Wait |
+| `storage.package_not_ready`, `storage.package_busy`, `storage.copy_failed` | The source package changed, became busy, or the store failed for this target since the verdict; retry. `storage.copy_failed` is also the code of a copy failure that carries none of its own |
+| `storage.copy_invalid` | A storage catalog copy of an image package; roll it out from the Workload images view |
+| `copy.result_invalid` | The target's done report is not the platform's subset of the layout; copy again, and check the agent's version |
+| `copy.invalid_job` | The copy entry's image fields or files are not a valid image copy; retry, and if it repeats update the agent and the gateway to matching versions |
+| `install.target_exists` | Another job's layout still holds `<name>/<version>` on the image root (its image is held, its job is still in the document, or its directory keeps a file the record does not list); wait, or remove the stray file |
+| `install.ledger_unavailable` | The agent has no install ledger to track the copy with, so it refuses an install that needs one; the agent log has the cause |
+| `install.image_not_deletable` | A document delete named an image record; images are removed by the image store, not by a delete |
+| `image.copy_stalled` | A copy made no progress for 10 minutes (first cancelled and retried once; a stalled retry is `failed`); check the network path between the storage server and the server, then retry |
+
+**The import on the server**
+
+| Code | Meaning and remedy |
+|---|---|
+| `image.import_mismatch` | The imported image's ID is not the digest the copy names, or the layout is not the image it names; the image was removed again. Copy again; if it repeats, upload the image again |
+| `image.import_timeout` | The Docker load and its check took longer than 15 minutes; check the Docker daemon's load and the disk, then retry |
+| `image.import_failed` | The Docker daemon or the image store failed otherwise; the agent log has the reason class. Fix the daemon, then retry |
+| `image.prepare_failed` | The VM backend could not prepare the root filesystem ahead; the agent log has the reason class |
+| `image.prepare_timeout` | The VM preparation took longer than 6 minutes; check the host's disk and load, then retry |
+| `image.docker_store_unsupported` | Reserved: both Docker image stores keep the identity checks, so the agent does not report it today |
+| `image_not_delivered` | A definition names a reserved-host image the store does not hold; roll the version out to the server, or wait for the self-heal |
+| `image_ref_invalid` | A reserved-host image in another spelling, or with a malformed name or digest; pin the catalog's `reference` |
+
+**Drift**
+
+| Code | Meaning and remedy |
+|---|---|
+| `missing` (state) | The server reports a version the gateway wants there as `missing` (pruned by hand, a wiped image store); the self-heal copies it again within its bound. Nothing to do |
+| `image.drift_retries_exhausted` | The version was copied again three times in 24 hours and is still missing; find out why the server loses the image (pruned by hand, a wiped or switched image store, too little space), then retry in the problems list |
+
+**The reference build and the import**
+
+| Code | Meaning and remedy |
+|---|---|
+| `workload_image.no_reference_build` | "Import now" while the gateway has read no build manifest; build the `agent-builder` image and start it with `BUILD_AGENTS=true` |
+| `workload_image.reference_build_invalid` | The build manifest is unreadable, of another schema or without a valid build time; rebuild the reference images or repair the file |
+| `pack.failed`, `pack.rootfs_missing` | The packer failed for the image, or its root filesystem was missing; check the build log of the gateway update and rebuild. The agent binaries were built anyway |
+| `import.entry_invalid` | A manifest entry the gateway does not import (an invalid name, digest or directory, or an unreadable layout); rebuild the reference images |
+| `import.stream_failed` | The layout could not be streamed to the storage listener; the upload was cancelled and the image backs off (one minute, doubling, at most one hour). Fix the cause on the storage server, then import now |
+| `import.digest_mismatch` | The ingested image's index digest is not the one the manifest names; the package is not catalogued. Rebuild the reference images |
+| `import.start_failed` | The upload could not be started for a reason without a code of its own; fix the image storage server, then import now |
+| `image.no_storage_server` | No storage server is marked as an image storage server and there is not exactly one storage server; add one, or mark one in the Workload images view |
+| `image.storage_images_unsupported` | The marked storage servers run a ServerAgent that does not declare `storage_images`; update it to 0.43.0 or later |
+| `storage.package_exists` | A package of the version exists that is neither ready nor being written (missing, or failed with files on disk); delete it in the storage catalog |
+| `storage.manage_forbidden` | "Import now" or the mark by a caller without the manage right on an (image) storage server; ask for the right |
+| `storage.agent_unreachable`, `storage.no_secure_path` | The storage server's ServerAgent is not reachable, or the gateway has no secure path (TLS, NetBird or loopback) to its listener; bring it online or fix the path ([Storage Servers §10](storage-servers.md#10-chunked-uploads)) |
+| `storage.space_unknown`, `storage.space_insufficient`, `storage.dir_not_configured` | The storage directory's free space is not known or too small, or the server has no active directory for images; free space or configure the directory |
+| `storage.upload_invalid`, `storage.agent_too_old` | The upload request is invalid, or the storage agent is too old for it; update the storage agent |
+| `system.smtp_key_required` | A missing encryption key of the gateway (an upload cannot be started without it); configure the key |
+| `job.failed`, `job.cancelled` | The upload job failed or was cancelled without a code of its own; read the job in the storage job list |
+
+**Switching**
+
+| Code | Meaning and remedy |
+|---|---|
+| `workload_image.switch_invalid` | The switch request names no definition, more than 64, an unsafe id, an invalid image name or a version that is no safe segment; the message names the rule |
+| `workload_image.switch_not_found` | The switch id is unknown, or its definition is gone or not the caller's to switch |
+| `workload_image.rollback_not_latest` | A rollback of a switch that is not the definition's latest applied switch still in effect; roll back the latest one |
+| `workload_image.switch_not_waiting` | "Switch now" on a switch that is not `waiting_idle`; nothing to do |
+| `image.not_ready_on_server` | The target version is not ready on the definition's server: the switch waits for its copy, and "switch now" is refused until it is there |
+| `start_failed`, `crashed`, `backoff` | The state that rolled an automatic switch back: the new image failed to start. The definition runs the earlier version again and the version is not tried again on that server; find out why the new one failed before switching to it by hand |
+| `image.switch_waiting_idle` | A switch has waited for its definition to be idle for more than 24 hours; switch now (which ends the live work of the definition) or wait until it is idle |
+| `image.newer_version_available` | Info: a definition with auto-update off runs a version older than the latest; switch it to the latest, or turn its auto-update on |
+
+**The catalog and the problems list**
+
+| Code | Meaning and remedy |
+|---|---|
+| `workload_image.not_found` | The image name (or, for a rollout or switch, the version) is unknown, invalid or not visible to the caller |
+| `workload_image.rollout_invalid` | The rollout names no server, more than 32, or a server id that is no safe segment |
+| `workload_image.request_failed` | Any other fault reading the catalog or queueing a rollout; the gateway log has the cause |
+| `workload_image.problem_not_found` | The key names no open problem the caller sees (it may have closed meanwhile); re-read the list |
+| `workload_image.problem_action_unavailable` | The problem does not offer this action to this caller; re-read the list |
+| `workload_image.retry_refused` | A retry whose copy is refused; the message is the refusal code of the tables above, and nothing changed |
+| `container.not_found` | The caller may not switch a definition of the request, or it does not exist |

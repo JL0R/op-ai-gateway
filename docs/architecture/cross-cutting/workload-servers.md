@@ -147,7 +147,7 @@ A **kind** says how a workload server is meant to run workloads. The vocabulary 
 `native`, `docker` and `vm`. A `vm` carries a **hypervisor**, whose vocabulary is exactly
 `qemu`; the hypervisor is empty for `native` and `docker` and required for `vm`.
 
-`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-174-migrations))
+`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-175-migrations))
 has one row per enabled kind: `server_id` (cascading with `ai_servers`), `kind`,
 `hypervisor` (`''` when none) and `created_at`, primary key `(server_id, kind, hypervisor)`. A
 table rather than a comma-joined column, so later sub-projects can add per-kind settings as
@@ -177,7 +177,7 @@ Enabling a kind in the portal is **one** of the two keys. It does not make the k
 ### 4.1 The isolation policy
 
 A workload server also carries an **isolation policy**, `ai_servers.workload_isolation`
-([migration 169](../reference/data-model.md#4-migration-history-174-migrations)): `container` (the default:
+([migration 169](../reference/data-model.md#4-migration-history-175-migrations)): `container` (the default:
 containers and VMs may run) or `vm` (**vm only**: every definition on the server runs in a VM, whatever its
 own setting, [Workload Containers §14.1](workload-containers.md#141-the-isolation-setting-and-the-effective-isolation)).
 `PUT /api/portal/servers/{id}/workload-isolation` takes `{"isolation": "container" | "vm"}` with the same gate

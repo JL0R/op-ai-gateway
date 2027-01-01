@@ -2,7 +2,7 @@
 
 Branch `feat/591-workload-image-deploy`. Branch-local handoff state; removed before the pull
 request. Durable content lives in `docs/architecture/cross-cutting/workload-images.md`,
-ADR-198, ADR-199, ADR-200 and ADR-201.
+ADR-198, ADR-199, ADR-200, ADR-201 and ADR-202.
 
 ## Phase 1: the storage kind `image` and upload (Tasks 1 to 8): done
 
@@ -95,8 +95,8 @@ the point out):
 - Docs (Task 26): Workload Images §17 (switching) and the stage-three parts of §1, §4 to §8,
   §12, §14 to §16, ADR-200, Workload Containers §2/§3.4/§3.7, Agent Workloads §3/§4.1, the
   agent feature list (fifty-two agent-only) and the 0.43.0 version entry, the data model
-  (migrations 173 and 174, the count anchor `4-migration-history-173-migrations`, since moved to 174 with migration 175,
-  in every link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
+  (migrations 173 and 174; the count anchor follows the highest migration, now
+  `4-migration-history-175-migrations`, in every link), API surface and OpenAPI (the four routes, the DTOs, the error codes), the index.
 
 Open findings from the Task 26 code read (not fixed):
 
@@ -201,8 +201,7 @@ the image. New facts:
 - Portal (Task 32): the storage panel, the import panel, the auto-import setting. The switch preview
   counts running instances with the shared `workloadStateRunning`.
 - Docs (Task 33): Workload Images §19 (and §1, §2, §6, §7, §14 to §16, §18), ADR-201, data model
-  (row 175, the `ai_servers` column, the anchor now `4-migration-history-174-migrations` in every
-  link), config-env, API surface, OpenAPI, development and quality (the three CI jobs), risks,
+  (row 175, the `ai_servers` column, the anchor then `4-migration-history-174-migrations`, now 175), config-env, API surface, OpenAPI, development and quality (the three CI jobs), risks,
   the index, `gateway/deploy/README.md`.
 
 ### Phase 4 checks still pending
@@ -215,10 +214,65 @@ the image. New facts:
   on a deployment with a storage server: the manifest read, the upload and ingest, the pre-copy to
   a workload server; and the `AGENT_IMAGE_OTHER_ARCH` build with QEMU binfmt.
 
+## Phase 5: monitoring (Tasks 34 to 38): done except the docs part of Task 37B
+
+- Drift and stalls (Task 34, `portal/service_workload_image_health.go`): the states `missing` and
+  `stalled`; a version the agent reports missing, or leaves out of a sample that has an images block,
+  is `missing` when its newest non-cancelled copy finished (done, or failed but not by a stall) and
+  the sample is more than two minutes newer; `image.copy_stalled` copies and agent-reported `failed`
+  imports never drift. The self-heal (reason `self_heal`, `system:image-rollout`) is bounded at 3
+  copies per version and server in 24 h with a backoff of 10 min and then 1 h, then
+  `image.drift_retries_exhausted`; an operator-cancelled copy of a wanted image is healed again. A
+  copy with no progress for 10 min is cancelled as `image.copy_stalled` and retried once (`retry_of`);
+  a second stall fails it and blocks the pre-copy for good. Both passes run in the rollout loop after
+  the pre-copy.
+- Problems list (Task 35, `portal/service_workload_image_problems.go`, migration 176
+  `workload_image_problem_dismissals`): `GET /api/portal/workload-image-problems` and
+  `POST …/{key}/retry` and `…/{key}/dismiss`; ten kinds, info rows not counted in
+  `WorkloadImageDTO.problems`; dismissals global and never pruned; the drift reset points live in the
+  same table under `drift_reset|server|digest`; `import_failed` comes from the persisted upload
+  history; the invalid-manifest key is stable across restarts.
+- Portal (Task 36): the problems panel, the "Status" column, the nav badge (60 s poll while both
+  modules are on, refreshed after an action) and the localized remedies.
+- Agent logs (Task 37A, `wlrt/images/log.go`): one `workload image: <step>` line per state change,
+  with image, version, job, state and code.
+- Gateway log helper and the rollout pass spans (Task 37B): code done by the controller's other
+  implementer; **its documentation (the log fields and spans section of
+  `telemetry-usage-observability.md`) is still to be written** once its commit is known.
+- Docs (Task 38): Workload Images §18 (monitoring) and §20 (codes and remedies) and the stage-five
+  parts of §1 to §6, §13, §14 and §19.6, ADR-202, data model (row 176, the table, the anchor now
+  `4-migration-history-175-migrations` in every link), API surface and OpenAPI (the problems routes,
+  `problems`, the states `missing` and `stalled`, the three error codes).
+
+Open findings from the Task 38 code read (docs describe the code):
+
+- `image.docker_store_unsupported` is declared in the agent but reserved (both Docker stores keep
+  the identity check), so it is in the codes table as reserved.
+- A copy in `queued`, `importing` or `preparing` is never judged by the gateway's 10-minute stall
+  measure; the agent's own bounds (15 and 6 minutes) end the import and the preparation.
+
+### Phase 5 checks still pending (live or hardware, for the Final task)
+
+- Live on the Mac with Docker Desktop: a tiny `docker buildx --output type=oci` upload; the
+  reference build from `agent-builder`; automatic import, pre-copy, load into Docker Desktop, a
+  one-click switch, rollback and auto-switch when idle; drift by `docker image rm`, then the
+  self-heal (the 2-minute grace, the 10-minute backoff, the bound of three), the retry after
+  `image.drift_retries_exhausted`, and a stalled copy (cancelled and retried once).
+- The problems panel and the badge against a real gateway with problems of every kind (an
+  `image.not_allowed` refusal with its copyable entry, a failed import with its next attempt, an
+  auto-rollback, a switch waiting more than 24 h).
+- Not run anywhere: real Linux Docker 20.10 and 29 hosts (classic and containerd stores), KVM VM
+  hosts, a real Windows or WSL workload server, the `AGENT_IMAGE_OTHER_ARCH` build, and the first
+  CI run of `agent-image-repro`. Record what ran and what did not in the PR body and as follow-up
+  hardware checks.
+
 ## Next
 
-- Phase 5 (monitoring: drift detection with self-heal, stall detection, the idle-wait warning, the
-  problems overview); ADRs from ADR-202 on.
+- Task 37B's documentation (the log fields and spans section of `telemetry-usage-observability.md`),
+  then the Final task: the whole-branch review, the full checks, the live checks above, merging
+  `origin/main` and re-checking the ADR number (ADR-202), the migration number (176) and `Version`,
+  folding the durable content into `docs/architecture/`, removing the branch-local working files,
+  and the pull request.
 
 ## Phase 1 checks still pending (live or hardware)
 

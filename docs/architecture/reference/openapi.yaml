@@ -8070,7 +8070,9 @@ paths:
       summary: The workload images of the storage servers the caller may read
       description: >
         {data: [{name, latest_version, latest_index_digest, versions,
-        platforms, in_use}]} ordered by name. An image is a name; its versions
+        platforms, in_use, problems}]} ordered by name. problems is the number
+        of open problems of the image the caller sees (info rows are not
+        counted, see /api/portal/workload-image-problems). An image is a name; its versions
         are the image packages of that name merged by index digest.
         latest_version is the newest ready version ("" while none is ready),
         platforms are those of that version and in_use counts the definitions
@@ -8096,7 +8098,7 @@ paths:
         state, code, job_id, bytes_done, bytes_total, since}]}]}, versions
         newest first. reference is op-images.invalid/<name>@<index digest>.
         servers is the version's row of the matrix: its state (queued,
-        copying, verifying, importing, preparing, ready, failed) on each
+        copying, verifying, importing, preparing, ready, failed, missing, stalled) on each
         workload server the caller has the workload right on, from the newest
         image copy job there; source_server_id (the storage server listing
         that job) is present only when the caller may read that storage
@@ -8296,6 +8298,69 @@ paths:
       responses:
         '202': { description: Accepted (empty body) }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems:
+    get:
+      tags: [portal]
+      summary: The open problems of the workload images
+      description: >
+        200 {data: [{key, kind, severity, code, server_id?, server_name?,
+        image?, version?, definition_id?, job_id?, switch_id?, remedy, since,
+        actions, retry_at?}]}: every open, not dismissed problem the caller
+        sees, computed from the persisted states on every read; problems
+        before info rows, then by kind, server name, image and version. kind is
+        build_error, import_failed, no_image_storage, copy_failed, stalled,
+        drift_exhausted, auto_rollback, waiting_idle, predicted_refusal or
+        old_version; severity is problem, or info (old_version only, not
+        counted by the badge). key is kind|server|subject|code|id and changes
+        when the problem recurs. remedy is a fixed English text. actions is a
+        list (never null) of retry, switch_now and dismiss that this caller may
+        run. retry_at is, on an import_failed row whose image backs off, when
+        the next automatic attempt is due. 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems/{key}/retry:
+    parameters:
+      - { name: key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Retry a workload image problem
+      description: >
+        key is the problem's key, path-escaped (it holds "|"). An import_failed
+        retry imports the build now; a copy_failed or stalled retry queues a
+        copy of the version onto the server for the caller (a stalled copy still
+        running is ended once the new copy is admitted); a drift_exhausted retry
+        queues a self-heal copy at once and resets the self-heal bound. Answers
+        204. 404 workload_image.problem_not_found for a key the caller sees no
+        open problem of; 409 workload_image.problem_action_unavailable when the
+        problem offers no retry to this caller; 409 workload_image.retry_refused
+        when the copy is refused (the message is the refusal code, nothing
+        changed); 409 workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Retried (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems/{key}/dismiss:
+    parameters:
+      - { name: key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Dismiss a workload image problem
+      description: >
+        Hides the problem for everyone until it recurs under a new key;
+        dismissing again is harmless. Answers 204. 404
+        workload_image.problem_not_found for a key the caller sees no open
+        problem of; 409 workload_image.problem_action_unavailable for a kind
+        without dismiss (drift_exhausted, no_image_storage) or a row that does
+        not offer it; 409 workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Dismissed (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/workload/enabled:
     get:

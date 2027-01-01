@@ -2893,7 +2893,7 @@ delete does not free budget; the per-account limits go with the account.
 | `budget` | an admin, on a user or a service | what the principal spends on **any** vendor account | four `principal_limits` columns (`vendor_cost_budget`, `_currency`, `_period`, `vendor_cost_tolerance_pct`) |
 | `total` | the account's owner or a co-manager | the account's spend by **every** principal, the owner included | `vendor_account_cost_limits`, scope `total` |
 
-Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-174-migrations));
+Both tables arrive with migration 123 ([Data Model](../reference/data-model.md#4-migration-history-175-migrations));
 the account rows cascade with the account. Each limit has an `amount` above 0, a `currency`
 (`EUR` or `USD`, case-sensitive), a `period` (`day`, `week` or `month`, default `month`) and a
 `tolerance_pct` from 0 to 100 (default 10, and 0 is a hard cut). Anything else is
@@ -4081,7 +4081,7 @@ deliberate, named choice**, because `all: true` never covers a shared account (Â
 
 The policy is the token's `vendor_access` (wire) / `vendor_provider_access`
 (column, a JSON string on `api_tokens`, migration 85;
-[Data Model](../reference/data-model.md#4-migration-history-174-migrations)):
+[Data Model](../reference/data-model.md#4-migration-history-175-migrations)):
 
 ```json
 { "all": false,
