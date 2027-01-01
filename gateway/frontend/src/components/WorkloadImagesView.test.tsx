@@ -69,6 +69,29 @@ const DETAIL: WorkloadImageDetail = {
           server_name: 'Docker host',
         },
       ],
+      servers: [
+        {
+          server_id: 'w1',
+          server_name: 'Docker host',
+          source_server_id: 's1',
+          state: 'copying',
+          code: '',
+          job_id: 'job_7',
+          bytes_done: 1024,
+          bytes_total: 2048,
+          since: '2026-12-30T10:05:00Z',
+        },
+        {
+          server_id: 'w2',
+          server_name: 'Arm box',
+          state: 'failed',
+          code: 'image.not_allowed',
+          job_id: 'job_8',
+          bytes_done: 0,
+          bytes_total: 0,
+          since: '2026-12-30T10:06:00Z',
+        },
+      ],
     },
     {
       version: '20261201-0900',
@@ -86,6 +109,18 @@ const DETAIL: WorkloadImageDetail = {
       created_at: '2026-12-01T09:00:00Z',
       storage: [{ server_id: 's1', server_name: 'Store One', package_id: 'p0', state: 'failed' }],
       used_by: [],
+      servers: [
+        {
+          server_id: 'w1',
+          server_name: 'Docker host',
+          state: 'ready',
+          code: '',
+          job_id: '',
+          bytes_done: 0,
+          bytes_total: 4096,
+          since: '2026-12-02T10:00:00Z',
+        },
+      ],
     },
   ],
 };
@@ -102,6 +137,8 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
       createStorageUpload: vi.fn(),
       cancelStorageJob: vi.fn(),
       listStorageJobs: vi.fn(async () => []),
+      listWorkloadServers: vi.fn(async () => ({ data: [] })),
+      rolloutWorkloadImage: vi.fn(async () => []),
     } as unknown as WorkloadImagesApi;
     render(
       <ToastProvider>
@@ -150,6 +187,48 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     expect(within(articles[1]).getByText(t.workloadImageVersionPending)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: t.workloadImagesBack }));
     expect(screen.queryByText(t.workloadImageDetailTitle('web-app'))).not.toBeInTheDocument();
+  });
+
+  it('shows the matrix with a state per version and server', async () => {
+    renderView();
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const matrix = await screen.findByRole('table', { name: t.workloadImageMatrixTitle });
+    const headers = within(matrix)
+      .getAllByRole('columnheader')
+      .map((h) => h.textContent);
+    expect(headers).toEqual([t.workloadImageMatrixVersion, 'Docker host', 'Arm box']);
+    const newest = within(matrix).getByText('20261230-1000').closest('tr') as HTMLElement;
+    const cells = within(newest).getAllByRole('cell');
+    expect(cells[1]).toHaveTextContent(t.workloadImageStateCopying);
+    expect(cells[1]).toHaveTextContent('1.00 KiB / 2.00 KiB');
+    expect(cells[2]).toHaveTextContent(t.workloadImageStateFailed);
+    expect(cells[2]).toHaveTextContent(t.errorImageNotAllowed);
+    const older = within(matrix).getByText('20261201-0900').closest('tr') as HTMLElement;
+    const olderCells = within(older).getAllByRole('cell');
+    expect(olderCells[1]).toHaveTextContent(t.workloadImageStateReady);
+    expect(olderCells[1]).toHaveTextContent('4.00 KiB');
+    expect(olderCells[2]).toHaveTextContent('–');
+  });
+
+  it('links a cell to its storage job only when the source storage server is known', async () => {
+    renderView();
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const matrix = await screen.findByRole('table', { name: t.workloadImageMatrixTitle });
+    const link = within(matrix).getByRole('link', { name: t.workloadImageStateCopying });
+    expect(link).toHaveAttribute('href', '/storage-servers?server=s1&job=job_7');
+    expect(within(matrix).getAllByRole('link')).toHaveLength(1);
+  });
+
+  it('opens the roll out dialog of a version with metadata only', async () => {
+    renderView();
+    fireEvent.click(await screen.findByRole('button', { name: 'web-app' }));
+    const newest = await screen.findByRole('article', { name: '20261230-1000' });
+    const pending = screen.getByRole('article', { name: '20261201-0900' });
+    expect(
+      within(pending).queryByRole('button', { name: t.workloadImageRolloutAction }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(newest).getByRole('button', { name: t.workloadImageRolloutAction }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
   });
 
   it('shows an empty state when no image exists', async () => {

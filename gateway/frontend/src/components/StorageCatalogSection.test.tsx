@@ -445,6 +445,26 @@ describe('StorageCatalogSection', () => {
     await waitFor(() => expect(api.deleteStoragePackage).toHaveBeenCalledWith('srv_1', 'p1'));
   });
 
+  it('offers Copy on a model but not on an image package', async () => {
+    renderIt(
+      catalog({
+        packages: [
+          pkg({ id: 'p1', name: 'qwen' }),
+          pkg({ id: 'p2', kind: 'image', category: '', name: 'web-app', version: 'v1' }),
+        ],
+      }),
+    );
+    expect(
+      await screen.findByRole('button', { name: `${t.storageCopyAction} qwen` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: `${t.storageDeletePackage} web-app v1` }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: new RegExp(`^${t.storageCopyAction} web-app`) }),
+    ).not.toBeInTheDocument();
+  });
+
   it('names version, variant and platform in the delete confirmation and the row actions', async () => {
     const build = (id: string, variant: string) =>
       pkg({

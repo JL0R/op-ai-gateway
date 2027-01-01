@@ -40,6 +40,39 @@ export interface WorkloadImageUser {
   server_name: string;
 }
 
+// The state of a version on one workload server (the matrix cell).
+// queued, copying, verifying, importing, preparing, ready, failed ... typed
+// wide on purpose.
+export interface WorkloadImageServer {
+  server_id: string;
+  server_name: string;
+  // The storage server of the cell's copy job; set only when the caller may
+  // read it, so the job can be opened there.
+  source_server_id?: string;
+  state: string;
+  // The failure code of a failed state; '' otherwise.
+  code: string;
+  job_id: string;
+  bytes_done: number;
+  bytes_total: number;
+  since: string;
+}
+
+// One server of a rollout: the image platform it would receive, that
+// platform's bytes, and whether it can take the copy. reason is the refusal
+// code when it cannot, remedy what an operator does about it. job_id is the
+// queued copy of a confirmed rollout.
+export interface ImageRolloutTarget {
+  server_id: string;
+  server_name: string;
+  platform: string;
+  bytes: number;
+  eligible: boolean;
+  reason?: string;
+  remedy?: string;
+  job_id?: string;
+}
+
 // A version without metadata (still ingesting, failed) has an empty
 // index_digest and reference and a zeroed image.
 export interface WorkloadImageVersion {
@@ -50,6 +83,8 @@ export interface WorkloadImageVersion {
   created_at: string;
   storage: WorkloadImageCopy[];
   used_by: WorkloadImageUser[];
+  // The version's state on each workload server that has one (the matrix).
+  servers: WorkloadImageServer[];
 }
 
 // The versions are newest first.
@@ -71,5 +106,21 @@ export function workloadImagesApi(fetcher: Fetcher) {
         fetcher,
         `/api/portal/workload-images/${encodeURIComponent(name)}`,
       ),
+    // Without confirm the per-server preview with the predicted refusals; with
+    // confirm the queued copies (job_id set). 400 workload_image.rollout_invalid,
+    // 404 workload_image.not_found.
+    rolloutWorkloadImage: async (
+      name: string,
+      version: string,
+      serverIds: string[],
+      confirm: boolean,
+    ): Promise<ImageRolloutTarget[]> => {
+      const res = await request<{ data: ImageRolloutTarget[] }>(
+        fetcher,
+        `/api/portal/workload-images/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/rollouts${confirm ? '?confirm=1' : ''}`,
+        { method: 'POST', body: { server_ids: serverIds } },
+      );
+      return res.data;
+    },
   };
 }

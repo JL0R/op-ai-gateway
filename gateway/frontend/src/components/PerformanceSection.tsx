@@ -176,6 +176,10 @@ function diskKindLabel(t: Translation, kind: string): string {
       return t.serverPerfDiskKindInstallBinaries;
     case 'install_models':
       return t.serverPerfDiskKindInstallModels;
+    case 'workload_images':
+      return t.serverPerfDiskKindWorkloadImages;
+    case 'docker_root':
+      return t.serverPerfDiskKindDockerRoot;
     default:
       return kind;
   }

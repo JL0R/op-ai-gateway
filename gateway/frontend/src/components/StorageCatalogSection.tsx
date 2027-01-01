@@ -393,7 +393,7 @@ function RowActions({
           {hashes}
         </Button>
       )}
-      {p.state === 'ready' && (
+      {p.state === 'ready' && p.kind !== 'image' && (
         <Button
           size="small"
           aria-label={`${t.storageCopyAction} ${label}`}

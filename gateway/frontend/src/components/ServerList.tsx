@@ -908,6 +908,17 @@ export function ServerList({
     };
   }, [fetchServers, ownsRows]);
 
+  // The matrix of the Workload images view links to /storage-servers?server=<id>&job=<id>:
+  // open that storage server's jobs once, when its row is first known.
+  const deepLinkOpened = useRef(false);
+  useEffect(() => {
+    if (!isStorage || deepLinkOpened.current || ownRows.length === 0) return;
+    deepLinkOpened.current = true;
+    const id = new URLSearchParams(window.location.search).get('server');
+    const linked = id ? ownRows.find((r) => r.id === id) : undefined;
+    if (linked) setMode({ kind: 'storageJobs', server: linked });
+  }, [isStorage, ownRows]);
+
   // Poll the server list every ~5s while the list view is shown so status / health /
   // netbird-connection stay live (the list endpoint already returns freshly-read state). Gated on
   // the list view so it never runs — or clobbers — a create/edit/sub-view. Latest-wins so a slow

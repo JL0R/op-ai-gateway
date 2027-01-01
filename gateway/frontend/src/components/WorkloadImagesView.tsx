@@ -2,13 +2,30 @@
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
 import { useEffect, useState } from 'react';
-import { Box, Button, Chip, Stack, Typography } from '@mui/material';
+import {
+  Box,
+  Button,
+  Chip,
+  Link,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableRow,
+  Stack,
+  Typography,
+} from '@mui/material';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import UploadIcon from '@mui/icons-material/Upload';
 import VisibilityIcon from '@mui/icons-material/Visibility';
-import type { WorkloadImage, WorkloadImageDetail, WorkloadImageVersion } from '../api';
-import type { PortalApi, Translation } from './shared/types';
-import { formatDate } from './shared/format';
+import type {
+  WorkloadImage,
+  WorkloadImageDetail,
+  WorkloadImageServer,
+  WorkloadImageVersion,
+} from '../api';
+import type { MessageKey, PortalApi, Translation } from './shared/types';
+import { formatChatRunErrorCode, formatDate } from './shared/format';
 import { formatBytes } from './shared/formatBytes';
 import { IconAction } from './shared/IconAction';
 import { ListTable, listTableLabels, type ListColumn } from './shared/ListTable';
@@ -18,12 +35,17 @@ import { StatusChip } from './shared/StatusChip';
 import { useToast } from './shared/ToastProvider';
 import { useResource } from './shared/useResource';
 import {
+  WorkloadImageRolloutDialog,
+  type WorkloadImageRolloutApi,
+} from './WorkloadImageRolloutDialog';
+import {
   WorkloadImageUploadDialog,
   type WorkloadImageUploadDialogProps,
 } from './WorkloadImageUploadDialog';
 
 export type WorkloadImagesApi = Pick<PortalApi, 'listWorkloadImages' | 'getWorkloadImage'> &
-  WorkloadImageUploadDialogProps['api'];
+  WorkloadImageUploadDialogProps['api'] &
+  WorkloadImageRolloutApi;
 
 // The first 12 hex digits of an index digest (sha256:<hex>); '' when none.
 export function shortIndexDigest(digest: string): string {
@@ -37,6 +59,107 @@ function stateBadge(state: string) {
   return 'standby';
 }
 
+const STATE_LABEL: Record<string, MessageKey> = {
+  queued: 'workloadImageStateQueued',
+  copying: 'workloadImageStateCopying',
+  verifying: 'workloadImageStateVerifying',
+  importing: 'workloadImageStateImporting',
+  preparing: 'workloadImageStatePreparing',
+  ready: 'workloadImageStateReady',
+  failed: 'workloadImageStateFailed',
+};
+
+// The matrix cell's state text; an unknown state shows as it came.
+function serverStateLabel(t: Translation, state: string): string {
+  const key = STATE_LABEL[state];
+  return key ? (t[key] as string) : state;
+}
+
+// The bytes of a cell: moved of total while a copy runs, the size once ready.
+function cellBytes(c: WorkloadImageServer): string {
+  if (c.bytes_total <= 0) return '';
+  if (c.state === 'ready') return formatBytes(c.bytes_total);
+  return `${formatBytes(c.bytes_done)} / ${formatBytes(c.bytes_total)}`;
+}
+
+function MatrixCell({ t, cell }: Readonly<{ t: Translation; cell?: WorkloadImageServer }>) {
+  if (!cell) return <TableCell>–</TableCell>;
+  const state = serverStateLabel(t, cell.state);
+  // The job is listed on its source storage server: no link when the caller
+  // may not read that server.
+  const href =
+    cell.job_id && cell.source_server_id
+      ? `/storage-servers?server=${encodeURIComponent(cell.source_server_id)}&job=${encodeURIComponent(cell.job_id)}`
+      : '';
+  const bytes = cellBytes(cell);
+  return (
+    <TableCell>
+      {href ? (
+        <Link href={href} underline="none">
+          <StatusChip status={stateBadge(cell.state)} label={state} />
+        </Link>
+      ) : (
+        <StatusChip status={stateBadge(cell.state)} label={state} />
+      )}
+      {cell.code && (
+        <Typography variant="caption" component="div" color="error">
+          {formatChatRunErrorCode(cell.code, t)}
+        </Typography>
+      )}
+      {bytes && (
+        <Typography variant="caption" component="div" color="text.secondary">
+          {bytes}
+        </Typography>
+      )}
+    </TableCell>
+  );
+}
+
+// Versions (newest first, as delivered) by the workload servers any of them
+// has a state on.
+function VersionMatrix({
+  t,
+  versions,
+}: Readonly<{ t: Translation; versions: WorkloadImageVersion[] }>) {
+  const columns = new Map<string, string>();
+  for (const v of versions) {
+    for (const c of v.servers) {
+      if (!columns.has(c.server_id)) columns.set(c.server_id, c.server_name);
+    }
+  }
+  if (columns.size === 0) {
+    return (
+      <Typography variant="body2" sx={{ mb: 2 }}>
+        {t.workloadImageMatrixNoServers}
+      </Typography>
+    );
+  }
+  return (
+    <Box sx={{ mb: 2, overflowX: 'auto' }}>
+      <Table size="small" aria-label={t.workloadImageMatrixTitle}>
+        <TableHead>
+          <TableRow>
+            <TableCell>{t.workloadImageMatrixVersion}</TableCell>
+            {[...columns].map(([id, serverName]) => (
+              <TableCell key={id}>{serverName || id}</TableCell>
+            ))}
+          </TableRow>
+        </TableHead>
+        <TableBody>
+          {versions.map((v) => (
+            <TableRow key={v.version}>
+              <TableCell>{v.version}</TableCell>
+              {[...columns.keys()].map((id) => (
+                <MatrixCell key={id} t={t} cell={v.servers.find((c) => c.server_id === id)} />
+              ))}
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </Box>
+  );
+}
+
 function originLabel(t: Translation, origin: string): string {
   if (origin === 'upload') return t.workloadImageOriginUpload;
   if (origin === 'reference_build') return t.workloadImageOriginBuild;
@@ -47,10 +170,12 @@ function VersionCard({
   t,
   version,
   onCopy,
+  onRollout,
 }: Readonly<{
   t: Translation;
   version: WorkloadImageVersion;
   onCopy: (reference: string) => void;
+  onRollout: (version: string) => void;
 }>) {
   const { image } = version;
   const hasMeta = version.reference !== '';
@@ -78,6 +203,16 @@ function VersionCard({
         <Typography variant="caption" color="text.secondary">
           {formatDate(version.created_at, '')}
         </Typography>
+        {hasMeta && (
+          <Button
+            size="small"
+            type="button"
+            sx={{ ml: 'auto !important' }}
+            onClick={() => onRollout(version.version)}
+          >
+            {t.workloadImageRolloutAction}
+          </Button>
+        )}
       </Stack>
       {hasMeta ? (
         <Stack direction="row" sx={{ alignItems: 'center', mt: 1 }}>
@@ -145,7 +280,8 @@ function ImageDetail({
   onBack,
 }: Readonly<{ t: Translation; api: WorkloadImagesApi; name: string; onBack: () => void }>) {
   const { showSuccess, showError } = useToast();
-  const { data, error } = useResource<WorkloadImageDetail>(
+  const [rolloutVersion, setRolloutVersion] = useState<string | null>(null);
+  const { data, error, reload } = useResource<WorkloadImageDetail>(
     () => api.getWorkloadImage(name),
     [api, name, t],
     t,
@@ -177,9 +313,27 @@ function ImageDetail({
       {data && data.versions.length === 0 && (
         <Typography variant="body2">{t.workloadImageNoVersions}</Typography>
       )}
+      {data && data.versions.length > 0 && <VersionMatrix t={t} versions={data.versions} />}
       {data?.versions.map((v) => (
-        <VersionCard key={v.version} t={t} version={v} onCopy={(r) => void copy(r)} />
+        <VersionCard
+          key={v.version}
+          t={t}
+          version={v}
+          onCopy={(r) => void copy(r)}
+          onRollout={setRolloutVersion}
+        />
       ))}
+      {rolloutVersion !== null && (
+        <WorkloadImageRolloutDialog
+          open
+          onClose={() => setRolloutVersion(null)}
+          onDone={() => void reload()}
+          t={t}
+          api={api}
+          name={name}
+          version={rolloutVersion}
+        />
+      )}
     </Panel>
   );
 }
