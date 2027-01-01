@@ -102,6 +102,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 # The other architecture, built by emulation (the host needs QEMU binfmt for it, for
 # example `docker run --privileged --rm tonistiigi/binfmt --install all`):
 #   AGENT_IMAGE_OTHER_ARCH=arm64 docker compose build agent-builder
+# (compose passes it on as a build arg)
 # With "none" (the default) nothing is built or copied. These stages repeat the
 # agent-codex steps with a fixed --platform, because a stage cannot be rebased onto
 # another platform; keep them in step with the block above.
@@ -117,19 +118,15 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 FROM --platform=linux/amd64 node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex-other-amd64
 ARG CODEX_ACP_VERSION=2.16.1
-ARG TARGETARCH
 LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g --omit=dev "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
     && npm cache clean --force
-RUN case "$TARGETARCH" in \
-      amd64) pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl ;; \
-      arm64) pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl ;; \
-      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
+# The architecture is fixed per stage: TARGETARCH follows the build target, not this FROM.
+RUN pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl; \
+    codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
     && test -x "$codex" \
     && ln -s "$codex" /usr/local/bin/codex-vendored
 ENV CODEX_PATH=/usr/local/bin/codex-vendored
@@ -150,19 +147,15 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
 
 FROM --platform=linux/arm64 node:24.24.0-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS agent-codex-other-arm64
 ARG CODEX_ACP_VERSION=2.16.1
-ARG TARGETARCH
 LABEL org.opencontainers.image.version=${CODEX_ACP_VERSION}
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && npm install -g --omit=dev "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
     && npm cache clean --force
-RUN case "$TARGETARCH" in \
-      amd64) pkg=codex-linux-x64; triple=x86_64-unknown-linux-musl ;; \
-      arm64) pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl ;; \
-      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
+# The architecture is fixed per stage: TARGETARCH follows the build target, not this FROM.
+RUN pkg=codex-linux-arm64; triple=aarch64-unknown-linux-musl; \
+    codex="/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/$pkg/vendor/$triple/bin/codex" \
     && test -x "$codex" \
     && ln -s "$codex" /usr/local/bin/codex-vendored
 ENV CODEX_PATH=/usr/local/bin/codex-vendored
@@ -180,6 +173,8 @@ FROM agent-codex-other-${AGENT_IMAGE_OTHER_ARCH} AS agent-codex-other
 # context and never enters an image.
 FROM golang:1.26.5 AS gitrev
 RUN mkdir /image-meta
+# --git-dir names the repository explicitly: git trusts it, while discovery would refuse a
+# foreign-owned .git as "dubious ownership".
 RUN --mount=type=bind,source=.git,target=/git git --git-dir=/git rev-parse HEAD > /image-meta/git_revision || true
 
 FROM golang:1.26.5

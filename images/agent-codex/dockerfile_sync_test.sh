@@ -35,3 +35,25 @@ if ! cmp -s "$ta" "$tb"; then
 	exit 1
 fi
 echo "ok: the agent-codex stages are identical in both Dockerfiles"
+
+# The other-architecture stages in the builder repeat the agent-codex stage (a stage cannot
+# be rebased onto another platform), so their shared steps must not drift from the block.
+# The codex package selection differs on purpose (fixed per stage) and the base image
+# digest, the setup-build stage name and the platform are compared separately.
+steps='apt-get|rm -rf /var/lib/apt|npm install|npm cache|ENV CODEX_PATH|mkdir -p /workspace|entrypoint.sh|^USER|^WORKDIR /workspace|^ENTRYPOINT|^LABEL|^ARG CODEX_ACP_VERSION|node:[0-9.]+-slim@sha256'
+stage() { # <file> <stage name>: that stage's lines, with the stage-specific names removed
+	awk -v s="$2" '/^FROM /{on=($0 ~ (" AS " s "$"))} on {print}' "$1" \
+		| grep -E "$steps" | sed -e 's/ AS .*//' -e 's/--platform=[^ ]* //'
+}
+want=$(stage "$b" agent-codex)
+[ -n "$want" ] || { echo "FAIL: found no agent-codex stage steps to compare" >&2; exit 1; }
+for arch in amd64 arm64; do
+	got=$(stage "$b" "agent-codex-other-$arch")
+	if [ "$got" != "$want" ]; then
+		echo "FAIL: agent-codex-other-$arch drifted from the agent-codex stage:" >&2
+		printf '%s\n' "$want" > "$ta"; printf '%s\n' "$got" > "$tb"
+		diff "$ta" "$tb" >&2
+		exit 1
+	fi
+done
+echo "ok: the other-architecture stages repeat the agent-codex steps"
