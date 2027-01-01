@@ -112,11 +112,22 @@ describe.each(['de', 'en'] as const)('WorkloadImageSwitchDialog [%s]', (locale) 
     expect(within(rows[1]).getByText(t.workloadImageSwitchReady)).toBeInTheDocument();
     expect(within(rows[1]).getByText(t.workloadImageSwitchLiveEnds(2))).toBeInTheDocument();
     expect(within(rows[2]).getByText(t.workloadImageSwitchWaitsCopy)).toBeInTheDocument();
-    expect(within(rows[2]).getByText(t.workloadImageSwitchLiveWaits(2))).toBeInTheDocument();
+    expect(within(rows[2]).getByText(t.workloadImageSwitchLiveSessionsEnd(2))).toBeInTheDocument();
     expect(within(rows[3]).getByText(messages[locale].errorImageNotAllowed)).toBeInTheDocument();
     expect(
       within(rows[3]).getByText(t.workloadImageRolloutRemedyAllow('op-images.invalid/web-app')),
     ).toBeInTheDocument();
+  });
+
+  it('shows an idle agent definition as having no live work', async () => {
+    const preview = vi.fn(async () => [
+      row({ definition_id: 'c2', workload_type: 'agent', live_sessions: 0 }),
+    ]);
+    renderDialog({ previewWorkloadImageSwitch: preview }, { definitionIds: ['c2'] });
+    const table = await screen.findByRole('table');
+    const rows = within(table).getAllByRole('row');
+    expect(within(rows[1]).getByText(t.workloadImageSwitchNoLive)).toBeInTheDocument();
+    expect(within(rows[1]).queryByText(/Ends 0|Beendet 0/)).not.toBeInTheDocument();
   });
 
   it('confirms and shows queued when not ready', async () => {

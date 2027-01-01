@@ -1075,7 +1075,7 @@ const de = {
     `Dieses Registry-Image gibt es im Katalog; die Definition wechselt auf Version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: Version wechseln`,
   workloadImageSwitchIntro:
-    'Die Vorschau zeigt je Definition, was der Wechsel bewirkt. Agent-Definitionen wechseln erst, wenn keine Sitzung mehr läuft; alle anderen wechseln sofort und beenden ihre laufenden Instanzen.',
+    'Ein bestätigter Wechsel gilt sofort und beendet die laufenden Sitzungen oder Instanzen der Definition. Nur Definitionen mit Auto-Update warten, bis sie im Leerlauf sind. Eine Version, die noch nicht auf dem Server liegt, wird zuerst kopiert; der Wechsel wartet auf die Kopie.',
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Wechsel',
@@ -1085,8 +1085,8 @@ const de = {
   workloadImageSwitchWaitsCopy: 'Wartet auf die Kopie',
   workloadImageSwitchLiveEnds: (instances: number) =>
     `Beendet jetzt ${instances} laufende Instanz(en)`,
-  workloadImageSwitchLiveWaits: (sessions: number) =>
-    `Wartet, bis ${sessions} laufende Sitzung(en) enden`,
+  workloadImageSwitchLiveSessionsEnd: (sessions: number) =>
+    `Beendet ${sessions} laufende Sitzung(en) sofort`,
   workloadImageSwitchNoLive: 'Keine laufende Arbeit',
   workloadImageSwitchNothing: 'Keine Definition kann diese Version annehmen.',
   workloadImageSwitchConfirm: 'Wechseln',
@@ -8335,7 +8335,7 @@ const en: PortalMessages = {
     `The catalog has this registry image; the definition moves to version ${latest}.`,
   workloadImageSwitchTitle: (name: string) => `${name}: switch version`,
   workloadImageSwitchIntro:
-    'The preview shows per definition what the switch does. Agent definitions switch only once no session is running; every other definition switches at once and ends its live instances.',
+    "A confirmed switch applies at once and ends the definition's live sessions or instances. Only definitions with auto-update wait until they are idle. A version not yet on the server is copied first, and the switch waits for the copy.",
   workloadImageSwitchColDefinition: 'Definition',
   workloadImageSwitchColServer: 'Server',
   workloadImageSwitchColChange: 'Switch',
@@ -8344,8 +8344,7 @@ const en: PortalMessages = {
   workloadImageSwitchReady: 'Ready',
   workloadImageSwitchWaitsCopy: 'Waits for the copy',
   workloadImageSwitchLiveEnds: (instances: number) => `Ends ${instances} live instance(s) now`,
-  workloadImageSwitchLiveWaits: (sessions: number) =>
-    `Waits for ${sessions} live session(s) to end`,
+  workloadImageSwitchLiveSessionsEnd: (sessions: number) => `Ends ${sessions} live session(s) now`,
   workloadImageSwitchNoLive: 'No live work',
   workloadImageSwitchNothing: 'No definition can take this version.',
   workloadImageSwitchConfirm: 'Switch',

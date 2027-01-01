@@ -78,12 +78,13 @@ function versionText(t: Translation, version: string | undefined): string {
   return version || t.workloadImageSwitchUnknownVersion;
 }
 
-// What the switch does to the definition's live work: an agent definition
-// waits for its sessions to end, any other ends its instances when it applies.
+// What the switch does to the definition's live work: a confirmed switch
+// applies at once, so an agent definition ends its live sessions and any other
+// its live instances.
 function liveText(t: Translation, r: ImageSwitchPreview): string {
   if (r.workload_type === 'agent') {
     return r.live_sessions > 0
-      ? t.workloadImageSwitchLiveWaits(r.live_sessions)
+      ? t.workloadImageSwitchLiveSessionsEnd(r.live_sessions)
       : t.workloadImageSwitchNoLive;
   }
   return r.live_instances > 0
