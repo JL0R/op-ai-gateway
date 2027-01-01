@@ -17,11 +17,19 @@ const LIST: WorkloadImage[] = [
   {
     name: 'web-app',
     latest_version: '20261230-1000',
+    latest_index_digest: DIGEST,
     versions: 3,
     platforms: ['linux/amd64', 'linux/arm64'],
     in_use: 2,
   },
-  { name: 'worker', latest_version: '', versions: 1, platforms: [], in_use: 0 },
+  {
+    name: 'worker',
+    latest_version: '',
+    latest_index_digest: '',
+    versions: 1,
+    platforms: [],
+    in_use: 0,
+  },
 ];
 
 const DETAIL: WorkloadImageDetail = {
@@ -109,6 +117,7 @@ describe.each(['de', 'en'] as const)('WorkloadImagesView [%s]', (locale) => {
     expect(row).not.toBeNull();
     const cells = within(row as HTMLElement);
     expect(cells.getByText('20261230-1000')).toBeInTheDocument();
+    expect(cells.getByText('ab12cd34ef56')).toBeInTheDocument();
     expect(cells.getByText('linux/amd64, linux/arm64')).toBeInTheDocument();
     expect(cells.getByText('2')).toBeInTheDocument();
     expect(cells.getByText('3')).toBeInTheDocument();

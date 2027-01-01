@@ -104,6 +104,7 @@ func TestWorkloadImagesListsMergedVersions(t *testing.T) {
 	img := list[0]
 	// Version 1 appeared first (3 h ago); its later copy does not make it newer.
 	if img.Name != testImageName || img.Versions != 2 || img.LatestVersion != "2" ||
+		img.LatestIndexDigest != imageDigest("5") ||
 		!slices.Equal(img.Platforms, []string{"linux/amd64"}) || img.InUse != 0 {
 		t.Fatalf("image = %+v", img)
 	}

@@ -12,6 +12,7 @@ import {
 import { messages } from '../i18n';
 import {
   WorkloadImageUploadDialog,
+  IMAGE_JOB_MAX_MISSES,
   defaultImageVersion,
   imageJobFailure,
   type WorkloadImageUploadApi,
@@ -49,13 +50,31 @@ function job(over: Partial<StorageJob> = {}): StorageJob {
 
 type Bodies = { bytes: number[]; offsets: number[] };
 
-function setup(opts: { jobs?: StorageJob[]; createError?: Error } = {}) {
+type SetupOpts = {
+  jobs?: StorageJob[];
+  createError?: Error;
+  listJobs?: () => Promise<StorageJob[]>;
+  pollSleep?: () => Promise<void>;
+  // A chunk PUT that never finishes until the upload is aborted.
+  hangPut?: boolean;
+};
+
+function setup(opts: SetupOpts = {}) {
   const sent: Bodies = { bytes: [], offsets: [] };
   const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => {
     if (!init?.method) {
       return json({
         state: 'receiving',
         files: [{ rel_path: 'image.tar', received_bytes: 0, complete: false }],
+      });
+    }
+    if (opts.hangPut) {
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
       });
     }
     const body = init.body as Blob;
@@ -81,10 +100,10 @@ function setup(opts: { jobs?: StorageJob[]; createError?: Error } = {}) {
     getStorageCatalog: vi.fn(async (id: string) => catalogs[id]),
     createStorageUpload,
     cancelStorageJob,
-    listStorageJobs: vi.fn(async () => opts.jobs ?? [job()]),
+    listStorageJobs: vi.fn(opts.listJobs ?? (async () => opts.jobs ?? [job()])),
   } as unknown as WorkloadImageUploadApi;
   const onDone = vi.fn();
-  render(
+  const { unmount } = render(
     <WorkloadImageUploadDialog
       open
       onClose={vi.fn()}
@@ -93,10 +112,10 @@ function setup(opts: { jobs?: StorageJob[]; createError?: Error } = {}) {
       api={api}
       fetcher={fetcher}
       sleep={async () => undefined}
-      pollSleep={async () => undefined}
+      pollSleep={opts.pollSleep ?? (async () => undefined)}
     />,
   );
-  return { api, createStorageUpload, cancelStorageJob, onDone, sent };
+  return { api, createStorageUpload, cancelStorageJob, onDone, sent, unmount };
 }
 
 const input = () => screen.getByTestId('workload-image-file-input') as HTMLInputElement;
@@ -187,6 +206,117 @@ describe('WorkloadImageUploadDialog', () => {
     expect(
       await screen.findByText(`storage.images_unsupported: ${t.errorStorageImagesUnsupported}`),
     ).toBeInTheDocument();
+    expect(cancelStorageJob).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkloadImageUploadDialog verifying', () => {
+  const listJobs = (api: WorkloadImageUploadApi) => api.listStorageJobs as ReturnType<typeof vi.fn>;
+
+  // A poll wait the test releases by hand, so the verifying phase can be looked at.
+  function gate() {
+    let release: () => void = () => undefined;
+    const waits: Promise<void>[] = [];
+    const pollSleep = () => {
+      const w = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      waits.push(w);
+      return w;
+    };
+    return { pollSleep, release: () => release(), waits };
+  }
+
+  it('shows the verifying state while the job runs and finishes when it is done', async () => {
+    const g = gate();
+    let calls = 0;
+    const { onDone } = setup({
+      pollSleep: g.pollSleep,
+      listJobs: async () => [job({ state: ++calls < 2 ? 'running' : 'done' })],
+    });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    expect(await screen.findByText(t.workloadImageUploadProcessing)).toBeInTheDocument();
+    expect(onDone).not.toHaveBeenCalled();
+    g.release();
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(screen.getByText(t.workloadImageUploadDone)).toBeInTheDocument();
+  });
+
+  it('Cancel during verification cancels the job and returns to the form', async () => {
+    const g = gate();
+    const { cancelStorageJob } = setup({
+      pollSleep: g.pollSleep,
+      listJobs: async () => [job({ state: 'running' })],
+    });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    await screen.findByText(t.workloadImageUploadProcessing);
+    fireEvent.click(screen.getByRole('button', { name: t.workloadImageUploadCancel }));
+    expect(cancelStorageJob).toHaveBeenCalledWith('j1');
+    await waitFor(() => expect(startBtn()).toBeEnabled());
+    expect(screen.queryByText(t.workloadImageUploadProcessing)).not.toBeInTheDocument();
+  });
+
+  it('unmounting while the job verifies stops the poll but does not cancel the job', async () => {
+    const g = gate();
+    const { api, cancelStorageJob, unmount } = setup({
+      pollSleep: g.pollSleep,
+      listJobs: async () => [job({ state: 'running' })],
+    });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    await screen.findByText(t.workloadImageUploadProcessing);
+    const before = listJobs(api).mock.calls.length;
+    unmount();
+    g.release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(cancelStorageJob).not.toHaveBeenCalled();
+    expect(listJobs(api).mock.calls.length).toBe(before);
+  });
+
+  it('unmounting while the bytes are still going up cancels the job', async () => {
+    const { cancelStorageJob, unmount } = setup({ hangPut: true });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    await waitFor(() => expect(screen.getByRole('progressbar')).toBeInTheDocument());
+    unmount();
+    await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j1'));
+  });
+
+  it('a 4xx from the job poll does not cancel the job; a later read still succeeds', async () => {
+    let calls = 0;
+    const { onDone, cancelStorageJob } = setup({
+      listJobs: async () => {
+        if (++calls === 1) throw new PortalApiError(403, 'storage.manage_forbidden', 'no');
+        return [job()];
+      },
+    });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    await waitFor(() => expect(onDone).toHaveBeenCalled());
+    expect(cancelStorageJob).not.toHaveBeenCalled();
+  });
+
+  it('gives up on a job it cannot read, says so and leaves the job running', async () => {
+    const { api, onDone, cancelStorageJob } = setup({
+      listJobs: async () => {
+        throw new PortalApiError(404, 'storage.not_found', 'gone');
+      },
+    });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    expect(await screen.findByText(t.workloadImageUploadJobUnknown)).toBeInTheDocument();
+    expect(listJobs(api)).toHaveBeenCalledTimes(IMAGE_JOB_MAX_MISSES);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(cancelStorageJob).not.toHaveBeenCalled();
+  });
+
+  it('gives up when the job never shows up in the list', async () => {
+    const { cancelStorageJob } = setup({ listJobs: async () => [job({ id: 'other' })] });
+    await fill(new File(['abc'], 'a.tar'));
+    fireEvent.click(startBtn());
+    expect(await screen.findByText(t.workloadImageUploadJobUnknown)).toBeInTheDocument();
     expect(cancelStorageJob).not.toHaveBeenCalled();
   });
 });

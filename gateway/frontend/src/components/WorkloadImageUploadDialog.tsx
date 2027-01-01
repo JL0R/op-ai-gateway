@@ -17,12 +17,11 @@ import {
   Typography,
 } from '@mui/material';
 import {
-  PortalApiError,
   isUploadAbort,
   uploadStorageFiles,
   type PortalServer,
   type StorageJob,
-  type StorageUploadRequest,
+  type StorageImageUploadRequest,
 } from '../api';
 import type { PortalApi, Translation } from './shared/types';
 import { abortableSleep, type AbortableSleep } from './shared/abortableSleep';
@@ -36,6 +35,12 @@ const ARCHIVE_REL_PATH = 'image.tar';
 const IMAGE_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 // How often the verifying job is read while it runs.
 export const IMAGE_JOB_POLL_MS = 1000;
+// The most jobs the storage jobs route returns (its cap).
+const JOB_LIST_LIMIT = 500;
+// The poll gives up after this many reads in a row that did not show the job
+// (missing from the list, or the request failed), or this many reads in all.
+export const IMAGE_JOB_MAX_MISSES = 30;
+export const IMAGE_JOB_MAX_POLLS = 1800;
 // The terminal states of a storage job.
 const TERMINAL_JOB_STATES: ReadonlySet<string> = new Set(['done', 'failed', 'cancelled']);
 
@@ -95,22 +100,29 @@ export function imageJobFailure(job: StorageJob, t: Translation): string {
   return `${msg} [${code}]`;
 }
 
-// Reads the job until it ends; null when the poll was aborted.
+// Reads the job until it ends. null when the poll was aborted, 'unreadable'
+// when the job could not be read for too long (it is left running).
 async function waitForJob(
   api: WorkloadImageUploadApi,
   serverId: string,
   jobId: string,
   sleep: AbortableSleep,
   signal: AbortSignal,
-): Promise<StorageJob | null> {
-  while (!signal.aborted) {
+): Promise<StorageJob | 'unreadable' | null> {
+  let misses = 0;
+  for (let polls = 0; polls < IMAGE_JOB_MAX_POLLS && misses < IMAGE_JOB_MAX_MISSES; polls++) {
+    if (signal.aborted) return null;
     try {
-      const jobs = await api.listStorageJobs(serverId, { limit: 50 });
+      const jobs = await api.listStorageJobs(serverId, { limit: JOB_LIST_LIMIT });
       const job = jobs.find((j) => j.id === jobId);
-      if (job && TERMINAL_JOB_STATES.has(job.state)) return job;
-    } catch (err) {
-      if (err instanceof PortalApiError && err.status < 500) throw err;
-      // A transient failure: the next round reads again.
+      if (job) {
+        misses = 0;
+        if (TERMINAL_JOB_STATES.has(job.state)) return job;
+      } else {
+        misses++;
+      }
+    } catch {
+      misses++;
     }
     try {
       await sleep(IMAGE_JOB_POLL_MS, signal);
@@ -118,7 +130,7 @@ async function waitForJob(
       return null;
     }
   }
-  return null;
+  return signal.aborted ? null : 'unreadable';
 }
 
 export function WorkloadImageUploadDialog({
@@ -141,6 +153,10 @@ export function WorkloadImageUploadDialog({
   const [error, setError] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const jobRef = useRef('');
+  // The phase the unmount cleanup reads: it cancels the job only while the
+  // bytes are still going up, never once the server is verifying.
+  const phaseRef = useRef<Phase>('form');
+  phaseRef.current = phase;
 
   // Every opening starts a fresh form with a fresh default version and
   // reloads which storage servers can hold images.
@@ -175,8 +191,9 @@ export function WorkloadImageUploadDialog({
   // Closing the page aborts a running upload and cancels its job.
   useEffect(
     () => () => {
+      const uploading = phaseRef.current === 'uploading';
       abortRef.current?.abort();
-      if (jobRef.current && abortRef.current) api.cancelStorageJob(jobRef.current).catch(() => {});
+      if (uploading && jobRef.current) api.cancelStorageJob(jobRef.current).catch(() => {});
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
@@ -205,7 +222,8 @@ export function WorkloadImageUploadDialog({
     jobRef.current = '';
     const ctl = new AbortController();
     abortRef.current = ctl;
-    const req: StorageUploadRequest = {
+    let uploaded = false;
+    const req: StorageImageUploadRequest = {
       kind: 'image',
       name,
       version,
@@ -220,6 +238,7 @@ export function WorkloadImageUploadDialog({
         ...(sleep ? { sleep } : {}),
         onProgress: (p) => setSent(p.sent),
       });
+      uploaded = true;
       setPhase('verifying');
       const job = await waitForJob(
         api,
@@ -229,7 +248,10 @@ export function WorkloadImageUploadDialog({
         ctl.signal,
       );
       if (!job) return;
-      if (job.state === 'done') {
+      if (job === 'unreadable') {
+        // The job is left running: only the user's Cancel stops it.
+        fail(t.workloadImageUploadJobUnknown);
+      } else if (job.state === 'done') {
         setPhase('done');
         onDone();
       } else {
@@ -242,7 +264,9 @@ export function WorkloadImageUploadDialog({
         return;
       }
       fail(formatPortalError(err, t));
-      cancelJob();
+      // The upload itself failed (a refusal or a chunk error): the job is of
+      // no use any more. Nothing after the bytes are up reaches this catch.
+      if (!uploaded) cancelJob();
     } finally {
       abortRef.current = null;
     }
@@ -292,6 +316,7 @@ export function WorkloadImageUploadDialog({
             disabled={busy}
             size="small"
             error={version !== '' && !versionOk}
+            helperText={version !== '' && !versionOk ? t.workloadImageUploadErrVersion : undefined}
           />
           <Box>
             <Button component="label" variant="outlined" disabled={busy}>

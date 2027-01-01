@@ -992,7 +992,6 @@ const de = {
   workloadImageOriginLabel: 'Herkunft',
   workloadImageOriginUpload: 'Upload',
   workloadImageOriginBuild: 'Referenz-Build',
-  workloadImageReferenceLabel: 'Referenz',
   workloadImageCopyReference: 'Referenz kopieren',
   workloadImagePlatformsLabel: 'Plattformen',
   workloadImageStorageLabel: 'Storage-Server',
@@ -1010,8 +1009,9 @@ const de = {
   workloadImageUploadChoose: 'Archiv wählen (.tar)',
   workloadImageUploadFileHelp:
     'Ein OCI-Layout als .tar, zum Beispiel aus „docker save“ oder „skopeo copy … oci-archive:“.',
-  workloadImageUploadErrName: 'Der Image-Name ist ungültig.',
   workloadImageUploadErrVersion: 'Die Version ist ungültig.',
+  workloadImageUploadJobUnknown:
+    'Der Zustand des Upload-Auftrags ließ sich nicht lesen. Prüfe die Auftragsliste des Storage-Servers; der Auftrag läuft weiter.',
   workloadImageUploadErrFile: 'Wähle ein nicht leeres .tar-Archiv.',
   workloadImageUploadStart: 'Hochladen',
   workloadImageUploadCancel: 'Upload abbrechen',
@@ -8133,7 +8133,6 @@ const en: PortalMessages = {
   workloadImageOriginLabel: 'Origin',
   workloadImageOriginUpload: 'Upload',
   workloadImageOriginBuild: 'Reference build',
-  workloadImageReferenceLabel: 'Reference',
   workloadImageCopyReference: 'Copy reference',
   workloadImagePlatformsLabel: 'Platforms',
   workloadImageStorageLabel: 'Storage servers',
@@ -8151,8 +8150,9 @@ const en: PortalMessages = {
   workloadImageUploadChoose: 'Choose archive (.tar)',
   workloadImageUploadFileHelp:
     'An OCI layout as a .tar, for example from "docker save" or "skopeo copy ... oci-archive:".',
-  workloadImageUploadErrName: 'The image name is not valid.',
   workloadImageUploadErrVersion: 'The version is not valid.',
+  workloadImageUploadJobUnknown:
+    "The state of the upload job could not be read. Check the storage server's job list; the job keeps running.",
   workloadImageUploadErrFile: 'Choose a non-empty .tar archive.',
   workloadImageUploadStart: 'Upload',
   workloadImageUploadCancel: 'Cancel upload',

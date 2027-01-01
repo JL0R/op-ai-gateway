@@ -220,26 +220,35 @@ export interface UploadFileRequest {
   rel_path: string;
   size: number;
   // Optional: 64 lowercase hex digits; the agent fails the upload on a mismatch.
-  expected_sha256?: string;
+  expected_sha256: string;
 }
 
 export interface StorageUploadRequest {
   kind: StoragePackageKind;
-  // A model's category; '' for a binary. Left out for an image.
-  category?: string;
+  // A model's category; '' for a binary.
+  category: string;
   name: string;
-  // A binary's version (required); a model's is optional; an image's is required.
+  // A binary's version (required); a model's is optional.
   version: string;
-  // Optional, a safe segment; a model's variant needs a version. Left out for an image.
-  variant?: string;
+  // Optional, a safe segment; a model's variant needs a version.
+  variant: string;
   // A binary's platform (linux-x86_64 ...); '' when unknown and for a model.
-  // Left out for an image.
-  platform?: string;
-  // A binary's archive format; '' for a model; oci for an image.
+  platform: string;
+  // A binary's archive format; '' for a model.
   archive_format: StorageArchiveFormat | '';
   // Makes the package a shared package other packages can depend on.
   shared?: boolean;
   files: UploadFileRequest[];
+}
+
+// An image upload: the one archive, image.tar, of an OCI image. The image has
+// no category, variant or platform of its own.
+export interface StorageImageUploadRequest {
+  kind: 'image';
+  name: string;
+  version: string;
+  archive_format: 'oci';
+  files: { rel_path: string; size: number }[];
 }
 
 export interface StorageUpload {
@@ -559,8 +568,10 @@ export function storageApi(fetcher: Fetcher) {
       }),
     extractToSharedPackage: (serverId: string, body: ExtractRequest) =>
       request<StorageJob>(fetcher, `${base(serverId)}/extract`, { method: 'POST', body }),
-    createStorageUpload: (serverId: string, body: StorageUploadRequest) =>
-      request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
+    createStorageUpload: (
+      serverId: string,
+      body: StorageUploadRequest | StorageImageUploadRequest,
+    ) => request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
     getStorageUploadStatus: (serverId: string, jobId: string, signal?: AbortSignal) =>
       request<StorageUploadStatus>(
         fetcher,

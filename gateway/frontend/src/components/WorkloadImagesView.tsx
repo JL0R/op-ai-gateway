@@ -224,7 +224,20 @@ export function WorkloadImagesView({
       id: 'latest',
       label: t.workloadImagesColLatest,
       value: (r) => r.latest_version,
-      render: (r) => r.latest_version || t.workloadImagesNoLatest,
+      render: (r) => {
+        if (!r.latest_version) return t.workloadImagesNoLatest;
+        const digest = shortIndexDigest(r.latest_index_digest);
+        return (
+          <>
+            {r.latest_version}
+            {digest && (
+              <Box component="span" sx={{ fontFamily: 'monospace', ml: 1 }}>
+                {digest}
+              </Box>
+            )}
+          </>
+        );
+      },
     },
     {
       id: 'platforms',

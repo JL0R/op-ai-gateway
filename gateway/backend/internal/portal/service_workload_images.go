@@ -30,11 +30,14 @@ var ErrWorkloadImageNotFound = errors.New("workload_image.not_found")
 // the latest version and how many of the definitions the caller manages run
 // one of its versions.
 type WorkloadImageDTO struct {
-	Name          string   `json:"name"`
-	LatestVersion string   `json:"latest_version"`
-	Versions      int      `json:"versions"`
-	Platforms     []string `json:"platforms"`
-	InUse         int      `json:"in_use"`
+	Name          string `json:"name"`
+	LatestVersion string `json:"latest_version"`
+	// LatestIndexDigest is the index digest of the latest version (empty
+	// while none is ready or it has no metadata).
+	LatestIndexDigest string   `json:"latest_index_digest"`
+	Versions          int      `json:"versions"`
+	Platforms         []string `json:"platforms"`
+	InUse             int      `json:"in_use"`
 }
 
 // WorkloadImageDetailDTO is one image with its versions, newest first.
@@ -192,6 +195,7 @@ func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]W
 		if latest := latestImageVersion(versions); latest != nil {
 			dto.LatestVersion = latest.head.Version
 			if latest.hasMeta {
+				dto.LatestIndexDigest = latest.meta.IndexDigest
 				for _, p := range latest.meta.Platforms {
 					dto.Platforms = append(dto.Platforms, p.Platform)
 				}

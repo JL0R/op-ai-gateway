@@ -234,7 +234,7 @@ function StateCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
 function ImageBadge({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
   const digest = (p.image?.index_digest ?? '').replace(/^sha256:/, '').slice(0, 12);
   return (
-    <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mt: 0.5 }}>
       <Chip size="small" variant="outlined" label={t.storageKindImage} />
       {digest && (
         <Box component="span" sx={{ fontFamily: 'monospace' }}>

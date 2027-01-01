@@ -15,6 +15,8 @@ import type { StorageImage } from './storage';
 export interface WorkloadImage {
   name: string;
   latest_version: string;
+  // The index digest (sha256:<hex>) of the latest version; '' while none is ready.
+  latest_index_digest: string;
   versions: number;
   platforms: string[];
   in_use: number;
