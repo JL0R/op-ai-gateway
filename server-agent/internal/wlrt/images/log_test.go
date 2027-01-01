@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"op-ai-server-agent/internal/ociimage/ocitest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +51,15 @@ func TestAgentImageLogNoPaths(t *testing.T) {
 		t.Fatalf("code %q", code)
 	}
 
+	// A malformed index is set aside: its line names the class, not the file.
+	if err := os.MkdirAll(filepath.Dir(ts.opts.IndexPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ts.opts.IndexPath, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts.reopen(t)
+
 	if len(recs) == 0 {
 		t.Fatal("no log line for a failed import")
 	}
@@ -61,13 +72,20 @@ func TestAgentImageLogNoPaths(t *testing.T) {
 			if v == "" {
 				t.Errorf("line %q: empty attribute %q", m["msg"], k)
 			}
-			if strings.Contains(v, ts.opts.Dir) || strings.Contains(v, bad.Path) {
+			if strings.Contains(v, ts.opts.Dir) || strings.Contains(v, bad.Path) || strings.Contains(v, filepath.Dir(ts.opts.IndexPath)) {
 				t.Errorf("line %q: attribute %q holds a path: %q", m["msg"], k, v)
 			}
 		}
 		if m["state"] == StateFailed && m["code"] == CodeImportFailed && m["image"] == "agent-codex" && m["version"] == "1.2.0" && m["job"] == "job-1" {
 			failed = true
 		}
+	}
+	var aside bool
+	for _, m := range recs {
+		aside = aside || strings.HasPrefix(m["msg"], "workload image: index unusable")
+	}
+	if !aside {
+		t.Errorf("no line for the unusable index: %v", recs)
 	}
 	if !failed {
 		t.Errorf("no failed line with image, version, job and code: %v", recs)

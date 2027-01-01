@@ -63,9 +63,10 @@ type dockerImport struct {
 // remove. After a failed load, a tag that landed anyway is removed
 // (cleanupTag).
 func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Request, pi ociimage.PlatformImage) (dockerImport, error) {
+	f := imageLogFields{Image: r.Name, Version: r.Version, Job: r.JobID}
 	info, err := s.opts.Docker.Info(ctx)
 	if err != nil {
-		return dockerImport{}, s.dockerErr(ctx, ctx, err, "info")
+		return dockerImport{}, s.dockerErr(ctx, ctx, err, "info", f)
 	}
 	out := dockerImport{entry: DockerEntry{Store: storeClassic, Tag: dockerTag(r.Name, r.Version, r.Image.IndexDigest)}}
 	if info.ContainerdStore {
@@ -95,8 +96,8 @@ func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Re
 		lerr = werr
 	}
 	if lerr != nil {
-		s.cleanupTag(ctx, out.entry)
-		return dockerImport{}, s.dockerErr(ctx, lctx, lerr, "load")
+		s.cleanupTag(ctx, out.entry, f)
+		return dockerImport{}, s.dockerErr(ctx, lctx, lerr, "load", f)
 	}
 
 	want, checkRef := r.Image.ConfigDigest, r.Image.ConfigDigest
@@ -116,8 +117,8 @@ func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Re
 			out.loaded = &DockerEntry{Store: out.entry.Store, ImageID: g.ID, Tag: tag}
 		}
 	default:
-		s.cleanupTag(ctx, out.entry)
-		return dockerImport{}, s.dockerErr(ctx, lctx, err, "inspect")
+		s.cleanupTag(ctx, out.entry, f)
+		return dockerImport{}, s.dockerErr(ctx, lctx, err, "inspect", f)
 	}
 	return dockerImport{loaded: out.loaded}, &Error{Code: CodeImportMismatch}
 }
@@ -128,7 +129,7 @@ func (s *Store) importDocker(ctx context.Context, src *os.Root, dir string, r Re
 // bounded by cleanupTimeout past the job's cancel. A load that lands after
 // this check stays tagged and untracked until a later import of the same
 // reference loads over it.
-func (s *Store) cleanupTag(ctx context.Context, d DockerEntry) {
+func (s *Store) cleanupTag(ctx context.Context, d DockerEntry, f imageLogFields) {
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	got, err := s.opts.Docker.InspectImage(cctx, d.Tag)
@@ -137,7 +138,8 @@ func (s *Store) cleanupTag(ctx context.Context, d DockerEntry) {
 	}
 	d.ImageID = got.ID
 	if err := s.dropDocker(cctx, "", d); err != nil {
-		logImageStep(slog.LevelWarn, "stale tag not removed", imageLogFields{Code: "docker:" + docker.ReasonOf(err)})
+		f.Code = "docker:" + reasonOf(err)
+		logImageStep(slog.LevelWarn, "stale tag not removed", f)
 	}
 }
 
@@ -145,17 +147,27 @@ func (s *Store) cleanupTag(ctx context.Context, d DockerEntry) {
 // own ctx error as it is, image.import_timeout once lctx (the load's
 // deadline) ended, image.import_failed otherwise. The reason class is
 // logged, never the daemon's text.
-func (s *Store) dockerErr(ctx, lctx context.Context, err error, step string) error {
+func (s *Store) dockerErr(ctx, lctx context.Context, err error, step string, f imageLogFields) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if lctx.Err() != nil {
 		return &Error{Code: CodeImportTimeout}
 	}
-	reason := docker.ReasonOf(err)
-	if reason == "" {
+	reason := reasonOf(err)
+	if reason == "other" {
 		reason = "archive"
 	}
-	logImageStep(slog.LevelWarn, "docker "+step+" failed", imageLogFields{Code: "docker:" + reason})
+	f.Code = "docker:" + reason
+	logImageStep(slog.LevelWarn, "docker "+step+" failed", f)
 	return &Error{Code: CodeImportFailed}
+}
+
+// reasonOf is the Docker failure's reason class, "other" when err carries
+// none.
+func reasonOf(err error) string {
+	if r := docker.ReasonOf(err); r != "" {
+		return r
+	}
+	return "other"
 }
