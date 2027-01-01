@@ -1131,3 +1131,45 @@ func TestImageSwitchRecoversALostAppliedRecord(t *testing.T) {
 		}
 	})
 }
+
+// TestImageEditorMoveWithAPendingImage: a move to another server together
+// with a change to a catalog image not ready there writes the requested
+// image when the old one is not ready there either, and queues its copy; a
+// move whose old image is ready on the new server keeps it and queues the
+// switch (final review A-M3).
+func TestImageEditorMoveWithAPendingImage(t *testing.T) {
+	for _, oldReady := range []bool{false, true} {
+		t.Run(map[bool]string{false: "old image not on the new server", true: "old image on the new server"}[oldReady], func(t *testing.T) {
+			x := newSwitchFixture(t)
+			if err := x.e.routes.SetServerOwners(x.e.ctx, x.wl2.ID, []string{"usr_owner"}); err != nil {
+				t.Fatal(err)
+			}
+			x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+			x.readyOn(t, x.wl1.ID, "1")
+			if oldReady {
+				x.readyOn(t, x.wl2.ID, "1")
+			}
+			req := WorkloadContainerRequest{Name: "n", ServerID: x.wl2.ID, Image: testImageRef("9"), MemoryMB: 256, Mode: routing.WorkloadModeManual}
+			dto, err := x.e.svc.UpdateWorkloadContainer(x.e.ctx, x.owner, "wlc_gen", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sw := x.onlySwitch(t, "wlc_gen")
+			var copied []string
+			for _, j := range x.switchJobs(t, x.wl2.ID) {
+				_, digest, _ := imageCopyVersion(j)
+				copied = append(copied, digest)
+			}
+			if oldReady {
+				if dto.Image != testImageRef("1") || sw.State != routing.WorkloadImageSwitchQueued || !slices.Equal(copied, []string{imageDigest("9")}) {
+					t.Fatalf("image %s, switch %+v, copies %v", dto.Image, sw, copied)
+				}
+				return
+			}
+			if dto.Image != testImageRef("9") || sw.State != routing.WorkloadImageSwitchApplied || sw.ServerID != x.wl2.ID ||
+				!slices.Equal(copied, []string{imageDigest("9")}) {
+				t.Fatalf("image %s, switch %+v, copies %v", dto.Image, sw, copied)
+			}
+		})
+	}
+}

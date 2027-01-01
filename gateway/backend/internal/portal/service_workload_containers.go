@@ -728,7 +728,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		return WorkloadContainerDTO{}, err
 	}
 	s.workloadDocumentChanged(server.ID)
-	s.queueEditorImageCopies(ctx, s.finishEditorImage(ctx, principal, c, editorImageChange{}, true))
+	s.queueEditorImageCopies(ctx, principal, s.finishEditorImage(ctx, principal, c, editorImageChange{}, true))
 	return s.reloadContainerDTO(ctx, principal, c.ID)
 }
 
@@ -756,7 +756,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	s.imageSwitchMu.Lock()
 	defer func() {
 		s.imageSwitchMu.Unlock()
-		s.queueEditorImageCopies(ctx, copies)
+		s.queueEditorImageCopies(ctx, principal, copies)
 	}()
 	cur, err := s.authorizeContainer(ctx, principal, id)
 	if err != nil {
@@ -810,7 +810,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
-	image, err := s.planEditorImage(ctx, server.ID, cur.Image, req.Image)
+	image, err := s.planEditorImage(ctx, server.ID, cur.Image, req.Image, server.ID != cur.ServerID)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
@@ -842,7 +842,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
-	copies = s.finishEditorImage(ctx, principal, cur, image, previousServer != server.ID && !image.pending)
+	copies = s.finishEditorImage(ctx, principal, cur, image, previousServer != server.ID)
 	return s.reloadContainerDTO(ctx, principal, id)
 }
 

@@ -1211,10 +1211,15 @@ type editorImageChange struct {
 }
 
 // planEditorImage judges an editor save of a definition on serverID from
-// the stored image from to the requested image to. A changed catalog
-// reference that is not ready on serverID is pending: the save keeps from
-// and records a queued switch (finishEditorImage).
-func (s *Service) planEditorImage(ctx context.Context, serverID, from, to string) (editorImageChange, error) {
+// the stored image from to the requested image to; moved reports a save
+// that moves the definition onto serverID from another server. A changed
+// catalog reference that is not ready on serverID is pending: the save keeps
+// from and records a queued switch (finishEditorImage). A move whose from
+// is a catalog reference not ready on serverID either is not pending: from
+// would have to be copied there first as well, so the save writes to, whose
+// copy the move queues (the definition's starts wait for it, reading
+// image_not_delivered, as a move of an unchanged catalog image does).
+func (s *Service) planEditorImage(ctx context.Context, serverID, from, to string, moved bool) (editorImageChange, error) {
 	change := editorImageChange{from: from, to: to}
 	_, digest, catalog := routing.ParseImageReference(to)
 	if from == to || !catalog {
@@ -1224,7 +1229,13 @@ func (s *Service) planEditorImage(ctx context.Context, serverID, from, to string
 	if err != nil {
 		return editorImageChange{}, err
 	}
-	change.pending = states[imageServerKey{IndexDigest: digest, ServerID: serverID}].State != WorkloadImageStateReady
+	ready := func(d string) bool {
+		return states[imageServerKey{IndexDigest: d, ServerID: serverID}].State == WorkloadImageStateReady
+	}
+	change.pending = !ready(digest)
+	if _, fromDigest, fromCatalog := routing.ParseImageReference(from); change.pending && moved && fromCatalog && !ready(fromDigest) {
+		change.pending = false
+	}
 	return change, nil
 }
 
@@ -1244,8 +1255,8 @@ func (e editorImageChange) written() string {
 // written, else queued. It returns the copies to queue once the lock is
 // released (queueEditorImageCopies): a queued switch's, and with firstCopy
 // (a create, or a move to another server) the copy of the catalog image c
-// runs when it is not on its server. Every failure is logged: the save
-// itself went through.
+// runs when it is not on its server, also when a pending switch kept it.
+// Every failure is logged: the save itself went through.
 func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, change editorImageChange, firstCopy bool) imageSwitchCopies {
 	var copies imageSwitchCopies
 	warn := func(err error) {
@@ -1284,12 +1295,14 @@ func (s *Service) finishEditorImage(ctx context.Context, principal auth.Token, c
 	return copies
 }
 
-// queueEditorImageCopies queues the copies finishEditorImage returned; the
-// caller does not hold imageSwitchMu. A failure is logged: the save itself
-// went through.
-func (s *Service) queueEditorImageCopies(ctx context.Context, copies imageSwitchCopies) {
+// queueEditorImageCopies queues the copies finishEditorImage returned for
+// the save by principal; the caller does not hold imageSwitchMu. A failure
+// is logged with principal as the actor: the save itself went through.
+func (s *Service) queueEditorImageCopies(ctx context.Context, principal auth.Token, copies imageSwitchCopies) {
 	if err := s.queueImageSwitchCopies(ctx, copies, s.clock().UTC()); err != nil {
-		logImageStep(ctx, slog.LevelWarn, "queueing the copy of an editor image change failed", imageLogFields{Code: imageErrCode(err)})
+		logImageStep(ctx, slog.LevelWarn, "queueing the copy of an editor image change failed", imageLogFields{
+			Actor: principal.UserID, Code: imageErrCode(err),
+		})
 	}
 }
 

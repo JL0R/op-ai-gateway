@@ -1006,3 +1006,24 @@ func TestPreCopyIgnoresRegistryDefinitions(t *testing.T) {
 		}
 	}
 }
+
+// TestImageCopyCancelByWorkloadAdmin: an admin of a workload server who
+// holds no storage right may cancel an image copy onto their server (the
+// workload right is the target's right for an image copy, spec §5.11); a
+// stranger may not (final review A-M2).
+func TestImageCopyCancelByWorkloadAdmin(t *testing.T) {
+	x := newRolloutFixture(t)
+	if err := x.e.routes.SetServerOwners(x.e.ctx, x.wl1.ID, []string{"usr_owner", "usr_wladmin"}); err != nil {
+		t.Fatal(err)
+	}
+	x.imageCopyJob(t, "sjb_cancel", x.wl1.ID, imageDigest("1"), routing.StorageJobQueued, "", x.e.now)
+	if err := x.e.svc.CancelStorageJob(x.e.ctx, token("usr_stranger"), "sjb_cancel"); err == nil {
+		t.Fatal("a stranger cancelled the copy")
+	}
+	if err := x.e.svc.CancelStorageJob(x.e.ctx, token("usr_wladmin"), "sjb_cancel"); err != nil {
+		t.Fatalf("cancel by the workload admin = %v", err)
+	}
+	if j, err := x.e.routes.StorageJob(x.e.ctx, "sjb_cancel"); err != nil || j.State != routing.StorageJobCancelled {
+		t.Fatalf("job = %+v, %v", j, err)
+	}
+}

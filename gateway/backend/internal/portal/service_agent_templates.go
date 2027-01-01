@@ -696,7 +696,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		return AgentTemplateDTO{}, agentTemplateCreateErr(err)
 	}
 	s.workloadDocumentChanged(server.ID)
-	s.queueEditorImageCopies(ctx, s.finishEditorImage(ctx, principal, c, editorImageChange{}, true))
+	s.queueEditorImageCopies(ctx, principal, s.finishEditorImage(ctx, principal, c, editorImageChange{}, true))
 	return s.reloadAgentTemplateDTO(ctx, t.ID)
 }
 
@@ -838,7 +838,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	s.imageSwitchMu.Lock()
 	defer func() {
 		s.imageSwitchMu.Unlock()
-		s.queueEditorImageCopies(ctx, copies)
+		s.queueEditorImageCopies(ctx, principal, copies)
 	}()
 	t, c, err := s.authorizeAgentTemplate(ctx, principal, id)
 	if err != nil {
@@ -871,7 +871,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
-	image, err := s.planEditorImage(ctx, server.ID, c.Image, req.Image)
+	image, err := s.planEditorImage(ctx, server.ID, c.Image, req.Image, server.ID != c.ServerID)
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -899,7 +899,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
-	copies = s.finishEditorImage(ctx, principal, c, image, previousServer != server.ID && !image.pending)
+	copies = s.finishEditorImage(ctx, principal, c, image, previousServer != server.ID)
 	return s.reloadAgentTemplateDTO(ctx, id)
 }
 

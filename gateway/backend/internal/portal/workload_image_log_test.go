@@ -257,3 +257,21 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 		}
 	})
 }
+
+// TestEditorCopyQueueFailureNamesTheActor: the line of an editor save whose
+// image copy could not be queued names the saving user (final review A-M6).
+func TestEditorCopyQueueFailureNamesTheActor(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_gen", x.wl1.ID, testImageRef("1"))
+	x.e.svc.routes = &lockProbeStore{Store: x.e.svc.routes, svc: x.e.svc, fail: errTestStore}
+	logs := captureImageLogs(t)
+	req := WorkloadContainerRequest{Name: "n", ServerID: x.wl1.ID, Image: testImageRef("9"), MemoryMB: 256, Mode: routing.WorkloadModeManual}
+	if _, err := x.e.svc.UpdateWorkloadContainer(x.e.ctx, x.owner, "wlc_gen", req); err != nil {
+		t.Fatal(err)
+	}
+	const msg = "workload image: queueing the copy of an editor image change failed"
+	lines := logs.take(t)
+	if attrs, ok := lines[msg]; !ok || attrs["actor"] != x.owner.UserID {
+		t.Fatalf("line %q = %v (logged: %v)", msg, attrs, lines)
+	}
+}

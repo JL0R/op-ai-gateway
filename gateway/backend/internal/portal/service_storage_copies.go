@@ -1689,15 +1689,21 @@ func (s *Service) recordCopyOutcome(ctx context.Context, job routing.StorageJob,
 }
 
 // authorizeCopyCancel admits the cancel of a copy for the source's storage
-// manager or a caller who passes authorizeServer on the target. Anyone else
-// gets the source's error (ErrServerNotFound, or ErrStorageManageForbidden
-// for a viewer).
+// manager or a caller with the right on the target that the copy's target
+// role asks for (copyTargetRole): authorizeWorkloadServer for an image copy
+// onto a workload server (spec §5.11), authorizeServer for any other.
+// Anyone else gets the source's error (ErrServerNotFound, or
+// ErrStorageManageForbidden for a viewer).
 func (s *Service) authorizeCopyCancel(ctx context.Context, principal auth.Token, job routing.StorageJob) error {
 	_, err := s.authorizeStorageManage(ctx, principal, job.SourceServerID)
 	if err == nil {
 		return nil
 	}
-	if _, terr := s.authorizeServer(ctx, principal, job.TargetServerID); terr == nil {
+	target := s.authorizeServer
+	if copyTargetRole(job) == routing.ServerRoleWorkload {
+		target = s.authorizeWorkloadServer
+	}
+	if _, terr := target(ctx, principal, job.TargetServerID); terr == nil {
 		return nil
 	}
 	return err
