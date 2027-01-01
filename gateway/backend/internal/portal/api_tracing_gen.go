@@ -3344,6 +3344,11 @@ func (_d *APIWithTracing) NoteReferenceImageImport(ctx context.Context, s1 strin
 	return
 }
 
+func (_d *APIWithTracing) NoteReferenceManifestInvalid() {
+	_d.API.NoteReferenceManifestInvalid()
+	return
+}
+
 func (_d *APIWithTracing) NoteUploadChunk(s1 string, t1 time.Time) {
 	_d.API.NoteUploadChunk(s1, t1)
 	return
@@ -3444,7 +3449,7 @@ func (_d *APIWithTracing) PersistOAuthClient(ctx context.Context, o1 routing.OAu
 	return _d.API.PersistOAuthClient(ctx, o1)
 }
 
-func (_d *APIWithTracing) PlanReferenceImageImports(ctx context.Context, r1 ReferenceImageManifest, t1 time.Time, b1 bool) (ra1 []ReferenceImageImport, err error) {
+func (_d *APIWithTracing) PlanReferenceImageImports(ctx context.Context, r1 ReferenceImageManifest, t1 time.Time) (ra1 []ReferenceImageImport, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PlanReferenceImageImports")
 	defer span.End()
 	defer func() {
@@ -3453,7 +3458,7 @@ func (_d *APIWithTracing) PlanReferenceImageImports(ctx context.Context, r1 Refe
 			span.SetStatus(codes.Error, err.Error())
 		}
 	}()
-	return _d.API.PlanReferenceImageImports(ctx, r1, t1, b1)
+	return _d.API.PlanReferenceImageImports(ctx, r1, t1)
 }
 
 func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
@@ -3826,6 +3831,18 @@ func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a
 		}
 	}()
 	return _d.API.RecordTransferReport(ctx, s1, a1)
+}
+
+func (_d *APIWithTracing) ReferenceImportUploadTarget(ctx context.Context, s1 string, s2 string) (s3 StorageListenerTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ReferenceImportUploadTarget")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ReferenceImportUploadTarget(ctx, s1, s2)
 }
 
 func (_d *APIWithTracing) RefreshOAuthToken(ctx context.Context, o1 OAuthTokenRequest) (o2 OAuthTokenResponse, err error) {

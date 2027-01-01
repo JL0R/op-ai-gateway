@@ -329,26 +329,39 @@ func (p *importRequestPortal) RequestReferenceImageImport(_ context.Context, tok
 
 func TestPortalWorkloadImageImportRoutes(t *testing.T) {
 	env := newWorkloadContainerEnv(t)
-	const path = "/api/portal/workload-images/imports"
+	const path = "/api/portal/workload-image-imports"
 
-	// No agent declares storage_images: there is no image storage server.
+	// No storage server is marked and there is more than one: the owner of
+	// one learns why, a stranger sees only the switch.
 	var dto portal.WorkloadImageImportsDTO
 	doGroupReq(t, env.srv, env.owner, http.MethodGet, path, nil, http.StatusOK, &dto)
 	if !dto.AutoImport || dto.Problem != portal.ImageReasonNoStorageServer || dto.CanImport || len(dto.Images) != 0 || dto.Servers == nil {
 		t.Fatalf("imports = %+v", dto)
 	}
+	var strangerDTO portal.WorkloadImageImportsDTO
+	doGroupReq(t, env.srv, env.stranger, http.MethodGet, path, nil, http.StatusOK, &strangerDTO)
+	if !strangerDTO.AutoImport || strangerDTO.Problem != "" || strangerDTO.BuiltAt != "" || len(strangerDTO.Images) != 0 || len(strangerDTO.Servers) != 0 {
+		t.Fatalf("stranger imports = %+v", strangerDTO)
+	}
 	for _, c := range []struct {
+		who    *http.Cookie
 		method string
 		status int
 		code   string
 	}{
-		{http.MethodPost, http.StatusConflict, portal.ImageReasonNoStorageServer},
-		{http.MethodPut, http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{env.owner, http.MethodPost, http.StatusConflict, portal.ImageReasonNoStorageServer},
+		{env.stranger, http.MethodPost, http.StatusForbidden, "storage.manage_forbidden"},
+		{env.owner, http.MethodPut, http.StatusMethodNotAllowed, "request.method_not_allowed"},
 	} {
-		rec := doJSON(t, env.srv, env.owner, c.method, path, "")
+		rec := doJSON(t, env.srv, c.who, c.method, path, "")
 		if rec.Code != c.status || errorCode(t, rec) != c.code {
 			t.Fatalf("%s = %d %s", c.method, rec.Code, rec.Body.String())
 		}
+	}
+	// The old path under the catalog is an image's detail again.
+	if rec := doJSON(t, env.srv, env.owner, http.MethodGet, pathPortalWorkloadImages+"/imports", ""); rec.Code != http.StatusNotFound ||
+		errorCode(t, rec) != "workload_image.not_found" {
+		t.Fatalf("image named imports = %d %s", rec.Code, rec.Body.String())
 	}
 
 	// An accepted request answers 202 (the streams run in the background).

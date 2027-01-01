@@ -4,7 +4,6 @@
 package gateway
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"op-ai-gateway/internal/apierror"
@@ -19,6 +18,10 @@ const (
 	// pathPortalWorkloadImageChoices is the picker's own route, beside the
 	// catalog: under it, "choices" would shadow an image of that name.
 	pathPortalWorkloadImageChoices = "/api/portal/workload-image-choices"
+	// pathPortalWorkloadImageImports is the reference image import's own
+	// route, beside the catalog for the same reason: GET is its state, POST
+	// imports now.
+	pathPortalWorkloadImageImports = "/api/portal/workload-image-imports"
 	codeWorkloadImagesFailed       = "workload_image.request_failed"
 )
 
@@ -39,6 +42,7 @@ var workloadImageErrRows = []errRow{
 	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 	{err: portal.ErrReferenceManifestMissing, status: http.StatusConflict, code: "workload_image.no_reference_build", msg: "the gateway has not read a reference image build yet"},
 	{err: portal.ErrReferenceNoStorageServer, status: http.StatusConflict, code: portal.ImageReasonNoStorageServer, msg: "no storage server takes the reference images; mark one as the image storage server"},
+	{err: portal.ErrReferenceStorageImagesUnsupported, status: http.StatusConflict, code: portal.ImageReasonStorageImagesUnsupported, msg: "the image storage server's ServerAgent cannot store images; upgrade it"},
 	{err: portal.ErrStorageManageForbidden, status: http.StatusForbidden, code: "storage.manage_forbidden", msg: "importing needs the manage right on an image storage server"},
 }
 
@@ -53,11 +57,6 @@ const maxWorkloadImageSwitchBodyBytes = 16 << 10
 // under pathPortalWorkloadImages. Only a POST to it is the switch route; a
 // GET is the image detail, so an image named "switches" stays readable.
 const workloadImageSwitchesSegment = "switches"
-
-// workloadImageImportsSegment is the path segment of the reference image
-// import under pathPortalWorkloadImages: GET is its state, POST imports
-// now. An image named "imports" is not readable by its detail route.
-const workloadImageImportsSegment = "imports"
 
 // writeWorkloadImageError never includes request values in the message.
 func writeWorkloadImageError(w http.ResponseWriter, err error) {
@@ -92,15 +91,11 @@ func (s *Server) handlePortalWorkloadImages(w http.ResponseWriter, r *http.Reque
 // handlePortalWorkloadImageItem backs GET /api/portal/workload-images/{name}
 // (one image with its versions and their matrix), POST
 // /api/portal/workload-images/{name}/versions/{version}/rollouts, the
-// switch routes: POST …/switches and POST …/switches/{id}/rollback|force,
-// and the reference image import: GET and POST …/imports.
+// switch routes: POST …/switches and POST …/switches/{id}/rollback|force.
 func (s *Server) handlePortalWorkloadImageItem(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, pathPortalWorkloadImages+"/")
 	parts := strings.Split(rest, "/")
 	switch {
-	case rest == workloadImageImportsSegment:
-		s.handlePortalWorkloadImageImports(w, r)
-		return
 	case len(parts) == 4 && parts[0] != "" && parts[1] == "versions" && parts[2] != "" && parts[3] == "rollouts":
 		s.handlePortalWorkloadImageRollout(w, r, parts[0], parts[2])
 		return
@@ -232,9 +227,10 @@ func (s *Server) handlePortalWorkloadImageSwitchAction(w http.ResponseWriter, r 
 }
 
 // handlePortalWorkloadImageImports backs GET
-// /api/portal/workload-images/imports (the state of the reference image
-// import) and POST (import the build now: the uploads are planned at once
-// and streamed in the background, 202).
+// /api/portal/workload-image-imports (the state of the reference image
+// import) and POST (import the build now onto the image storage servers the
+// caller manages: the uploads are planned at once and streamed in the
+// background under the rollout loop's context, 202).
 func (s *Server) handlePortalWorkloadImageImports(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok || !s.requireWorkloadModule(w, r) || !s.requireStorageModule(w, r) {
@@ -253,7 +249,7 @@ func (s *Server) handlePortalWorkloadImageImports(w http.ResponseWriter, r *http
 			writeWorkloadImageError(w, err)
 			return
 		}
-		s.startReferenceImageImport(context.WithoutCancel(r.Context()), time.Now().UTC(), true)
+		s.startManualReferenceImageImport(time.Now().UTC())
 		w.WriteHeader(http.StatusAccepted)
 	default:
 		writeMethodNotAllowed(w, "GET, POST")

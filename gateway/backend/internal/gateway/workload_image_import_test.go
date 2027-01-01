@@ -16,7 +16,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"os"
 	"path/filepath"
@@ -195,29 +194,34 @@ type importRecordingPortal struct {
 	portal.API
 	mu        sync.Mutex
 	manifests []portal.ReferenceImageManifest
-	manual    []bool
 	plan      func(m portal.ReferenceImageManifest) []portal.ReferenceImageImport
 	listener  string
 	targets   []string
 	chunks    int
 	outcomes  map[string]error
+	invalid   int
 }
 
-func (p *importRecordingPortal) PlanReferenceImageImports(_ context.Context, m portal.ReferenceImageManifest, _ time.Time, manual bool) ([]portal.ReferenceImageImport, error) {
+func (p *importRecordingPortal) PlanReferenceImageImports(_ context.Context, m portal.ReferenceImageManifest, _ time.Time) ([]portal.ReferenceImageImport, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.manifests = append(p.manifests, m)
-	p.manual = append(p.manual, manual)
 	if p.plan == nil {
 		return nil, nil
 	}
 	return p.plan(m), nil
 }
 
-func (p *importRecordingPortal) StorageUploadTarget(_ context.Context, principal auth.Token, serverID, jobID string) (portal.StorageListenerTarget, error) {
+func (p *importRecordingPortal) NoteReferenceManifestInvalid() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.targets = append(p.targets, principal.UserID+" "+serverID+" "+jobID)
+	p.invalid++
+}
+
+func (p *importRecordingPortal) ReferenceImportUploadTarget(_ context.Context, serverID, jobID string) (portal.StorageListenerTarget, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.targets = append(p.targets, serverID+" "+jobID)
 	return portal.StorageListenerTarget{BaseURL: p.listener, Secret: "upload-secret"}, nil
 }
 
@@ -293,8 +297,8 @@ func TestImportReferenceImagesStreamsChunks(t *testing.T) {
 	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
 	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
 
-	if len(fp.manifests) != 1 || fp.manual[0] {
-		t.Fatalf("plans = %+v, manual %v", fp.manifests, fp.manual)
+	if len(fp.manifests) != 1 || fp.invalid != 0 {
+		t.Fatalf("plans = %+v, invalid %d", fp.manifests, fp.invalid)
 	}
 	m := fp.manifests[0]
 	if m.BuiltAt != "2027-01-01T10:00:00Z" || m.GitRevision != "0123abcd" || len(m.Images) != 2 ||
@@ -304,7 +308,7 @@ func TestImportReferenceImagesStreamsChunks(t *testing.T) {
 	if err, ok := fp.outcomes["sjb_ref"]; !ok || err != nil {
 		t.Fatalf("outcomes = %v", fp.outcomes)
 	}
-	if requests != 2 || fp.chunks != 2 || len(fp.targets) != 2 || fp.targets[0] != portal.ImageRolloutPrincipal().UserID+" srv_st sjb_ref" {
+	if requests != 2 || fp.chunks != 2 || len(fp.targets) != 2 || fp.targets[0] != "srv_st sjb_ref" {
 		t.Fatalf("requests %d, chunks %d, targets %v", requests, fp.chunks, fp.targets)
 	}
 	if !bytes.Equal(body, want) {
@@ -396,8 +400,126 @@ func TestReferenceManifestPollerReadsOnMtimeChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.importReferenceImages(context.Background(), time.Now().UTC(), true)
-	if last := fp.manifests[len(fp.manifests)-1]; last.BuiltAt != "2027-01-03T10:00:00Z" || !fp.manual[len(fp.manual)-1] {
-		t.Fatalf("manual plan = %+v", last)
+	if last := fp.manifests[len(fp.manifests)-1]; last.BuiltAt != "2027-01-03T10:00:00Z" {
+		t.Fatalf("forced read = %+v", last)
+	}
+}
+
+// TestImportReferenceImagesNotesAnInvalidManifest: a build manifest that
+// cannot be decoded, or has another schema, is reported to the portal (which
+// shows it) and nothing is planned.
+func TestImportReferenceImagesNotesAnInvalidManifest(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "images"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "images", "manifest.json")
+	fp := &importRecordingPortal{}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	for i, raw := range []string{`{`, `{"schema":2,"built_at":"2027-01-01T10:00:00Z","images":[]}`} {
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Date(2027, 1, 1, 10, i, 0, 0, time.UTC)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+		s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+		if fp.invalid != i+1 || len(fp.manifests) != 0 {
+			t.Fatalf("%s: invalid %d, plans %d", raw, fp.invalid, len(fp.manifests))
+		}
+	}
+}
+
+// TestStreamOfAChangedLayoutRereadsTheManifest: a layout whose tar size no
+// longer matches the manifest's read fails its stream and makes the next
+// pass read the manifest again, though its mtime stayed.
+func TestStreamOfAChangedLayoutRereadsTheManifest(t *testing.T) {
+	dir := t.TempDir()
+	layout := writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	p := writeTestManifest(t, dir, "2027-01-01T10:00:00Z", layout.indexDigest)
+	at := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, at, at); err != nil {
+		t.Fatal(err)
+	}
+	fp := &importRecordingPortal{plan: func(m portal.ReferenceImageManifest) []portal.ReferenceImageImport {
+		img := m.Images[0]
+		return []portal.ReferenceImageImport{{JobID: "sjb_ref", ServerID: "srv_st", Name: img.Name, Dir: img.Dir, TarSize: img.TarSize}}
+	}}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+	if _, ok, err := s.refImages.current(dir, false); !ok || err != nil {
+		t.Fatalf("first read = %v, %v", ok, err)
+	}
+	// The layout grows after the read.
+	writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("a larger layer than before, past one tar block"+strings.Repeat("x", 600)))
+	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+	if err := fp.outcomes["sjb_ref"]; !errors.Is(err, errReferenceLayoutChanged) {
+		t.Fatalf("outcome = %v", err)
+	}
+	s.refImages.mu.Lock()
+	loaded := s.refImages.loaded
+	s.refImages.mu.Unlock()
+	if loaded {
+		t.Fatal("the poller keeps the stale manifest")
+	}
+}
+
+// TestLayoutFilesRefusesAFileUSTARCannotHold: a layout file of 8 GiB or more
+// is refused up front (the entry shows as import.entry_invalid) rather than
+// failing every stream.
+func TestLayoutFilesRefusesAFileUSTARCannotHold(t *testing.T) {
+	dir := t.TempDir()
+	writeTestLayout(t, dir, []byte("layer"))
+	big := filepath.Join(dir, "blobs", "sha256", strings.Repeat("c", 64))
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sparse: no disk is used.
+	if err := f.Truncate(maxUSTARFileBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := layoutFiles(dir); !errors.Is(err, errReferenceLayoutInvalid) {
+		t.Fatalf("layoutFiles = %v", err)
+	}
+	if err := os.Truncate(big, maxUSTARFileBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layoutFiles(dir); err != nil {
+		t.Fatalf("layoutFiles at the limit = %v", err)
+	}
+}
+
+// TestManualImportRunsUnderTheRolloutLoop: a manual import streams under
+// the rollout loop's context, and not before the loop runs.
+func TestManualImportRunsUnderTheRolloutLoop(t *testing.T) {
+	dir := t.TempDir()
+	layout := writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	writeTestManifest(t, dir, "2027-01-01T10:00:00Z", layout.indexDigest)
+	fp := &importRecordingPortal{}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	s.startManualReferenceImageImport(time.Now().UTC())
+	if s.refImages.running.Load() {
+		t.Fatal("an import started without the rollout loop")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.refImages.setLoopContext(ctx)
+	s.startManualReferenceImageImport(time.Now().UTC())
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fp.mu.Lock()
+		n := len(fp.manifests)
+		fp.mu.Unlock()
+		if n == 1 && !s.refImages.running.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plans = %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

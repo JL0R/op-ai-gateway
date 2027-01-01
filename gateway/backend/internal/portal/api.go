@@ -358,8 +358,10 @@ type API interface {
 	AutoSwitchWorkloadImages(context.Context, time.Time) error
 	ConfirmIdleImageSwitches(context.Context, time.Time) error
 	RollBackFailedImageSwitches(context.Context, time.Time) error
-	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time, bool) ([]ReferenceImageImport, error)
+	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time) ([]ReferenceImageImport, error)
 	NoteReferenceImageImport(context.Context, string, error, time.Time)
+	NoteReferenceManifestInvalid()
+	ReferenceImportUploadTarget(context.Context, string, string) (StorageListenerTarget, error)
 	WorkloadImageImports(context.Context, auth.Token) (WorkloadImageImportsDTO, error)
 	RequestReferenceImageImport(context.Context, auth.Token) error
 	SetStorageServerWorkloadImages(context.Context, auth.Token, string, bool) error

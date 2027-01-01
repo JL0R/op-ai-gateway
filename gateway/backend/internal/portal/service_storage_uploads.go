@@ -997,13 +997,17 @@ const storageImageVersionLabel = "org.opencontainers.image.version"
 // settleImagePackageLocked makes an ingested image package ready with its
 // layout files and the image's metadata (origin upload, the version label of
 // its first platform; with ref, origin reference_build with the build's time
-// and git revision). An image another ready image package of the same
+// and git revision, and an index digest other than ref's is refused with
+// import.digest_mismatch). An image another ready image package of the same
 // name on the same server already holds (the same index digest) is refused
 // with image.duplicate, naming that package's version (a validated
 // segment). Call with catalogMu held.
 func (s *Service) settleImagePackageLocked(ctx context.Context, pkg routing.StoragePackage, img *AgentImageResultDTO, ref *StorageImageReference, files []routing.StoragePackageFile, size int64) error {
 	meta := storageImageMetaOf(img)
 	if ref != nil {
+		if ref.IndexDigest != "" && meta.IndexDigest != ref.IndexDigest {
+			return &ingestRefusal{code: ReferenceImportDigestMismatch, msg: "the image's index digest is not the one the build manifest names"}
+		}
 		builtAt := ref.BuiltAt.UTC()
 		meta.Origin, meta.BuiltAt, meta.GitRevision = routing.StorageImageOriginReferenceBuild, &builtAt, ref.GitRevision
 	}

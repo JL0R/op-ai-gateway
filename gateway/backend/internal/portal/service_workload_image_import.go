@@ -17,17 +17,22 @@ import (
 	"time"
 )
 
-// The automatic import of the reference images (spec §5.3): after a gateway
+// The automatic import of the reference images (spec §5.9): after a gateway
 // update the agent-builder leaves packed reference images and their build
 // manifest (images/manifest.json) next to the agent binaries, and the
 // gateway uploads every image onto the image storage servers without user
 // action. The gateway package reads the manifest and streams the layouts;
 // this file decides what to upload, keeps the backoff and answers the view.
 
-// ImageReasonNoStorageServer is the problem of an import with no image
-// storage server: none is marked and there is not exactly one storage
-// server, or none of them can store images.
-const ImageReasonNoStorageServer = "image.no_storage_server"
+// The problems that stop every import (WorkloadImageImportsDTO.Problem).
+const (
+	// ImageReasonNoStorageServer: no storage server is marked as an image
+	// storage server and there is not exactly one storage server (mark one).
+	ImageReasonNoStorageServer = "image.no_storage_server"
+	// ImageReasonStorageImagesUnsupported: the marked storage servers (or
+	// the only one) run a ServerAgent that cannot store images (upgrade it).
+	ImageReasonStorageImagesUnsupported = "image.storage_images_unsupported"
+)
 
 // States of a reference image on an image storage server
 // (ReferenceImageServerImportDTO.State).
@@ -62,6 +67,9 @@ const (
 	// of the version exists that the plan does not count as imported or
 	// being imported (missing, or failed with its files on disk).
 	referenceImportPackageExists = "storage.package_exists"
+	// ReferenceImportDigestMismatch is an ingested layout whose index
+	// digest is not the one the build manifest names; it is not catalogued.
+	ReferenceImportDigestMismatch = "import.digest_mismatch"
 )
 
 // referenceManifestSchema is the build manifest schema the gateway reads.
@@ -84,14 +92,22 @@ var (
 	// ErrReferenceNoStorageServer is a manual import with no image storage
 	// server (ImageReasonNoStorageServer).
 	ErrReferenceNoStorageServer = errors.New(ImageReasonNoStorageServer)
+	// ErrReferenceStorageImagesUnsupported is a manual import whose image
+	// storage servers cannot store images
+	// (ImageReasonStorageImagesUnsupported).
+	ErrReferenceStorageImagesUnsupported = errors.New(ImageReasonStorageImagesUnsupported)
 )
 
 // StorageImageReference marks the upload of a reference build: its build
-// time and git revision. The settle of the upload stores origin
-// reference_build with both.
+// time, git revision and the index digest the build manifest names. The
+// settle of the upload refuses another index digest
+// (ReferenceImportDigestMismatch) and stores origin reference_build with
+// the build time and revision. The persisted job snapshot carries it, so a
+// later gateway run knows which digests it imported (the ledger).
 type StorageImageReference struct {
 	BuiltAt     time.Time `json:"built_at"`
 	GitRevision string    `json:"git_revision,omitempty"`
+	IndexDigest string    `json:"index_digest,omitempty"`
 }
 
 // ReferenceImageManifest is the decoded build manifest (schema 1, the
@@ -135,18 +151,24 @@ type ReferenceImageImport struct {
 }
 
 // WorkloadImageImportsDTO is the state of the reference image import: the
-// switch, the build the gateway last read (empty before any), the problem
-// that stops every import, whether the caller may start an import (it
-// manages an image storage server), the image storage servers the caller may
-// read, and per image of the build its state on each of them.
+// switch, the build the gateway last read (empty before any), the code of a
+// build manifest it could not read since (ManifestError; Stale then marks
+// the build and its images as the last good read, not the current file),
+// the problem that stops every import, whether the caller may start an
+// import (it manages an image storage server), the image storage servers the
+// caller may read, and per image of the build its state on each of them.
+// Only a caller who may read an image storage server sees the build; the
+// problem is shown to a caller who may read any storage server.
 type WorkloadImageImportsDTO struct {
-	AutoImport  bool                       `json:"auto_import"`
-	BuiltAt     string                     `json:"built_at"`
-	GitRevision string                     `json:"git_revision"`
-	Problem     string                     `json:"problem,omitempty"`
-	CanImport   bool                       `json:"can_import"`
-	Servers     []ReferenceImportServerDTO `json:"servers"`
-	Images      []ReferenceImageImportDTO  `json:"images"`
+	AutoImport    bool                       `json:"auto_import"`
+	BuiltAt       string                     `json:"built_at"`
+	GitRevision   string                     `json:"git_revision"`
+	ManifestError string                     `json:"manifest_error,omitempty"`
+	Stale         bool                       `json:"stale,omitempty"`
+	Problem       string                     `json:"problem,omitempty"`
+	CanImport     bool                       `json:"can_import"`
+	Servers       []ReferenceImportServerDTO `json:"servers"`
+	Images        []ReferenceImageImportDTO  `json:"images"`
 }
 
 // ReferenceImportServerDTO is an image storage server.
@@ -180,11 +202,19 @@ type ReferenceImageServerImportDTO struct {
 // referenceImportKey is an image version on an image storage server.
 type referenceImportKey struct{ name, digest, serverID string }
 
+// referenceImportJob is a running upload of a plan: its key and catalog
+// version.
+type referenceImportJob struct {
+	key     referenceImportKey
+	version string
+}
+
 // referenceImportState is the bookkeeping of one key: the failures in a
 // row, the last one's code and when the next attempt is due, and whether
 // the gateway imported the version there before (the ledger: retention may
 // remove an older build right after its ingest, and the poller must not
-// bring it back minute after minute).
+// bring it back minute after minute, nor after a restart: the ledger of a
+// server is seeded from its finished upload jobs, seedReferenceLedger).
 type referenceImportState struct {
 	failures int
 	code     string
@@ -193,15 +223,23 @@ type referenceImportState struct {
 }
 
 // referenceImportRuntime is the volatile state of the import. planMu
-// serializes the plans; mu guards the rest.
+// serializes the plans and guards recovered; mu guards the rest.
 type referenceImportRuntime struct {
 	planMu sync.Mutex
-	mu     sync.Mutex
+	// recovered is set once the first plan of the process cancelled the
+	// reference uploads an earlier run left running (recoverReferenceImports).
+	recovered bool
+	mu        sync.Mutex
 	// manifest is the build manifest the last plan was given.
 	manifest *ReferenceImageManifest
-	states   map[referenceImportKey]*referenceImportState
+	// manifestError is the code of a build manifest that could not be read
+	// since (cleared by the next plan of a valid one).
+	manifestError string
+	states        map[referenceImportKey]*referenceImportState
+	// seeded are the servers whose ledger was seeded from their jobs.
+	seeded map[string]bool
 	// jobs are the uploads the plans started that have not settled yet.
-	jobs map[string]referenceImportKey
+	jobs map[string]referenceImportJob
 	// handover are the uploads a manual import planned that the gateway has
 	// not been handed to stream yet (the next plan hands them over).
 	handover []ReferenceImageImport
@@ -248,30 +286,41 @@ func (rt *referenceImportRuntime) markImported(key referenceImportKey) {
 func (rt *referenceImportRuntime) jobOf(key referenceImportKey) string {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	for id, k := range rt.jobs {
-		if k == key {
+	for id, j := range rt.jobs {
+		if j.key == key {
 			return id
 		}
 	}
 	return ""
 }
 
-// takeJob forgets the upload jobID and returns its key.
-func (rt *referenceImportRuntime) takeJob(jobID string) (referenceImportKey, bool) {
+// job is the running upload jobID of a plan.
+func (rt *referenceImportRuntime) job(jobID string) (referenceImportJob, bool) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	key, ok := rt.jobs[jobID]
-	delete(rt.jobs, jobID)
-	return key, ok
+	j, ok := rt.jobs[jobID]
+	return j, ok
 }
 
-// ImageRolloutPrincipal is who the gateway's automatic image steps act as
-// (imageRolloutPrincipal). The gateway package uses it only to stream the
-// uploads of the reference image import; it is never taken from a request.
-func ImageRolloutPrincipal() auth.Token {
-	p := imageRolloutPrincipal
-	p.Scopes = slices.Clone(p.Scopes)
-	return p
+// takeJob forgets the upload jobID and returns it.
+func (rt *referenceImportRuntime) takeJob(jobID string) (referenceImportJob, bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	j, ok := rt.jobs[jobID]
+	delete(rt.jobs, jobID)
+	return j, ok
+}
+
+// ReferenceImportUploadTarget is where the gateway streams the chunks of
+// the reference upload jobID on serverID (StorageUploadTarget as
+// imageRolloutPrincipal). Only an upload a plan started and that has not
+// settled is answered; any other is routing.ErrStorageJobNotFound.
+func (s *Service) ReferenceImportUploadTarget(ctx context.Context, serverID, jobID string) (StorageListenerTarget, error) {
+	j, ok := s.refImports.job(jobID)
+	if !ok || j.key.serverID != serverID {
+		return StorageListenerTarget{}, routing.ErrStorageJobNotFound
+	}
+	return s.StorageUploadTarget(ctx, imageRolloutPrincipal, serverID, jobID)
 }
 
 // referenceVersion is the catalog version of a reference image: its version
@@ -330,8 +379,10 @@ func (s *Service) referenceAutoImport(ctx context.Context) bool {
 // imageStorageServers are the servers the reference images are imported
 // onto, sorted by id: the storage servers marked StorageWorkloadImages, or,
 // when none is marked, the only storage server there is; of these, those
-// whose agent declares storage_images. None gives the problem
-// ImageReasonNoStorageServer (several unmarked storage servers among them).
+// whose agent declares storage_images. None gives a problem:
+// ImageReasonNoStorageServer without a candidate (several unmarked storage
+// servers, or none), ImageReasonStorageImagesUnsupported when no candidate's
+// agent can store images.
 func (s *Service) imageStorageServers(ctx context.Context) (servers []routing.AIServer, problem string, err error) {
 	all, err := s.routes.AIServers(ctx)
 	if err != nil {
@@ -351,16 +402,45 @@ func (s *Service) imageStorageServers(ctx context.Context) (servers []routing.AI
 	if len(marked) == 0 && len(storage) == 1 {
 		candidates = storage
 	}
+	if len(candidates) == 0 {
+		return nil, ImageReasonNoStorageServer, nil
+	}
 	for _, srv := range candidates {
 		if s.agentHas(srv.ID, AgentFeatureStorageImages) {
 			servers = append(servers, srv)
 		}
 	}
 	if len(servers) == 0 {
-		return nil, ImageReasonNoStorageServer, nil
+		return nil, ImageReasonStorageImagesUnsupported, nil
 	}
 	slices.SortFunc(servers, func(a, b routing.AIServer) int { return strings.Compare(a.ID, b.ID) })
 	return servers, "", nil
+}
+
+// storageServerRights reports whether principal may read (reads) and
+// manage (manages) any storage server at all.
+func (s *Service) storageServerRights(ctx context.Context, principal auth.Token) (reads, manages bool, err error) {
+	all, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	for _, srv := range all {
+		if !srv.HasRole(routing.ServerRoleStorage) {
+			continue
+		}
+		_, canManage, err := s.authorizeStorageCatalog(ctx, principal, srv.ID)
+		if errors.Is(err, ErrServerNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, false, err
+		}
+		reads, manages = true, manages || canManage
+		if manages {
+			return true, true, nil
+		}
+	}
+	return reads, manages, nil
 }
 
 // SetStorageServerWorkloadImages marks (or unmarks) serverID as an image
@@ -378,41 +458,65 @@ func (s *Service) SetStorageServerWorkloadImages(ctx context.Context, principal 
 	return nil
 }
 
-// PlanReferenceImageImports starts the uploads of the build m at now
-// (imageRolloutPrincipal) and returns them to be streamed, after the
-// uploads a manual import planned and has not handed over yet. It first
+// NoteReferenceManifestInvalid records that the gateway could not read or
+// decode the build manifest: the view shows
+// workload_image.reference_build_invalid until a valid one is planned.
+func (s *Service) NoteReferenceManifestInvalid() {
+	s.refImports.mu.Lock()
+	defer s.refImports.mu.Unlock()
+	s.refImports.manifestError = ErrReferenceManifestInvalid.Error()
+}
+
+// PlanReferenceImageImports is the automatic import of the build m at now
+// (imageRolloutPrincipal): it starts the uploads and returns them to be
+// streamed, after the uploads a manual import planned and has not handed
+// over yet. The first plan of a process cancels the reference uploads an
+// earlier run left running (recoverReferenceImports). Each plan first
 // settles the uploads of earlier plans: a done one (or one refused as a
 // duplicate of a ready image) marks its image imported, a failed or
-// cancelled one backs it off. Then, with the automatic import on or manual,
-// each image without an error gets an upload onto each image storage
-// server unless:
+// cancelled one backs it off. Then, with the automatic import on, each
+// image without an error gets an upload onto each image storage server
+// unless:
 //   - a ready image package of its name there has its index digest, or a
 //     package of its name and version is ingesting or being deleted there;
 //   - an upload of it onto that server is running;
-//   - without manual: the gateway imported it there before, or its backoff
-//     is not over.
+//   - the gateway imported it there before (the ledger), or its backoff is
+//     not over.
 //
 // An upload CreateStorageUpload refuses (no space, no listener, a package
-// of the version in the way, …) backs the image off on that server.
-func (s *Service) PlanReferenceImageImports(ctx context.Context, m ReferenceImageManifest, now time.Time, manual bool) ([]ReferenceImageImport, error) {
+// of the version in the way, …) backs the image off on that server. A build
+// manifest of another schema or without a valid build time is
+// ErrReferenceManifestInvalid, which the view shows.
+func (s *Service) PlanReferenceImageImports(ctx context.Context, m ReferenceImageManifest, now time.Time) ([]ReferenceImageImport, error) {
+	return s.planReferenceImageImports(ctx, m, now, nil)
+}
+
+// planReferenceImageImports is PlanReferenceImageImports; a non-nil onto
+// is a manual import onto those image storage servers: the ledger, the
+// backoff and the automatic import being off do not hold it back.
+func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImageManifest, now time.Time, onto map[string]bool) ([]ReferenceImageImport, error) {
+	rt := &s.refImports
 	ref, err := parseReferenceBuild(m)
 	if err != nil {
+		rt.mu.Lock()
+		rt.manifestError = err.Error()
+		rt.mu.Unlock()
 		return nil, err
 	}
-	rt := &s.refImports
 	rt.planMu.Lock()
 	defer rt.planMu.Unlock()
 	kept := m
 	kept.Images = slices.Clone(m.Images)
 	rt.mu.Lock()
-	rt.manifest = &kept
+	rt.manifest, rt.manifestError = &kept, ""
 	rt.mu.Unlock()
+	s.recoverReferenceImports(ctx)
 	if err := s.settleReferenceImports(ctx, now); err != nil {
 		return nil, err
 	}
 	var planned []ReferenceImageImport
-	if manual || s.referenceAutoImport(ctx) {
-		if planned, err = s.planReferenceImportsOnServers(ctx, m, ref, now, manual); err != nil {
+	if onto != nil || s.referenceAutoImport(ctx) {
+		if planned, err = s.planReferenceImportsOnServers(ctx, m, ref, now, onto); err != nil {
 			return nil, err
 		}
 	}
@@ -428,9 +532,91 @@ func (s *Service) PlanReferenceImageImports(ctx context.Context, m ReferenceImag
 	return append(out, planned...), nil
 }
 
+// recoverReferenceImports cancels, once per process, the reference uploads
+// (imageRolloutPrincipal, with a reference in their snapshot) that are
+// running but that no plan of this process started: an earlier gateway run
+// left them when it stopped mid-stream, and nothing streams into them any
+// more. Cancelling fails their packages, so the plan replaces them at once
+// instead of waiting for the upload idle timeout. A failure is retried by
+// the next plan. Call with planMu held.
+func (s *Service) recoverReferenceImports(ctx context.Context) {
+	rt := &s.refImports
+	if rt.recovered {
+		return
+	}
+	jobs, err := s.routes.ActiveStorageJobs(ctx)
+	if err != nil {
+		slog.Warn("workload image import: listing the running uploads failed", "err", err)
+		return
+	}
+	done := true
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobUpload || j.InitiatedBy != imageRolloutPrincipal.UserID {
+			continue
+		}
+		snap, ok := parseStorageSnapshot(j)
+		if !ok || snap.Reference == nil {
+			continue
+		}
+		if _, mine := rt.job(j.ID); mine {
+			continue
+		}
+		if err := s.CancelStorageJob(ctx, imageRolloutPrincipal, j.ID); err != nil && !errors.Is(err, routing.ErrStorageJobFinished) {
+			slog.Warn("workload image import: cancelling an upload of an earlier run failed", "image", snap.Name, "version", snap.Version,
+				"server_id", j.SourceServerID, "job_id", j.ID, "err", err)
+			done = false
+			continue
+		}
+		slog.Info("workload image import: an upload of an earlier run cancelled", "image", snap.Name, "version", snap.Version,
+			"server_id", j.SourceServerID, "job_id", j.ID, "code", StorageErrJobCancelled)
+	}
+	rt.recovered = done
+}
+
+// seedReferenceLedger seeds, once per process, the ledger of serverID from
+// its upload jobs: every reference upload of imageRolloutPrincipal that is
+// done, or was refused as a duplicate of a ready image, marks its image and
+// index digest imported there unless the key has a state already. So a
+// version retention removed is not imported again after a restart either.
+func (s *Service) seedReferenceLedger(ctx context.Context, serverID string) error {
+	rt := &s.refImports
+	rt.mu.Lock()
+	seeded := rt.seeded[serverID]
+	rt.mu.Unlock()
+	if seeded {
+		return nil
+	}
+	jobs, err := s.routes.StorageJobsBySource(ctx, serverID, false, 0)
+	if err != nil {
+		return err
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, j := range jobs {
+		if j.Kind != routing.StorageJobUpload || j.InitiatedBy != imageRolloutPrincipal.UserID ||
+			(j.State != routing.StorageJobDone && j.ErrorCode != StorageErrImageDuplicate) {
+			continue
+		}
+		snap, ok := parseStorageSnapshot(j)
+		if !ok || snap.Reference == nil || snap.Reference.IndexDigest == "" {
+			continue
+		}
+		key := referenceImportKey{name: snap.Name, digest: snap.Reference.IndexDigest, serverID: serverID}
+		if _, known := rt.states[key]; !known {
+			rt.state(key).imported = true
+		}
+	}
+	if rt.seeded == nil {
+		rt.seeded = map[string]bool{}
+	}
+	rt.seeded[serverID] = true
+	return nil
+}
+
 // planReferenceImportsOnServers starts the uploads of m's images on every
-// image storage server (PlanReferenceImageImports).
-func (s *Service) planReferenceImportsOnServers(ctx context.Context, m ReferenceImageManifest, ref *StorageImageReference, now time.Time, manual bool) ([]ReferenceImageImport, error) {
+// image storage server, or with onto (a manual import) on those of them
+// (PlanReferenceImageImports).
+func (s *Service) planReferenceImportsOnServers(ctx context.Context, m ReferenceImageManifest, ref *StorageImageReference, now time.Time, onto map[string]bool) ([]ReferenceImageImport, error) {
 	servers, problem, err := s.imageStorageServers(ctx)
 	if err != nil {
 		return nil, err
@@ -441,6 +627,12 @@ func (s *Service) planReferenceImportsOnServers(ctx context.Context, m Reference
 	}
 	var out []ReferenceImageImport
 	for _, srv := range servers {
+		if onto != nil && !onto[srv.ID] {
+			continue
+		}
+		if err := s.seedReferenceLedger(ctx, srv.ID); err != nil {
+			return nil, err
+		}
 		pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
 		if err != nil {
 			return nil, err
@@ -449,7 +641,7 @@ func (s *Service) planReferenceImportsOnServers(ctx context.Context, m Reference
 			if referenceEntryCode(img) != "" {
 				continue
 			}
-			imp, ok, err := s.planReferenceImport(ctx, srv, pkgs, img, ref, now, manual)
+			imp, ok, err := s.planReferenceImport(ctx, srv, pkgs, img, ref, now, onto != nil)
 			if err != nil {
 				return nil, err
 			}
@@ -463,7 +655,7 @@ func (s *Service) planReferenceImportsOnServers(ctx context.Context, m Reference
 
 // planReferenceImport starts the upload of img onto srv, whose packages are
 // pkgs, when nothing stops it (PlanReferenceImageImports).
-func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer, pkgs []routing.StoragePackage, img ReferenceImage, ref *StorageImageReference, now time.Time, manual bool) (ReferenceImageImport, bool, error) {
+func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer, pkgs []routing.StoragePackage, img ReferenceImage, build *StorageImageReference, now time.Time, manual bool) (ReferenceImageImport, bool, error) {
 	rt := &s.refImports
 	key := referenceImportKey{name: img.Name, digest: img.IndexDigest, serverID: srv.ID}
 	version := referenceVersion(img.VersionLabel, img.IndexDigest)
@@ -483,9 +675,11 @@ func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer,
 	if !manual && (st.imported || now.Before(st.retryAt)) {
 		return ReferenceImageImport{}, false, nil
 	}
+	ref := *build
+	ref.IndexDigest = img.IndexDigest
 	dto, err := s.CreateStorageUpload(ctx, imageRolloutPrincipal, srv.ID, CreateStorageUploadRequest{
 		Kind: routing.StorageKindImage, Name: img.Name, Version: version, ArchiveFormat: routing.StorageArchiveOCI,
-		Files: []UploadFileRequest{{RelPath: storageImageArchiveRel, Size: img.TarSize}}, Reference: ref,
+		Files: []UploadFileRequest{{RelPath: storageImageArchiveRel, Size: img.TarSize}}, Reference: &ref,
 	})
 	switch {
 	case errors.Is(err, ErrStoragePackageBusy):
@@ -502,9 +696,9 @@ func (s *Service) planReferenceImport(ctx context.Context, srv routing.AIServer,
 	}
 	rt.mu.Lock()
 	if rt.jobs == nil {
-		rt.jobs = map[string]referenceImportKey{}
+		rt.jobs = map[string]referenceImportJob{}
 	}
-	rt.jobs[dto.JobID] = key
+	rt.jobs[dto.JobID] = referenceImportJob{key: key, version: version}
 	rt.mu.Unlock()
 	slog.Info("workload image import: upload started", "image", img.Name, "version", version, "server_id", srv.ID,
 		"job_id", dto.JobID, "manual", manual)
@@ -579,13 +773,14 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 		case !routing.IsTerminalStorageJobState(job.State):
 			continue
 		}
-		key, ok := rt.takeJob(id)
+		j, ok := rt.takeJob(id)
 		if !ok {
 			continue
 		}
 		if job.State == routing.StorageJobDone || job.ErrorCode == StorageErrImageDuplicate {
-			rt.markImported(key)
-			slog.Info("workload image import: imported", "image", key.name, "server_id", key.serverID, "job_id", id)
+			rt.markImported(j.key)
+			slog.Info("workload image import: imported", "image", j.key.name, "version", j.version, "server_id", j.key.serverID,
+				"job_id", id, "code", job.ErrorCode)
 			continue
 		}
 		code := job.ErrorCode
@@ -595,9 +790,9 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 				code = StorageErrJobCancelled
 			}
 		}
-		retryAt := rt.backoff(key, code, now)
-		slog.Warn("workload image import: the upload failed", "image", key.name, "server_id", key.serverID, "job_id", id,
-			"code", code, "retry_at", retryAt)
+		retryAt := rt.backoff(j.key, code, now)
+		slog.Warn("workload image import: the upload failed", "image", j.key.name, "version", j.version, "server_id", j.key.serverID,
+			"job_id", id, "code", code, "retry_at", retryAt)
 	}
 	return nil
 }
@@ -608,26 +803,32 @@ func (s *Service) settleReferenceImports(ctx context.Context, now time.Time) err
 // backs the image off on that server at now.
 func (s *Service) NoteReferenceImageImport(ctx context.Context, jobID string, err error, now time.Time) {
 	if err == nil {
-		slog.Info("workload image import: layout streamed", "job_id", jobID)
+		if j, ok := s.refImports.job(jobID); ok {
+			slog.Info("workload image import: layout streamed", "image", j.key.name, "version", j.version,
+				"server_id", j.key.serverID, "job_id", jobID)
+		}
 		return
 	}
-	key, ok := s.refImports.takeJob(jobID)
+	j, ok := s.refImports.takeJob(jobID)
 	if !ok {
 		return
 	}
-	retryAt := s.refImports.backoff(key, ReferenceImportStreamFailed, now)
+	retryAt := s.refImports.backoff(j.key, ReferenceImportStreamFailed, now)
 	if cerr := s.CancelStorageJob(ctx, imageRolloutPrincipal, jobID); cerr != nil && !errors.Is(cerr, routing.ErrStorageJobFinished) {
-		slog.Warn("workload image import: cancelling the upload of a failed stream failed", "job_id", jobID, "err", cerr)
+		slog.Warn("workload image import: cancelling the upload of a failed stream failed", "image", j.key.name, "version", j.version,
+			"server_id", j.key.serverID, "job_id", jobID, "err", cerr)
 	}
-	slog.Warn("workload image import: the stream failed", "image", key.name, "server_id", key.serverID, "job_id", jobID,
-		"err", err, "retry_at", retryAt)
+	slog.Warn("workload image import: the stream failed", "image", j.key.name, "version", j.version, "server_id", j.key.serverID,
+		"job_id", jobID, "code", ReferenceImportStreamFailed, "err", err, "retry_at", retryAt)
 }
 
 // RequestReferenceImageImport imports the build the gateway last read now
-// ("import now"): the caller must manage an image storage server. It plans
-// with manual (the ledger and the backoff do not hold it back, nor does the
+// ("import now") onto the image storage servers the caller manages; a
+// caller who manages none is refused (ErrStorageManageForbidden). It plans
+// manually (the ledger and the backoff do not hold it back, nor does the
 // automatic import being off) and hands the uploads to the next plan, whose
-// caller streams them.
+// caller streams them. With no image storage server, a caller who manages a
+// storage server learns the problem; anyone else is refused.
 func (s *Service) RequestReferenceImageImport(ctx context.Context, principal auth.Token) error {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return err
@@ -637,20 +838,28 @@ func (s *Service) RequestReferenceImageImport(ctx context.Context, principal aut
 		return err
 	}
 	if problem != "" {
+		if _, manages, err := s.storageServerRights(ctx, principal); err != nil {
+			return err
+		} else if !manages {
+			return ErrStorageManageForbidden
+		}
+		if problem == ImageReasonStorageImagesUnsupported {
+			return ErrReferenceStorageImagesUnsupported
+		}
 		return ErrReferenceNoStorageServer
 	}
-	mayManage := false
+	onto := map[string]bool{}
 	for _, srv := range servers {
 		_, err := s.authorizeStorageManage(ctx, principal, srv.ID)
 		if err == nil {
-			mayManage = true
-			break
+			onto[srv.ID] = true
+			continue
 		}
 		if !errors.Is(err, ErrServerNotFound) && !errors.Is(err, ErrStorageManageForbidden) {
 			return err
 		}
 	}
-	if !mayManage {
+	if len(onto) == 0 {
 		return ErrStorageManageForbidden
 	}
 	s.refImports.mu.Lock()
@@ -659,20 +868,22 @@ func (s *Service) RequestReferenceImageImport(ctx context.Context, principal aut
 	if m == nil {
 		return ErrReferenceManifestMissing
 	}
-	imports, err := s.PlanReferenceImageImports(ctx, *m, s.clock().UTC(), true)
+	imports, err := s.planReferenceImageImports(ctx, *m, s.clock().UTC(), onto)
 	if err != nil {
 		return err
 	}
 	s.refImports.mu.Lock()
 	s.refImports.handover = append(s.refImports.handover, imports...)
 	s.refImports.mu.Unlock()
-	slog.Info("workload image import: requested", "user_id", principal.UserID, "uploads", len(imports))
+	slog.Info("workload image import: requested", "user_id", principal.UserID, "servers", len(onto), "uploads", len(imports))
 	return nil
 }
 
 // WorkloadImageImports is the state of the reference image import
 // (WorkloadImageImportsDTO) as the caller sees it: the servers and their
-// rows are the image storage servers the caller may read.
+// rows are the image storage servers the caller may read. A caller who may
+// read none sees only the switch, and the problem when it may read another
+// storage server.
 func (s *Service) WorkloadImageImports(ctx context.Context, principal auth.Token) (WorkloadImageImportsDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
 		return WorkloadImageImportsDTO{}, err
@@ -682,7 +893,6 @@ func (s *Service) WorkloadImageImports(ctx context.Context, principal auth.Token
 	if err != nil {
 		return WorkloadImageImportsDTO{}, err
 	}
-	out.Problem = problem
 	pkgs := map[string][]routing.StoragePackage{}
 	var readable []routing.AIServer
 	for _, srv := range servers {
@@ -700,12 +910,26 @@ func (s *Service) WorkloadImageImports(ctx context.Context, principal auth.Token
 		readable = append(readable, srv)
 		out.Servers = append(out.Servers, ReferenceImportServerDTO{ServerID: srv.ID, ServerName: srv.Name})
 	}
+	if len(readable) == 0 {
+		if problem != "" {
+			reads, _, err := s.storageServerRights(ctx, principal)
+			if err != nil {
+				return WorkloadImageImportsDTO{}, err
+			}
+			if reads {
+				out.Problem = problem
+			}
+		}
+		return out, nil
+	}
 	rt := &s.refImports
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	out.ManifestError = rt.manifestError
 	if rt.manifest == nil {
 		return out, nil
 	}
+	out.Stale = rt.manifestError != ""
 	out.BuiltAt, out.GitRevision = rt.manifest.BuiltAt, rt.manifest.GitRevision
 	now := s.clock().UTC()
 	for _, img := range rt.manifest.Images {
@@ -734,8 +958,8 @@ func (rt *referenceImportRuntime) serverImportLocked(img ReferenceImage, version
 	if known {
 		row.Failures, row.Code = st.failures, st.code
 	}
-	for id, k := range rt.jobs {
-		if k == key {
+	for id, j := range rt.jobs {
+		if j.key == key {
 			row.JobID = id
 		}
 	}

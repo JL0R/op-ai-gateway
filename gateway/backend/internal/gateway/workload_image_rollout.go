@@ -16,8 +16,10 @@ const workloadImageRolloutInterval = time.Minute
 // RunWorkloadImageRollout runs the workload image switch passes and the
 // reference image import every workloadImageRolloutInterval until ctx is
 // cancelled; the caller runs it in its own goroutine. The import also runs
-// once at the start, so the build manifest is read then.
+// once at the start, so the build manifest is read then; a manual import
+// streams under ctx as well.
 func (s *Server) RunWorkloadImageRollout(ctx context.Context) {
+	s.refImages.setLoopContext(ctx)
 	s.startReferenceImageImport(ctx, time.Now().UTC(), false)
 	ticker := time.NewTicker(workloadImageRolloutInterval)
 	defer ticker.Stop()

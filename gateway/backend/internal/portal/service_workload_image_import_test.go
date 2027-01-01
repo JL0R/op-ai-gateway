@@ -52,13 +52,29 @@ func (f refImportFixture) uploadJobs(t *testing.T) []routing.StorageJob {
 	return slices.DeleteFunc(jobs, func(j routing.StorageJob) bool { return j.Kind != routing.StorageJobUpload })
 }
 
+// plan is the automatic plan of m at now, or with manual a manual one onto
+// the fixture's storage server.
 func (f refImportFixture) plan(t *testing.T, m ReferenceImageManifest, now time.Time, manual bool) []ReferenceImageImport {
 	t.Helper()
-	imports, err := f.e.svc.PlanReferenceImageImports(f.e.ctx, m, now, manual)
+	var (
+		imports []ReferenceImageImport
+		err     error
+	)
+	if manual {
+		imports, err = f.e.svc.planReferenceImageImports(f.e.ctx, m, now, map[string]bool{f.st.ID: true})
+	} else {
+		imports, err = f.e.svc.PlanReferenceImageImports(f.e.ctx, m, now)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	return imports
+}
+
+// restart drops what the import keeps in memory, as a gateway restart does:
+// the store is all a new process finds.
+func (f refImportFixture) restart() {
+	f.e.svc.refImports = referenceImportRuntime{}
 }
 
 // importRow is the WorkloadImageImports row of name on the fixture's
@@ -132,7 +148,7 @@ func TestImageStorageServersDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	servers, problem, err = svc.imageStorageServers(ctx)
-	if err != nil || len(servers) != 0 || problem != ImageReasonNoStorageServer {
+	if err != nil || len(servers) != 0 || problem != ImageReasonStorageImagesUnsupported {
 		t.Fatalf("only a marked server without storage_images = %v, %q, %v", ids(servers), problem, err)
 	}
 	if err := routes.SetServerStorageWorkloadImages(ctx, f.st.ID, true); err != nil {
@@ -159,7 +175,7 @@ func TestPlanReferenceImportIdempotent(t *testing.T) {
 	}
 	snap, ok := parseStorageSnapshot(job)
 	wantVersion := "2.16.1-" + hexOf("1")[:12]
-	if !ok || snap.Version != wantVersion || snap.Reference == nil || snap.Reference.GitRevision != "0123abcd" ||
+	if !ok || snap.Version != wantVersion || snap.Reference == nil || snap.Reference.GitRevision != "0123abcd" || snap.Reference.IndexDigest != imageDigest("1") ||
 		!snap.Reference.BuiltAt.Equal(time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)) ||
 		len(snap.Files) != 1 || snap.Files[0] != (StorageSnapshotFile{RelPath: storageImageArchiveRel, Size: 8192}) {
 		t.Fatalf("snapshot = %+v", snap)
@@ -476,5 +492,239 @@ func TestWorkloadImagesAutoImportSetting(t *testing.T) {
 	}
 	if !WorkloadImagesAutoImport(nil) {
 		t.Fatal("WorkloadImagesAutoImport(nil) = false")
+	}
+}
+
+// TestPlanReferenceImportCarriesLedgerAcrossRestart: the ledger survives a
+// gateway restart (it is seeded from the finished upload jobs), so a version
+// retention removed is not imported again after one either.
+func TestPlanReferenceImportCarriesLedgerAcrossRestart(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "1")
+	imports := f.plan(t, m, f.e.now, false)
+	if len(imports) != 1 {
+		t.Fatalf("imports = %+v", imports)
+	}
+	f.reportDone(imports[0].JobID, imageResult())
+	job, _ := f.e.routes.StorageJob(f.e.ctx, imports[0].JobID)
+	if err := f.e.routes.DeleteStoragePackage(f.e.ctx, job.PackageID); err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	if again := f.plan(t, m, f.e.now.Add(time.Minute), false); len(again) != 0 {
+		t.Fatalf("plan after the restart = %+v", again)
+	}
+	if _, row := f.importRow(t, "agent-codex"); row.State != ReferenceImportImported {
+		t.Fatalf("row after the restart = %+v", row)
+	}
+	// Another digest of the image is not in the ledger.
+	if other := f.plan(t, refManifest(refBuiltAt, "9"), f.e.now.Add(2*time.Minute), false); len(other) != 1 {
+		t.Fatalf("plan of another digest = %+v", other)
+	}
+	if manual := f.plan(t, m, f.e.now.Add(3*time.Minute), true); len(manual) != 1 {
+		t.Fatalf("manual plan = %+v", manual)
+	}
+}
+
+// TestReferenceImportRecoversAfterRestart: an upload a restart cut
+// mid-stream is cancelled by the first plan of the new process, which
+// imports the image again at once instead of waiting for the idle timeout.
+func TestReferenceImportRecoversAfterRestart(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "1")
+	first := f.plan(t, m, f.e.now, false)
+	if len(first) != 1 {
+		t.Fatalf("imports = %+v", first)
+	}
+	// A user's upload of another image stays untouched.
+	mine, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, imageUpload("mine"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.restart()
+	again := f.plan(t, m, f.e.now.Add(time.Minute), false)
+	if len(again) != 1 || again[0].JobID == first[0].JobID {
+		t.Fatalf("plan after the restart = %+v", again)
+	}
+	if job, _ := f.e.routes.StorageJob(f.e.ctx, first[0].JobID); job.State != routing.StorageJobCancelled {
+		t.Fatalf("the cut upload = %+v", job)
+	}
+	if job, _ := f.e.routes.StorageJob(f.e.ctx, mine.JobID); job.State != routing.StorageJobRunning {
+		t.Fatalf("the user's upload = %+v", job)
+	}
+	// Only the first plan of a process recovers: the new upload stays.
+	if later := f.plan(t, m, f.e.now.Add(2*time.Minute), false); len(later) != 0 {
+		t.Fatalf("later plan = %+v", later)
+	}
+	if job, _ := f.e.routes.StorageJob(f.e.ctx, again[0].JobID); job.State != routing.StorageJobRunning {
+		t.Fatalf("the new upload = %+v", job)
+	}
+}
+
+// TestRequestReferenceImportOnlyOntoManagedServers: "import now" uploads
+// only onto the image storage servers the caller manages.
+func TestRequestReferenceImportOnlyOntoManagedServers(t *testing.T) {
+	f := newRefImportFixture(t)
+	f.e.svc.agentFeatures = fakeAgentFeatures{
+		f.st.ID:       {AgentFeatureStorageRole, AgentFeatureStorageVersions, AgentFeatureStorageImages},
+		f.outsider.ID: {AgentFeatureStorageRole, AgentFeatureStorageVersions, AgentFeatureStorageImages},
+	}
+	if err := f.e.routes.SetServerStorageWorkloadImages(f.e.ctx, f.outsider.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.svc.authorizeStorageManage(f.e.ctx, f.owner, f.outsider.ID); err == nil {
+		t.Fatal("the owner manages the outsider; the test needs a server it does not manage")
+	}
+	if err := f.e.svc.settings.SetSystemSetting(f.e.ctx, workloadImagesAutoImportKey, "false", f.e.now); err != nil {
+		t.Fatal(err)
+	}
+	f.plan(t, refManifest(refBuiltAt, "1"), f.e.now, false)
+	if err := f.e.svc.RequestReferenceImageImport(f.e.ctx, f.owner); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := f.uploadJobs(t); len(jobs) != 1 || jobs[0].SourceServerID != f.st.ID {
+		t.Fatalf("upload jobs = %+v", jobs)
+	}
+	outJobs, err := f.e.routes.StorageJobsBySource(f.e.ctx, f.outsider.ID, false, 0)
+	if err != nil || len(outJobs) != 0 {
+		t.Fatalf("outsider jobs = %+v, %v", outJobs, err)
+	}
+	f.e.svc.refImports.mu.Lock()
+	defer f.e.svc.refImports.mu.Unlock()
+	for key := range f.e.svc.refImports.states {
+		if key.serverID == f.outsider.ID {
+			t.Fatalf("the manual import touched the outsider: %+v", key)
+		}
+	}
+}
+
+// TestWorkloadImageImportsRights: the build and its rows need the read right
+// on an image storage server; the problem needs it on any storage server.
+func TestWorkloadImageImportsRights(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "1")
+	f.plan(t, m, f.e.now, false)
+
+	stranger, err := f.e.svc.WorkloadImageImports(f.e.ctx, f.stranger)
+	if err != nil || stranger.BuiltAt != "" || stranger.GitRevision != "" || len(stranger.Images) != 0 ||
+		len(stranger.Servers) != 0 || stranger.CanImport || stranger.Problem != "" || !stranger.AutoImport {
+		t.Fatalf("stranger = %+v, %v", stranger, err)
+	}
+	if err := f.e.svc.RequestReferenceImageImport(f.e.ctx, f.stranger); !errors.Is(err, ErrStorageManageForbidden) {
+		t.Fatalf("stranger request = %v", err)
+	}
+	member, err := f.e.svc.WorkloadImageImports(f.e.ctx, f.member)
+	if err != nil || member.BuiltAt != refBuiltAt || len(member.Images) != 1 || member.CanImport ||
+		len(member.Servers) != 1 || member.Servers[0].ServerID != f.st.ID {
+		t.Fatalf("member = %+v, %v", member, err)
+	}
+
+	// No image storage server: a storage reader learns why, a stranger
+	// does not, and neither sees the build.
+	if err := f.e.routes.SetServerStorageWorkloadImages(f.e.ctx, f.st.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if member, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.member); err != nil || member.Problem != ImageReasonNoStorageServer || member.BuiltAt != "" || len(member.Images) != 0 {
+		t.Fatalf("member without an image storage server = %+v, %v", member, err)
+	}
+	if stranger, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.stranger); err != nil || stranger.Problem != "" {
+		t.Fatalf("stranger without an image storage server = %+v, %v", stranger, err)
+	}
+	if err := f.e.svc.RequestReferenceImageImport(f.e.ctx, f.stranger); !errors.Is(err, ErrStorageManageForbidden) {
+		t.Fatalf("stranger request without an image storage server = %v", err)
+	}
+	if err := f.e.svc.RequestReferenceImageImport(f.e.ctx, f.owner); !errors.Is(err, ErrReferenceNoStorageServer) {
+		t.Fatalf("owner request without an image storage server = %v", err)
+	}
+
+	// A marked server whose agent cannot store images has its own problem.
+	if err := f.e.routes.SetServerStorageWorkloadImages(f.e.ctx, f.st.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	f.e.svc.agentFeatures = fakeAgentFeatures{f.st.ID: {AgentFeatureStorageRole, AgentFeatureStorageVersions}}
+	if member, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.member); err != nil || member.Problem != ImageReasonStorageImagesUnsupported {
+		t.Fatalf("member with an old agent = %+v, %v", member, err)
+	}
+	if err := f.e.svc.RequestReferenceImageImport(f.e.ctx, f.owner); !errors.Is(err, ErrReferenceStorageImagesUnsupported) {
+		t.Fatalf("owner request with an old agent = %v", err)
+	}
+}
+
+// TestReferenceManifestInvalidIsVisible: a build manifest the gateway could
+// not read, or one of another schema, shows in the view (the build shown is
+// then the last good one, stale) until a valid one is planned.
+func TestReferenceManifestInvalidIsVisible(t *testing.T) {
+	f := newRefImportFixture(t)
+	f.e.svc.NoteReferenceManifestInvalid()
+	dto, err := f.e.svc.WorkloadImageImports(f.e.ctx, f.owner)
+	if err != nil || dto.ManifestError != ErrReferenceManifestInvalid.Error() || dto.Stale || dto.BuiltAt != "" {
+		t.Fatalf("before any build = %+v, %v", dto, err)
+	}
+	m := refManifest(refBuiltAt, "1")
+	f.plan(t, m, f.e.now, false)
+	if dto, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.owner); err != nil || dto.ManifestError != "" || dto.Stale {
+		t.Fatalf("after a valid build = %+v, %v", dto, err)
+	}
+	bad := m
+	bad.Schema = 2
+	if _, err := f.e.svc.PlanReferenceImageImports(f.e.ctx, bad, f.e.now.Add(time.Minute)); !errors.Is(err, ErrReferenceManifestInvalid) {
+		t.Fatalf("plan of another schema = %v", err)
+	}
+	if dto, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.owner); err != nil || dto.ManifestError != ErrReferenceManifestInvalid.Error() ||
+		!dto.Stale || dto.BuiltAt != refBuiltAt {
+		t.Fatalf("after another schema = %+v, %v", dto, err)
+	}
+	f.e.svc.NoteReferenceManifestInvalid()
+	f.plan(t, m, f.e.now.Add(2*time.Minute), false)
+	if dto, err = f.e.svc.WorkloadImageImports(f.e.ctx, f.owner); err != nil || dto.ManifestError != "" || dto.Stale {
+		t.Fatalf("after a valid build again = %+v, %v", dto, err)
+	}
+}
+
+// TestReferenceSettleRefusesDigestMismatch: a layout whose ingested index
+// digest is not the manifest's is not catalogued; the import backs off.
+func TestReferenceSettleRefusesDigestMismatch(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "9")
+	imports := f.plan(t, m, f.e.now, false)
+	if len(imports) != 1 {
+		t.Fatalf("imports = %+v", imports)
+	}
+	f.reportDone(imports[0].JobID, imageResult()) // index digest 1
+	job, _ := f.e.routes.StorageJob(f.e.ctx, imports[0].JobID)
+	if job.State != routing.StorageJobFailed || job.ErrorCode != ReferenceImportDigestMismatch {
+		t.Fatalf("job = %+v", job)
+	}
+	// The package is not catalogued: the storage server removes its files.
+	if pkg, err := f.e.routes.StoragePackage(f.e.ctx, job.PackageID); err != nil || pkg.State != routing.StoragePackageDeleting {
+		t.Fatalf("package = %+v, %v", pkg, err)
+	}
+	if again := f.plan(t, m, f.e.now.Add(time.Second), false); len(again) != 0 {
+		t.Fatalf("plan = %+v", again)
+	}
+	if _, row := f.importRow(t, "agent-codex"); row.Failures != 1 || row.Code != ReferenceImportDigestMismatch {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+// TestReferenceImportUploadTarget: the gateway gets a chunk target only for
+// an upload a plan started, on its server.
+func TestReferenceImportUploadTarget(t *testing.T) {
+	f := newRefImportFixture(t)
+	imports := f.plan(t, refManifest(refBuiltAt, "1"), f.e.now, false)
+	if len(imports) != 1 {
+		t.Fatalf("imports = %+v", imports)
+	}
+	if _, err := f.e.svc.ReferenceImportUploadTarget(f.e.ctx, f.st.ID, imports[0].JobID); err != nil {
+		t.Fatalf("planned upload = %v", err)
+	}
+	mine, err := f.e.svc.CreateStorageUpload(f.e.ctx, f.owner, f.st.ID, imageUpload("mine"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ server, job string }{{f.st.ID, mine.JobID}, {f.outsider.ID, imports[0].JobID}, {f.st.ID, "sjb_nope"}} {
+		if _, err := f.e.svc.ReferenceImportUploadTarget(f.e.ctx, c.server, c.job); !errors.Is(err, routing.ErrStorageJobNotFound) {
+			t.Fatalf("%s on %s = %v", c.job, c.server, err)
+		}
 	}
 }
