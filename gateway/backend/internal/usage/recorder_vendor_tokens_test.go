@@ -213,7 +213,7 @@ func TestRecorderVendorTokenSumsSnapshot(t *testing.T) {
 	if err := r.WriteAccountSnapshots(ctx, []RowSnapshot{
 		snap("s1", f(1.5), f(1.5), "USD", "api_price"),
 		snap("s2", f(2.5), f(2.5), "USD", "api_price"),
-		snap("s3", nil, nil, "USD", "none"),
+		snap("s3", nil, nil, "", "none"),
 		snap("s4", f(3), f(2), "EUR", "learned"),
 	}); err != nil {
 		t.Fatal(err)
@@ -223,10 +223,16 @@ func TestRecorderVendorTokenSumsSnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 3 {
-			t.Fatalf("groupBy %q: buckets = %+v, want 3", groupBy, got)
+		if len(got) != 4 {
+			t.Fatalf("groupBy %q: buckets = %+v, want 4", groupBy, got)
 		}
+		var equiv float64
+		var unpricedRows int64
 		for _, b := range got {
+			if b.Snapshotted {
+				equiv += b.SnapAPIEquivUSD
+				unpricedRows += b.SnapUnpricedRows
+			}
 			switch {
 			case !b.Snapshotted:
 				if b.Requests != 1 || b.SnapCostUnit != "" || b.SnapEstimated || b.SnapAPIEquivUSD != 0 || b.SnapUnpricedRows != 0 || b.SnapCost != 0 || b.SnapCostRows != 0 {
@@ -236,11 +242,19 @@ func TestRecorderVendorTokenSumsSnapshot(t *testing.T) {
 				if b.Requests != 1 || b.SnapCostUnit != "EUR" || b.SnapCost != 2 || b.SnapCostRows != 1 || b.SnapAPIEquivUSD != 3 || b.SnapUnpricedRows != 0 {
 					t.Errorf("groupBy %q: eur bucket = %+v", groupBy, b)
 				}
+			case b.SnapCostUnit == "":
+				if b.Requests != 1 || b.SnapUnpricedRows != 1 || b.SnapCostRows != 0 || b.SnapAPIEquivUSD != 0 || b.SnapCost != 0 {
+					t.Errorf("groupBy %q: unpriced bucket = %+v", groupBy, b)
+				}
 			default:
-				if b.Requests != 3 || b.SnapCostUnit != "USD" || b.SnapCost != 4 || b.SnapCostRows != 2 || b.SnapAPIEquivUSD != 4 || b.SnapUnpricedRows != 1 {
+				if b.Requests != 2 || b.SnapCostUnit != "USD" || b.SnapCost != 4 || b.SnapCostRows != 2 || b.SnapAPIEquivUSD != 4 || b.SnapUnpricedRows != 0 {
 					t.Errorf("groupBy %q: usd bucket = %+v", groupBy, b)
 				}
 			}
+		}
+		// s4 (EUR, learned) is snapshotted too: 4 + 3 list-price equivalent, 1 unpriced row.
+		if equiv != 7 || unpricedRows != 1 {
+			t.Errorf("groupBy %q: snapshotted sums = %v / %d, want 7 / 1", groupBy, equiv, unpricedRows)
 		}
 	}
 }

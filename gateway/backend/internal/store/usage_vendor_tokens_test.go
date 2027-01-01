@@ -318,7 +318,7 @@ func TestConformanceVendorTokenSumsSnapshot(t *testing.T) {
 		if err := s.WriteAccountSnapshots(ctx, []usage.RowSnapshot{
 			snap("s1", f64(1.5), f64(1.5), "USD", "api_price"),
 			snap("s2", f64(2.5), f64(2.5), "USD", "api_price"),
-			snap("s3", nil, nil, "USD", "none"),
+			snap("s3", nil, nil, "", "none"),
 			snap("s4", f64(3), f64(2), "EUR", "learned"),
 		}); err != nil {
 			t.Fatal(err)
@@ -328,26 +328,42 @@ func TestConformanceVendorTokenSumsSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 3 {
-				t.Fatalf("groupBy %q: buckets = %+v, want 3", groupBy, got)
+			if len(got) != 4 {
+				t.Fatalf("groupBy %q: buckets = %+v, want 4", groupBy, got)
 			}
-			var usd, eur, live *usage.VendorTokenBucket
+			var usd, eur, live, unpriced *usage.VendorTokenBucket
+			var equiv float64
+			var unpricedRows int64
 			for i := range got {
-				switch b := &got[i]; {
+				b := &got[i]
+				if b.Snapshotted {
+					equiv += b.SnapAPIEquivUSD
+					unpricedRows += b.SnapUnpricedRows
+				}
+				switch {
 				case !b.Snapshotted:
 					live = b
 				case b.SnapEstimated:
 					eur = b
+				case b.SnapCostUnit == "":
+					unpriced = b
 				default:
 					usd = b
 				}
 			}
-			if usd == nil || eur == nil || live == nil {
+			if usd == nil || eur == nil || live == nil || unpriced == nil {
 				t.Fatalf("groupBy %q: buckets = %+v", groupBy, got)
 			}
-			if usd.Requests != 3 || math.Abs(usd.SnapAPIEquivUSD-4) > 1e-9 || usd.SnapUnpricedRows != 1 ||
+			if usd.Requests != 2 || math.Abs(usd.SnapAPIEquivUSD-4) > 1e-9 || usd.SnapUnpricedRows != 0 ||
 				math.Abs(usd.SnapCost-4) > 1e-9 || usd.SnapCostRows != 2 || usd.SnapCostUnit != "USD" {
 				t.Errorf("groupBy %q: usd bucket = %+v", groupBy, *usd)
+			}
+			if unpriced.Requests != 1 || unpriced.SnapUnpricedRows != 1 || unpriced.SnapCostRows != 0 || unpriced.SnapAPIEquivUSD != 0 || unpriced.SnapCost != 0 {
+				t.Errorf("groupBy %q: unpriced bucket = %+v", groupBy, *unpriced)
+			}
+			// s4 (EUR, learned) is snapshotted too: 4 + 3 list-price equivalent, 1 unpriced row.
+			if math.Abs(equiv-7) > 1e-9 || unpricedRows != 1 {
+				t.Errorf("groupBy %q: snapshotted sums = %v / %d, want 7 / 1", groupBy, equiv, unpricedRows)
 			}
 			if eur.Requests != 1 || eur.SnapCostUnit != "EUR" || eur.SnapCostRows != 1 || math.Abs(eur.SnapCost-2) > 1e-9 ||
 				math.Abs(eur.SnapAPIEquivUSD-3) > 1e-9 || eur.SnapUnpricedRows != 0 {
