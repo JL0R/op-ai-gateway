@@ -7278,7 +7278,7 @@ paths:
         server_missing_role, vm_not_enabled, agent_offline, agent_unsupported,
         vm_not_usable, the agent's state, or unknown. For an instanced definition
         (an agent, or a per_user mcp one) the agent's stopped with reason empty or
-        idle reads ready, and instances_running counts its pulling, starting or
+        idle reads ready (unless an instance is start_failed, crashed or backoff, whose state it takes), and instances_running counts its pulling, starting or
         running instances (present only while the state comes from the agent,
         absent under a gateway-side state and for a single-instance container). 409 workload.module_disabled on every
         container route while the module is off.
@@ -7462,7 +7462,7 @@ paths:
       tags: [portal]
       summary: Agent templates
       description: >
-        The templates the caller manages; ?usable=1 lists those the caller may start (the chat picker, neither image nor environment). state and reason layer the agent's report onto the gateway precheck, so a healthy template reads ready; the manager views carry instances_running (active session instances), the usable list does not. 409 agents.module_disabled while the agents module is off.
+        The templates the caller manages; ?usable=1 lists those the caller may start (the chat picker, neither image nor environment). state and reason layer the agent's report onto the gateway precheck, so a healthy template reads ready; the manager views carry instances_running (active session instances, only while the state comes from the agent), the usable list does not. 409 agents.module_disabled while the agents module is off.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }

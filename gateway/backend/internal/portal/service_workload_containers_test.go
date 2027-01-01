@@ -854,18 +854,36 @@ func TestVMVCPUs(t *testing.T) {
 }
 
 func TestInstancedState(t *testing.T) {
-	for _, tc := range []struct{ state, reason, wantState, wantReason string }{
-		{"stopped", "", containerStateReady, ""},
-		{"stopped", "idle", containerStateReady, ""},
-		{"stopped", "force_stopped", "stopped", "force_stopped"},
-		{"stopped", "manual", "stopped", "manual"},
-		{"stopped", "docker_not_usable", "stopped", "docker_not_usable"},
-		{"not_permitted", "not_permitted", "not_permitted", "not_permitted"},
-		{"running", "", "running", ""},
-	} {
-		if s, r := instancedState(tc.state, tc.reason); s != tc.wantState || r != tc.wantReason {
-			t.Errorf("instancedState(%q, %q) = %q, %q; want %q, %q", tc.state, tc.reason, s, r, tc.wantState, tc.wantReason)
+	st := func(state, reason string, instances ...string) *WorkloadContainerStatus {
+		w := &WorkloadContainerStatus{State: state, Reason: reason}
+		for i, in := range instances {
+			w.Instances = append(w.Instances, WorkloadInstanceStatus{Key: fmt.Sprintf("%024x", i), State: in})
 		}
+		return w
+	}
+	for _, tc := range []struct {
+		name                  string
+		st                    *WorkloadContainerStatus
+		wantState, wantReason string
+	}{
+		{"no instances", st("stopped", ""), containerStateReady, ""},
+		{"idle", st("stopped", "idle"), containerStateReady, ""},
+		{"running instances", st("stopped", "", "running", "starting"), containerStateReady, ""},
+		{"stopping instance", st("stopped", "idle", "stopping"), containerStateReady, ""},
+		{"backoff", st("stopped", "", "running", "backoff"), "backoff", ""},
+		{"crashed beats backoff", st("stopped", "", "backoff", "crashed"), "crashed", ""},
+		{"start_failed beats crashed", st("stopped", "idle", "crashed", "start_failed"), "start_failed", ""},
+		{"force_stopped wins", st("stopped", "force_stopped", "crashed"), "stopped", "force_stopped"},
+		{"manual", st("stopped", "manual"), "stopped", "manual"},
+		{"docker_not_usable", st("stopped", "docker_not_usable"), "stopped", "docker_not_usable"},
+		{"not_permitted", st("not_permitted", "not_permitted", "crashed"), "not_permitted", "not_permitted"},
+		{"running", st("running", ""), "running", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if s, r := instancedState(tc.st); s != tc.wantState || r != tc.wantReason {
+				t.Errorf("instancedState = %q, %q; want %q, %q", s, r, tc.wantState, tc.wantReason)
+			}
+		})
 	}
 }
 
@@ -942,6 +960,10 @@ func TestWorkloadContainerDTOInstancedDefinition(t *testing.T) {
 		report("ctr_agent", "stopped", "", "running", "running", "starting", "stopping")
 		check(t, dtoOf(agentC), containerStateReady, "", ptr(3))
 	})
+	t.Run("a failing instance is not ready", func(t *testing.T) {
+		report("ctr_agent", "stopped", "", "running", "running", "crashed")
+		check(t, dtoOf(agentC), "crashed", "", ptr(2))
+	})
 	t.Run("a deliberate stop stays stopped", func(t *testing.T) {
 		report("ctr_agent", "stopped", "force_stopped", "stopping")
 		check(t, dtoOf(agentC), "stopped", "force_stopped", ptr(0))
@@ -949,6 +971,20 @@ func TestWorkloadContainerDTOInstancedDefinition(t *testing.T) {
 	t.Run("unreported stays unknown with a zero count", func(t *testing.T) {
 		report("other", "running", "")
 		check(t, dtoOf(agentC), "unknown", "", ptr(0))
+	})
+	t.Run("a gateway-side state omits the count", func(t *testing.T) {
+		report("ctr_agent", "stopped", "", "running")
+		svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
+		defer func() { svc.agentPresence = reader }()
+		dto := dtoOf(agentC)
+		if dto.State != containerStateAgentOffline {
+			t.Fatalf("state = %q, want agent_offline", dto.State)
+		}
+		check(t, dto, containerStateAgentOffline, dto.Reason, nil)
+		raw, err := json.Marshal(dto)
+		if err != nil || strings.Contains(string(raw), "instances_running") {
+			t.Fatalf("json = %s, err = %v", raw, err)
+		}
 	})
 	t.Run("a generic container has no count and no key", func(t *testing.T) {
 		report("ctr_pinned", "stopped", "", "running")

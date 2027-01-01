@@ -411,15 +411,26 @@ func vmVCPUs(cpuMillis *int) int {
 	return n
 }
 
-// instancedState is the state of an instanced definition: it runs no
-// container of its own, so the agent's stopped with no reason or idle means
-// ready (its instances are listed beside it). Any other state or reason is
-// kept as reported.
-func instancedState(state, reason string) (string, string) {
-	if state == "stopped" && (reason == "" || reason == "idle") {
-		return containerStateReady, ""
+// instancedState is the state of an instanced definition (st is non-nil): it
+// runs no container of its own, so the agent's stopped with no reason or idle
+// means ready (its instances are listed beside it), unless an instance is
+// failing: the agent keeps a start_failed, crashed or backoff instance listed
+// until it is removed, and then the definition takes that instance's state,
+// the most severe first, with no reason. Any other reported state or reason
+// is kept as reported and wins over a failing instance (a deliberate stop
+// stays stopped).
+func instancedState(st *WorkloadContainerStatus) (state, reason string) {
+	if st.State != "stopped" || (st.Reason != "" && st.Reason != "idle") {
+		return st.State, st.Reason
 	}
-	return state, reason
+	for _, failing := range []string{"start_failed", "crashed", "backoff"} {
+		for _, in := range st.Instances {
+			if in.State == failing {
+				return failing, ""
+			}
+		}
+	}
+	return containerStateReady, ""
 }
 
 // workloadInstanced reports whether c is an instanced definition: an agent
@@ -436,7 +447,7 @@ func (s *Service) workloadInstanced(ctx context.Context, c routing.WorkloadConta
 // (not_permitted included) is the state, and a container the agent has not
 // reported stays unknown. For an instanced definition the DTO also carries the
 // number of active instances, and a stopped definition without a reason
-// reads ready (instancedState).
+// reads ready unless an instance is failing (instancedState).
 func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus, instanced bool) {
 	if instanced {
 		n := WorkloadInstancesRunning(st)
@@ -448,7 +459,7 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 	}
 	dto.State, dto.Reason, dto.Sync = st.State, st.Reason, st.Sync
 	if instanced {
-		dto.State, dto.Reason = instancedState(st.State, st.Reason)
+		dto.State, dto.Reason = instancedState(st)
 	}
 	if !st.Since.IsZero() {
 		since := st.Since

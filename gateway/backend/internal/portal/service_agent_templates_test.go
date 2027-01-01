@@ -448,8 +448,8 @@ func TestAgentTemplateStateReportsUnsupportedAgent(t *testing.T) {
 	}
 	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadAgent}}
 	x.s.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
-	if got, _ = x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID); got.State != containerStateAgentOffline {
-		t.Fatalf("offline agent wins over unsupported: %q", got.State)
+	if got, _ = x.s.GetAgentTemplate(x.ctx, x.wlCM, dto.ID); got.State != containerStateAgentOffline || got.InstancesRunning != nil {
+		t.Fatalf("offline agent wins over unsupported: %q / %v, want no count", got.State, got.InstancesRunning)
 	}
 	// Supported and online, but no report: unknown with a zero count.
 	x.s.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{x.wl.ID: true}}
