@@ -828,3 +828,35 @@ func TestProblemsOldVersionOffersSwitch(t *testing.T) {
 		t.Fatalf("someone else's template = %+v", personal)
 	}
 }
+
+// TestProblemsListAMissingVersionWhoseCopyIsRefused: a version a definition
+// runs that the server lost, whose self-heal copy is refused every pass (so
+// no copy is created and the drift bound is never reached), is a
+// predicted_refusal row with the refusal and its remedy, whether or not a
+// copy ever delivered it (final review B-I2).
+func TestProblemsListAMissingVersionWhoseCopyIsRefused(t *testing.T) {
+	for _, delivered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "never delivered", true: "delivered, then lost"}[delivered], func(t *testing.T) {
+			x := newSwitchFixture(t)
+			wl1 := x.wl1.ID
+			x.definition(t, "wlc_gen", wl1, testImageRef("9"))
+			if delivered {
+				x.imageCopyJob(t, "sjb_done", wl1, imageDigest("9"), routing.StorageJobDone, "", x.e.now.Add(-time.Hour))
+			}
+			x.verdicts[wl1] = map[string]bool{testImageName: false}
+			x.reportMissing(wl1, "9")
+			if err := x.e.svc.HealWorkloadImageDrift(x.e.ctx, x.e.now); err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := x.e.routes.StorageJobsByTargetKind(x.e.ctx, wl1, routing.StorageJobCopy, false, 0)
+			if err != nil || len(jobs) != map[bool]int{false: 0, true: 1}[delivered] {
+				t.Fatalf("copies after the refused self-heal = %+v, %v", jobs, err)
+			}
+			p := problemOf(t, x.problems(t, x.owner), ProblemKindPredictedRefusal, ImageReasonNotAllowed)
+			if p.ServerID != wl1 || p.Version != "2.17.0" || !strings.Contains(p.Remedy, "workload_docker_allowed_images") ||
+				!slices.Equal(p.Actions, []string{ProblemActionDismiss}) {
+				t.Fatalf("row = %+v", p)
+			}
+		})
+	}
+}

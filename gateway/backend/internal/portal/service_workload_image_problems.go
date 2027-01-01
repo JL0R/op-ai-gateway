@@ -335,8 +335,13 @@ func (l *imageProblemList) definitions(ctx context.Context) (map[string]routing.
 	return l.defs, nil
 }
 
-// add adds p, filling its server name, severity, remedy and key.
+// add adds p, filling its server name, severity, remedy and key; a problem
+// whose key is listed already is not added twice.
 func (l *imageProblemList) add(p imageProblem, subject, id string) {
+	key := imageProblemKey(p.Kind, p.ServerID, subject, p.Code, id)
+	if slices.ContainsFunc(l.out, func(o imageProblem) bool { return o.Key == key }) {
+		return
+	}
 	p.ServerName = l.names[p.ServerID]
 	if p.Severity == "" {
 		p.Severity = ProblemSeverityProblem
@@ -347,7 +352,7 @@ func (l *imageProblemList) add(p imageProblem, subject, id string) {
 	if p.Actions == nil {
 		p.Actions = []string{}
 	}
-	p.Key = imageProblemKey(p.Kind, p.ServerID, subject, p.Code, id)
+	p.Key = key
 	l.out = append(l.out, p)
 }
 
@@ -448,7 +453,8 @@ func (s *Service) openImageProblems(ctx context.Context, principal auth.Token) (
 //     dismiss;
 //   - predicted_refusal: the verdict the pre-copy meets (planAutoImageCopy)
 //     refusing the latest version on a server whose definitions run an
-//     older one; dismiss;
+//     older one, and the verdict the self-heal meets refusing the copy of a
+//     wanted version the server misses (addMissingRefusals); dismiss;
 //   - old_version (info): a definition with auto-update off on a version
 //     older than the latest, with that latest version; switch (for whoever
 //     may switch the definition's image) and dismiss.
@@ -709,6 +715,64 @@ func (l *imageProblemList) addCopyProblems(ctx context.Context) error {
 			Kind: kind, Code: code, ServerID: key.ServerID, Image: name, Version: version, JobID: st.JobID,
 			Since: st.Since, Actions: actions,
 		}, digest: key.IndexDigest}, key.IndexDigest, st.JobID)
+	}
+	return l.addMissingRefusals(ctx)
+}
+
+// addMissingRefusals adds a predicted_refusal row for each version a
+// workload server misses (its state missing, or no state while the agent
+// reports it missing) whose self-heal copy meets a refusal
+// (planAutoImageCopy, the self-heal's own verdict): such a version never
+// reaches drift_exhausted, since a refused copy is never created, so without
+// the row the problem would show only in a log. Only a catalogued version
+// the gateway wants on the server counts, for a caller with the workload
+// right on the server; dismiss.
+func (l *imageProblemList) addMissingRefusals(ctx context.Context) error {
+	for _, srv := range l.servers {
+		if !srv.HasRole(routing.ServerRoleWorkload) {
+			continue
+		}
+		if ok, err := l.rights.workloadRight(ctx, srv.ID); err != nil || !ok {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		wanted, err := l.desire.set(ctx, srv.ID)
+		if err != nil {
+			return err
+		}
+		view := l.s.imageServerViewOf(srv.ID)
+		for _, ref := range slices.Sorted(maps.Keys(wanted)) {
+			if !wanted[ref] {
+				continue
+			}
+			name, digest, ok := routing.ParseImageReference(ref)
+			if !ok {
+				continue
+			}
+			key := imageServerKey{IndexDigest: digest, ServerID: srv.ID}
+			st, known := l.states[key]
+			if (known && st.State != WorkloadImageStateMissing) || (!known && view.entries[digest].State != imageEntryMissing) {
+				continue
+			}
+			_, version, catalogued := l.catalogVersion(digest)
+			if !catalogued {
+				continue
+			}
+			t := imageCopyTarget{name: name, version: version, digest: digest, serverID: srv.ID}
+			_, plan, err := l.s.planAutoImageCopy(ctx, t, st, l.inputs)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(predictedRefusalSkipped, plan.code) {
+				continue
+			}
+			l.add(imageProblem{WorkloadImageProblemDTO: WorkloadImageProblemDTO{
+				Kind: ProblemKindPredictedRefusal, Code: plan.code, ServerID: srv.ID, Image: name, Version: version,
+				Remedy: plan.remedy, Since: st.Since, Actions: []string{ProblemActionDismiss},
+			}, digest: digest}, digest, "")
+		}
 	}
 	return nil
 }
