@@ -883,6 +883,9 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 	if retainImage != "" && !rejected {
 		// The retention deletes take catalogMu themselves.
 		s.retainWorkloadImages(context.WithoutCancel(ctx), job.SourceServerID, retainImage)
+		// A new catalog version changes the image_names and the held
+		// images of every agent that receives workload images.
+		s.imageCatalogChanged(context.WithoutCancel(ctx))
 	}
 	return nil
 }

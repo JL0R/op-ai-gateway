@@ -49,17 +49,19 @@ type WorkloadImageDetailDTO struct {
 
 // WorkloadImageVersionDTO is one version of an image: its pinned reference
 // and metadata, when it was first catalogued, its copies on the storage
-// servers and the definitions the caller manages that run it. A package
-// without metadata (still ingesting, failed) is a version by itself with an
-// empty digest and reference.
+// servers, the definitions the caller manages that run it and its state on
+// each workload server the caller manages that has one (the matrix). A
+// package without metadata (still ingesting, failed) is a version by itself
+// with an empty digest and reference.
 type WorkloadImageVersionDTO struct {
-	Version     string                 `json:"version"`
-	Reference   string                 `json:"reference"`
-	IndexDigest string                 `json:"index_digest"`
-	Image       StorageImageDTO        `json:"image"`
-	CreatedAt   time.Time              `json:"created_at"`
-	Storage     []WorkloadImageCopyDTO `json:"storage"`
-	UsedBy      []WorkloadImageUserDTO `json:"used_by"`
+	Version     string                   `json:"version"`
+	Reference   string                   `json:"reference"`
+	IndexDigest string                   `json:"index_digest"`
+	Image       StorageImageDTO          `json:"image"`
+	CreatedAt   time.Time                `json:"created_at"`
+	Storage     []WorkloadImageCopyDTO   `json:"storage"`
+	UsedBy      []WorkloadImageUserDTO   `json:"used_by"`
+	Servers     []WorkloadImageServerDTO `json:"servers"`
 }
 
 // WorkloadImageCopyDTO is one copy of a version: the image package on a
@@ -209,8 +211,9 @@ func (s *Service) WorkloadImages(ctx context.Context, principal auth.Token) ([]W
 	return out, nil
 }
 
-// WorkloadImage is one image with its versions, newest first. An invalid or
-// unknown name, and one the caller sees no version of, is
+// WorkloadImage is one image with its versions, newest first, each with its
+// states on the workload servers the caller has the workload right on. An
+// invalid or unknown name, and one the caller sees no version of, is
 // ErrWorkloadImageNotFound.
 func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name string) (WorkloadImageDetailDTO, error) {
 	if err := s.requireWorkloadImageModules(ctx); err != nil {
@@ -231,8 +234,19 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 	if latest := latestImageVersion(versions); latest != nil {
 		dto.LatestVersion = latest.head.Version
 	}
+	servers, err := s.workloadManagedServers(ctx, principal)
+	if err != nil {
+		return WorkloadImageDetailDTO{}, err
+	}
+	servers = slices.DeleteFunc(servers, func(srv routing.AIServer) bool { return !srv.HasRole(routing.ServerRoleWorkload) })
+	states, err := s.imageServerStatesFor(ctx, servers)
+	if err != nil {
+		return WorkloadImageDetailDTO{}, err
+	}
 	for _, v := range versions {
-		dto.Versions = append(dto.Versions, workloadImageVersionDTO(v, cat.serverNames))
+		vdto := workloadImageVersionDTO(v, cat.serverNames)
+		vdto.Servers = imageMatrix(vdto.IndexDigest, servers, states)
+		dto.Versions = append(dto.Versions, vdto)
 	}
 	return dto, nil
 }
@@ -245,6 +259,7 @@ func workloadImageVersionDTO(v *workloadImageVersion, serverNames map[string]str
 		Version: head.Version, CreatedAt: v.createdAt(),
 		Image:   StorageImageDTO{Platforms: []StorageImagePlatformDTO{}},
 		Storage: make([]WorkloadImageCopyDTO, 0, len(v.copies)), UsedBy: append([]WorkloadImageUserDTO{}, v.users...),
+		Servers: []WorkloadImageServerDTO{},
 	}
 	if img := storageImageDTO(head); img != nil {
 		dto.Image, dto.IndexDigest, dto.Reference = *img, img.IndexDigest, img.Reference

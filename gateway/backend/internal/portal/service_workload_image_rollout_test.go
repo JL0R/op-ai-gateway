@@ -1,0 +1,632 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package portal
+
+import (
+	"encoding/json"
+	"errors"
+	"op-ai-gateway/internal/routing"
+	"slices"
+	"testing"
+	"time"
+)
+
+// rolloutFixture is the workload images fixture with a rollout-ready image:
+// the ready two-platform package spk_img (imageResult, version 2.16.1) on
+// f.st, and both workload servers online with workload_images, an image
+// root, a loopback LAN address and 100 GiB free on it (wl1 linux/amd64, wl2
+// linux/arm64). pushed records the workload document pushes.
+type rolloutFixture struct {
+	workloadImagesFixture
+	pushed []string
+}
+
+func newRolloutFixture(t *testing.T) *rolloutFixture {
+	t.Helper()
+	x := &rolloutFixture{workloadImagesFixture: newWorkloadImagesFixture(t)}
+	wlFeatures := []string{AgentFeatureWorkloadRole, AgentFeatureStorageTarget, AgentFeatureWorkloadImages}
+	x.e.svc.agentFeatures = fakeAgentFeatures{
+		x.st.ID:  {AgentFeatureStorageRole, AgentFeatureStorageVersions, AgentFeatureStorageImages},
+		x.wl1.ID: wlFeatures, x.wl2.ID: wlFeatures,
+	}
+	x.e.svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{x.wl1.ID: true, x.wl2.ID: true}}
+	x.e.svc.SetWorkloadContainerDocumentChangedHook(func(id string) { x.pushed = append(x.pushed, id) })
+	x.workloadTarget(x.wl1.ID, "linux-x86_64")
+	x.workloadTarget(x.wl2.ID, "linux-aarch64")
+	x.imagePackage(t, "spk_img", "2.16.1", nil)
+	return x
+}
+
+func (x *rolloutFixture) copies() copyFixture { return copyFixture{x.uploadFixture} }
+
+// workloadTarget makes id a ready image copy target of the host platform.
+func (x *rolloutFixture) workloadTarget(id, platform string) {
+	c := x.copies()
+	c.installCaps(id, InstallCaps{ImagesDir: true, Platform: platform, MaxConcurrentTransfers: 2})
+	c.setLAN(id, "127.0.0.1")
+	c.installDisk(id, x.e.now.Add(-time.Minute), uint64(100*gib), storageDirWorkloadImages)
+}
+
+// imagePackage catalogues a ready image package of testImageName on f.st
+// with imageResult's layout and metadata, changed by mutate when set.
+func (x *rolloutFixture) imagePackage(t *testing.T, id, version string, mutate func(*AgentTransferJobResult)) routing.StoragePackage {
+	t.Helper()
+	res := imageResult()
+	if mutate != nil {
+		mutate(res)
+	}
+	raw, err := json.Marshal(storageImageMetaOf(res.Image))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := routing.StoragePackage{
+		ID: id, ServerID: x.st.ID, Kind: routing.StorageKindImage, Name: testImageName, Version: version,
+		ArchiveFormat: routing.StorageArchiveOCI, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		ImageJSON: string(raw), CreatedAt: x.e.now, UpdatedAt: x.e.now,
+	}
+	for _, f := range res.Files {
+		p.Files = append(p.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256})
+		p.SizeBytes += f.Size
+	}
+	if err := x.e.routes.CreateStoragePackage(x.e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// imageCopyJob stores a copy job onto target sending the version digest of
+// testImageName, in state (with code when failed), created at created.
+func (x *rolloutFixture) imageCopyJob(t *testing.T, id, target, digest, state, code string, created time.Time) {
+	t.Helper()
+	snap, err := json.Marshal(StorageJobSnapshot{
+		ID: "spk_img", Kind: routing.StorageKindImage, Name: testImageName, Version: "v",
+		Image: &AgentImageCopyDTO{IndexDigest: digest, Platform: "linux/amd64"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := routing.StorageJob{
+		ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: x.st.ID, TargetServerID: target,
+		PackageID: "spk_img", PackageSnapshot: string(snap), BytesTotal: 100, CreatedAt: created, ErrorCode: code,
+	}
+	if state != routing.StorageJobQueued {
+		j.StartedAt = &created
+	}
+	if routing.IsTerminalStorageJobState(state) {
+		at := created.Add(time.Minute)
+		j.FinishedAt = &at
+	}
+	if err := x.e.routes.CreateStorageJob(x.e.ctx, j); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// reportImages sets the image entries serverID's agent reports, with
+// verdicts.
+func (x *rolloutFixture) reportImages(serverID string, verdicts map[string]bool, entries ...WorkloadImageEntry) {
+	x.e.svc.NoteWorkloadCaps(serverID, &WorkloadCaps{Images: &WorkloadImageReport{Entries: entries, Verdicts: verdicts}})
+}
+
+func (x *rolloutFixture) rollout(t *testing.T, version string, confirm bool, ids ...string) []ImageRolloutTargetDTO {
+	t.Helper()
+	rows, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.owner, testImageName, version, ImageRolloutRequest{ServerIDs: ids}, confirm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+func TestImageRolloutPreviewPredictsRefusals(t *testing.T) {
+	ref := testImageRef("1")
+	cases := []struct {
+		name    string
+		version string
+		setup   func(t *testing.T, x *rolloutFixture)
+		reason  string
+		remedy  string
+	}{
+		{name: "eligible with an unknown verdict", setup: func(*testing.T, *rolloutFixture) {}},
+		{name: "offline", reason: ImageReasonServerOffline, setup: func(_ *testing.T, x *rolloutFixture) {
+			x.e.svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
+		}},
+		{name: "no workload_images", reason: CopyReasonAgentTooOld, setup: func(_ *testing.T, x *rolloutFixture) {
+			x.e.svc.agentFeatures = fakeAgentFeatures{x.st.ID: {AgentFeatureStorageRole}, x.wl1.ID: {AgentFeatureWorkloadRole, AgentFeatureStorageTarget}}
+		}},
+		{name: "no image root", reason: CopyReasonKindNotConfigured, setup: func(_ *testing.T, x *rolloutFixture) {
+			x.copies().installCaps(x.wl1.ID, InstallCaps{Platform: "linux-x86_64", MaxConcurrentTransfers: 2})
+		}},
+		{name: "no platform", version: "amd64-only", reason: ImageReasonNoPlatform, setup: func(t *testing.T, x *rolloutFixture) {
+			x.imagePackage(t, "spk_amd", "amd64-only", func(r *AgentTransferJobResult) {
+				r.Image.IndexDigest = imageDigest("9")
+				r.Image.Platforms = r.Image.Platforms[:1]
+				r.Files[slices.IndexFunc(r.Files, func(f AgentFileSpecDTO) bool { return f.RelPath == blobRelOf("1") })] = imageBlob("9", 100)
+			})
+			x.copies().installCaps(x.wl1.ID, InstallCaps{ImagesDir: true, Platform: "linux-aarch64", MaxConcurrentTransfers: 2})
+		}},
+		{
+			name: "not allowed", reason: ImageReasonNotAllowed,
+			remedy: "add op-images.invalid/agent-codex to workload_docker_allowed_images",
+			setup: func(_ *testing.T, x *rolloutFixture) {
+				x.reportImages(x.wl1.ID, map[string]bool{testImageName: false, "other": true})
+			},
+		},
+		{name: "no space", reason: ImageReasonNoSpace, setup: func(_ *testing.T, x *rolloutFixture) {
+			// 3 x 3030 bytes are needed.
+			x.copies().installDisk(x.wl1.ID, x.e.now, 9000, storageDirWorkloadImages)
+		}},
+		{name: "no source", reason: ImageReasonNoSource, setup: func(_ *testing.T, x *rolloutFixture) {
+			// A plaintext listener reaches loopback targets only.
+			x.copies().setLAN(x.wl1.ID, "10.0.0.5")
+		}},
+		{name: "ready", reason: CopyReasonAlreadyPresent, setup: func(t *testing.T, x *rolloutFixture) {
+			x.imageCopyJob(t, "sjb_done", x.wl1.ID, imageDigest("1"), routing.StorageJobDone, "", x.e.now)
+			x.reportImages(x.wl1.ID, map[string]bool{testImageName: true}, WorkloadImageEntry{Image: ref, State: "present"})
+		}},
+		{name: "active", reason: CopyReasonAlreadyRunning, setup: func(t *testing.T, x *rolloutFixture) {
+			x.imageCopyJob(t, "sjb_run", x.wl1.ID, imageDigest("1"), routing.StorageJobRunning, "", x.e.now)
+		}},
+		{name: "offline wins over every later refusal", reason: ImageReasonServerOffline, setup: func(_ *testing.T, x *rolloutFixture) {
+			x.e.svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
+			x.reportImages(x.wl1.ID, map[string]bool{testImageName: false})
+			x.copies().setLAN(x.wl1.ID, "10.0.0.5")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newRolloutFixture(t)
+			tc.setup(t, x)
+			version := tc.version
+			if version == "" {
+				version = "2.16.1"
+			}
+			rows := x.rollout(t, version, false, x.wl1.ID)
+			if len(rows) != 1 {
+				t.Fatalf("rows = %+v", rows)
+			}
+			r := rows[0]
+			if r.Reason != tc.reason || r.Remedy != tc.remedy || r.Eligible != (tc.reason == "") || r.JobID != "" {
+				t.Fatalf("row = %+v, want reason %q remedy %q", r, tc.reason, tc.remedy)
+			}
+			if r.ServerID != x.wl1.ID || r.ServerName != x.wl1.Name {
+				t.Fatalf("row server = %+v", r)
+			}
+			if tc.reason == "" && (r.Platform != "linux/amd64" || r.Bytes != 3030) {
+				t.Fatalf("eligible row = %+v", r)
+			}
+			// A preview queues nothing.
+			if jobs, _ := x.e.routes.StorageJobsByTargetKind(x.e.ctx, x.wl1.ID, routing.StorageJobCopy, true, 0); len(jobs) > 0 && tc.reason != CopyReasonAlreadyRunning {
+				t.Fatalf("preview queued %+v", jobs)
+			}
+			// imageCopyVerdict (the system's view) agrees.
+			dst, err := x.e.routes.AIServerByID(x.e.ctx, x.wl1.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, remedy, err := x.e.svc.imageCopyVerdict(x.e.ctx, testImageName, x.versionDigest(t, version), dst)
+			if err != nil || code != tc.reason || remedy != tc.remedy {
+				t.Fatalf("imageCopyVerdict = %q %q %v", code, remedy, err)
+			}
+		})
+	}
+}
+
+// versionDigest is the index digest of testImageName's version.
+func (x *rolloutFixture) versionDigest(t *testing.T, version string) string {
+	t.Helper()
+	pkgs, err := x.e.routes.StoragePackagesByServer(x.e.ctx, x.st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pkgs {
+		if p.Kind == routing.StorageKindImage && p.Version == version {
+			meta, _ := routing.ParseStorageImageMeta(p.ImageJSON)
+			return meta.IndexDigest
+		}
+	}
+	t.Fatalf("no version %s", version)
+	return ""
+}
+
+func TestImageRolloutConfirmQueuesCopy(t *testing.T) {
+	x := newRolloutFixture(t)
+	// wl2 (arm64) is managed by nobody but system scope.
+	rows, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.system, testImageName, "2.16.1", ImageRolloutRequest{ServerIDs: []string{x.wl2.ID, x.wl2.ID}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !rows[0].Eligible || rows[0].JobID == "" || rows[0].Platform != "linux/arm64" || rows[0].Bytes != 3030 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	job, err := x.e.routes.StorageJob(x.e.ctx, rows[0].JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Kind != routing.StorageJobCopy || job.TargetServerID != x.wl2.ID || job.SourceServerID != x.st.ID ||
+		job.PackageID != "spk_img" || job.InitiatedBy != x.system.UserID {
+		t.Fatalf("job = %+v", job)
+	}
+	// The arm64 platform's bytes plus oci-layout (30), index.json (200) and
+	// the index blob (100).
+	if job.BytesTotal != 3030+30+200+100 {
+		t.Fatalf("bytes_total = %d", job.BytesTotal)
+	}
+	if job.State != routing.StorageJobRunning {
+		t.Fatalf("the copy is released at once, got %s", job.State)
+	}
+	snap, ok := parseStorageSnapshot(job)
+	want := AgentImageCopyDTO{IndexDigest: imageDigest("1"), Platform: "linux/arm64", ManifestDigest: imageDigest("3"), ConfigDigest: imageDigest("5"), Bytes: 3030}
+	if !ok || snap.Image == nil || *snap.Image != want || snap.ImageLayers != 1 || snap.Reason != ImageCopyReasonRollout || snap.Platform != "linux/arm64" {
+		t.Fatalf("snapshot = %+v (image %+v)", snap, snap.Image)
+	}
+	doc, err := x.e.svc.AgentTransferDocument(x.e.ctx, x.wl2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Target == nil || len(doc.Target.Copies) != 1 {
+		t.Fatalf("target section = %+v", doc.Target)
+	}
+	entry := doc.Target.Copies[0]
+	if entry.Image == nil || *entry.Image != want || entry.Package.Platform != "linux/arm64" || entry.Package.Kind != routing.StorageKindImage || len(entry.Package.Files) != 10 {
+		t.Fatalf("copy entry = %+v (image %+v)", entry, entry.Image)
+	}
+	if !slices.Contains(x.pushed, x.wl2.ID) {
+		t.Fatalf("workload document pushes = %v", x.pushed)
+	}
+	// A second rollout finds the copy on its way.
+	rows = x.rollout(t, "2.16.1", false, x.wl1.ID)
+	if !rows[0].Eligible {
+		t.Fatalf("amd64 target = %+v", rows[0])
+	}
+	rows, _ = x.e.svc.WorkloadImageRollout(x.e.ctx, x.system, testImageName, "2.16.1", ImageRolloutRequest{ServerIDs: []string{x.wl2.ID}}, true)
+	if rows[0].Reason != CopyReasonAlreadyRunning || rows[0].JobID != "" {
+		t.Fatalf("second rollout = %+v", rows)
+	}
+}
+
+func TestImageRolloutNeedsWorkloadRightNotAI(t *testing.T) {
+	x := newRolloutFixture(t)
+	rows := x.rollout(t, "2.16.1", false, x.wl1.ID, x.wl2.ID, x.ai.ID, "srv_nope")
+	if len(rows) != 4 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	if !rows[0].Eligible || rows[0].Reason != "" {
+		t.Fatalf("managed workload-only server = %+v", rows[0])
+	}
+	for _, r := range rows[1:] {
+		if r.Eligible || r.Reason != "server.not_found" || r.ServerName != "" {
+			t.Fatalf("unmanaged or non-workload server = %+v", r)
+		}
+	}
+	// Unknown or invalid versions and names, and a bad request.
+	for _, c := range []struct{ name, version string }{{testImageName, "9.9"}, {testImageName, "../x"}, {"Bad_Name", "2.16.1"}, {"unknown", "2.16.1"}} {
+		if _, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.owner, c.name, c.version, ImageRolloutRequest{ServerIDs: []string{x.wl1.ID}}, false); !errors.Is(err, ErrWorkloadImageNotFound) {
+			t.Fatalf("%s %s = %v", c.name, c.version, err)
+		}
+	}
+	ids := make([]string, 33)
+	for i := range ids {
+		ids[i] = "srv_" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+	}
+	for _, bad := range [][]string{nil, ids, {"../x"}} {
+		if _, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.owner, testImageName, "2.16.1", ImageRolloutRequest{ServerIDs: bad}, false); !errors.Is(err, ErrWorkloadImageRolloutInvalid) {
+			t.Fatalf("%d ids = %v", len(bad), err)
+		}
+	}
+	// A stranger sees no storage server: the version does not exist for them.
+	if _, err := x.e.svc.WorkloadImageRollout(x.e.ctx, x.stranger, testImageName, "2.16.1", ImageRolloutRequest{ServerIDs: []string{x.wl1.ID}}, false); !errors.Is(err, ErrWorkloadImageNotFound) {
+		t.Fatalf("stranger = %v", err)
+	}
+}
+
+func TestStorageCatalogCopyRefusesImage(t *testing.T) {
+	x := newRolloutFixture(t)
+	_, err := x.e.svc.CreateCopyJobs(x.e.ctx, x.owner, x.st.ID, "spk_img", CreateCopyJobsRequest{TargetServerIDs: []string{x.ai.ID}})
+	if !errors.Is(err, ErrStorageCopyInvalid) || err.Error() != "storage.copy_invalid: images are rolled out from the Workload images view" {
+		t.Fatalf("create = %v", err)
+	}
+	if _, err := x.e.svc.CopyTargets(x.e.ctx, x.owner, x.st.ID, "spk_img"); !errors.Is(err, ErrStorageCopyInvalid) {
+		t.Fatalf("targets = %v", err)
+	}
+	if jobs, _ := x.e.routes.ActiveStorageJobs(x.e.ctx); len(jobs) != 0 {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+}
+
+// imageCopyResultJob is a copy job of spk_img's platform as queueImageCopy
+// snapshots it.
+func (x *rolloutFixture) imageCopyResultJob(t *testing.T, platform string) routing.StorageJob {
+	t.Helper()
+	pkg, err := x.e.routes.StoragePackage(x.e.ctx, "spk_img")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := copySnapshot(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := imageCopySnapshot(&snap, pkg, platform); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(snap)
+	return routing.StorageJob{ID: "sjb_r", Kind: routing.StorageJobCopy, PackageSnapshot: string(raw)}
+}
+
+// imageCopyFiles are imageResult's files whose rel paths are named.
+func imageCopyFiles(rels ...string) []AgentFileSpecDTO {
+	var out []AgentFileSpecDTO
+	for _, f := range imageResult().Files {
+		if slices.Contains(rels, f.RelPath) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func blobRelOf(c string) string { return "blobs/sha256/" + hexOf(c) }
+
+func TestImageCopyResultSubsetAccepted(t *testing.T) {
+	x := newRolloutFixture(t)
+	for platform, blobs := range map[string][]string{
+		"linux/arm64": {"1", "3", "5", "8"},
+		"linux/amd64": {"1", "2", "4", "6", "7"},
+	} {
+		rels := []string{"oci-layout", "index.json"}
+		for _, b := range blobs {
+			rels = append(rels, blobRelOf(b))
+		}
+		res := &AgentTransferJobResult{Path: "/var/lib/images/agent-codex/2.16.1", Files: imageCopyFiles(rels...)}
+		if msg := copyResultMismatch(x.imageCopyResultJob(t, platform), res); msg != "" {
+			t.Fatalf("%s subset refused: %s", platform, msg)
+		}
+	}
+}
+
+func TestImageCopyResultMissingConfigRejected(t *testing.T) {
+	x := newRolloutFixture(t)
+	job := x.imageCopyResultJob(t, "linux/arm64")
+	base := []string{"oci-layout", "index.json", blobRelOf("1"), blobRelOf("3")}
+	for name, files := range map[string][]AgentFileSpecDTO{
+		"no config":           imageCopyFiles(append(base, blobRelOf("8"))...),
+		"no layer":            imageCopyFiles(append(base, blobRelOf("5"))...),
+		"another layer":       imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("8"), blobRelOf("6"))...),
+		"no index":            imageCopyFiles("oci-layout", "index.json", blobRelOf("3"), blobRelOf("5"), blobRelOf("8")),
+		"unknown file":        append(imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("8"))...), imageBlob("9", 1)),
+		"wrong size":          append(imageCopyFiles(append(base, blobRelOf("5"))...), AgentFileSpecDTO{RelPath: blobRelOf("8"), Size: 1, SHA256: hexOf("8")}),
+		"wrong sha256":        append(imageCopyFiles(append(base, blobRelOf("5"))...), AgentFileSpecDTO{RelPath: blobRelOf("8"), Size: 3000, SHA256: hexOf("9")}),
+		"a file twice":        append(imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("8"))...), imageBlob("8", 3000)),
+		"nothing but layouts": imageCopyFiles("oci-layout", "index.json"),
+	} {
+		res := &AgentTransferJobResult{Path: "/var/lib/images/agent-codex/2.16.1", Files: files}
+		if msg := copyResultMismatch(job, res); msg == "" {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+func TestImageServerStates(t *testing.T) {
+	x := newRolloutFixture(t)
+	at := func(m int) time.Time { return x.e.now.Add(time.Duration(m) * time.Minute) }
+	wl1 := x.wl1.ID
+	x.imageCopyJob(t, "sjb_q", wl1, imageDigest("a"), routing.StorageJobQueued, "", at(1))
+	for d, id := range map[string]string{"b": "sjb_tr", "c": "sjb_ve", "d": "sjb_im", "e": "sjb_pr", "f": "sjb_in", "0": "sjb_none"} {
+		x.imageCopyJob(t, id, wl1, imageDigest(d), routing.StorageJobRunning, "", at(2))
+	}
+	x.imageCopyJob(t, "sjb_fail", wl1, imageDigest("9"), routing.StorageJobFailed, "image.import_failed", at(3))
+	// Done and present: ready, also with a newer cancelled copy.
+	x.imageCopyJob(t, "sjb_done", wl1, imageDigest("1"), routing.StorageJobDone, "", at(4))
+	x.imageCopyJob(t, "sjb_cancel", wl1, imageDigest("1"), routing.StorageJobCancelled, "", at(5))
+	// A newer failure wins over an older done copy.
+	x.imageCopyJob(t, "sjb_old", wl1, imageDigest("8"), routing.StorageJobDone, "", at(1))
+	x.imageCopyJob(t, "sjb_new", wl1, imageDigest("8"), routing.StorageJobFailed, "copy.io_failed", at(6))
+	// Done but not reported: no state; done and reported failed: the agent's code.
+	x.imageCopyJob(t, "sjb_gone", wl1, imageDigest("7"), routing.StorageJobDone, "", at(1))
+	x.imageCopyJob(t, "sjb_bad", wl1, imageDigest("6"), routing.StorageJobDone, "", at(1))
+	x.reportImages(wl1, nil,
+		WorkloadImageEntry{Image: testImageRef("1"), State: "present"},
+		WorkloadImageEntry{Image: testImageRef("8"), State: "present"},
+		WorkloadImageEntry{Image: testImageRef("6"), State: "failed", Code: "image.import_mismatch"})
+	// wl2 is not managed by the owner: its state is not in the owner's matrix.
+	x.imageCopyJob(t, "sjb_wl2", x.wl2.ID, imageDigest("1"), routing.StorageJobQueued, "", at(1))
+	progress := map[string]StorageJobProgressDTO{
+		"sjb_tr": {Phase: "transferring", BytesDone: 40, BytesTotal: 90},
+		"sjb_ve": {Phase: "verifying"}, "sjb_im": {Phase: transferPhaseImporting},
+		"sjb_pr": {Phase: transferPhasePreparing}, "sjb_in": {Phase: "installing"},
+	}
+	x.e.svc.SetStorageJobProgressLookup(func(id string) (StorageJobProgressDTO, bool) {
+		p, ok := progress[id]
+		return p, ok
+	})
+
+	states, err := x.e.svc.imageServerStates(x.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]WorkloadImageServerState{
+		"a": {State: WorkloadImageStateQueued, JobID: "sjb_q", BytesTotal: 100, Since: at(1)},
+		"b": {State: WorkloadImageStateCopying, JobID: "sjb_tr", BytesDone: 40, BytesTotal: 90, Since: at(2)},
+		"c": {State: WorkloadImageStateVerifying, JobID: "sjb_ve", BytesTotal: 100, Since: at(2)},
+		"d": {State: WorkloadImageStateImporting, JobID: "sjb_im", BytesTotal: 100, Since: at(2)},
+		"e": {State: WorkloadImageStatePreparing, JobID: "sjb_pr", BytesTotal: 100, Since: at(2)},
+		"f": {State: WorkloadImageStateVerifying, JobID: "sjb_in", BytesTotal: 100, Since: at(2)},
+		"0": {State: WorkloadImageStateCopying, JobID: "sjb_none", BytesTotal: 100, Since: at(2)},
+		"9": {State: WorkloadImageStateFailed, Code: "image.import_failed", JobID: "sjb_fail", BytesTotal: 100, Since: at(4)},
+		"1": {State: WorkloadImageStateReady, JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5)},
+		"8": {State: WorkloadImageStateFailed, Code: "copy.io_failed", JobID: "sjb_new", BytesTotal: 100, Since: at(7)},
+		"6": {State: WorkloadImageStateFailed, Code: "image.import_mismatch", JobID: "sjb_bad", BytesTotal: 100, Since: at(2)},
+	}
+	for d, w := range want {
+		if got, ok := states[imageServerKey{IndexDigest: imageDigest(d), ServerID: wl1}]; !ok || got != w {
+			t.Errorf("state of %s = %+v (%v), want %+v", d, got, ok, w)
+		}
+	}
+	if st, ok := states[imageServerKey{IndexDigest: imageDigest("7"), ServerID: wl1}]; ok {
+		t.Errorf("done but not reported = %+v, want no state", st)
+	}
+	if len(states) != len(want)+1 { // + wl2's queued copy
+		t.Errorf("states = %d, want %d", len(states), len(want)+1)
+	}
+
+	// The detail carries the matrix: spk_img (digest 1) is ready on wl1;
+	// wl2's queued copy is not the owner's to see.
+	detail, err := x.e.svc.WorkloadImage(x.e.ctx, x.owner, testImageName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Versions) != 1 {
+		t.Fatalf("versions = %+v", detail.Versions)
+	}
+	wantCell := WorkloadImageServerDTO{ServerID: wl1, ServerName: x.wl1.Name, State: WorkloadImageStateReady, JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5)}
+	if got := detail.Versions[0].Servers; len(got) != 1 || got[0] != wantCell {
+		t.Fatalf("matrix = %+v", got)
+	}
+	detail, err = x.e.svc.WorkloadImage(x.e.ctx, x.system, testImageName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := detail.Versions[0].Servers; len(got) != 2 || got[1].ServerID != x.wl2.ID || got[1].State != WorkloadImageStateQueued {
+		t.Fatalf("system matrix = %+v", got)
+	}
+}
+
+func TestQueueImageCopyPushesWorkloadDocument(t *testing.T) {
+	x := newRolloutFixture(t)
+	jobID, code, err := x.e.svc.queueImageCopy(x.e.ctx, imageRolloutPrincipal, testImageName, imageDigest("1"), x.wl2.ID, ImageCopyReasonPreCopy)
+	if err != nil || code != "" || jobID == "" {
+		t.Fatalf("queue = %q %q %v", jobID, code, err)
+	}
+	job, _ := x.e.routes.StorageJob(x.e.ctx, jobID)
+	snap, _ := parseStorageSnapshot(job)
+	if job.InitiatedBy != "system:image-rollout" || snap.Reason != ImageCopyReasonPreCopy || job.State != routing.StorageJobRunning {
+		t.Fatalf("job = %+v, reason %q", job, snap.Reason)
+	}
+	if !slices.Equal(x.pushed, []string{x.wl2.ID}) {
+		t.Fatalf("pushes = %v", x.pushed)
+	}
+	// The copy is held in the document it pushed.
+	held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl2.ID)
+	if err != nil || len(held) != 1 || held[0].Image != testImageRef("1") {
+		t.Fatalf("held = %+v, %v", held, err)
+	}
+	// A refused copy queues and pushes nothing; a target the principal may
+	// not manage is server.not_found.
+	x.pushed = nil
+	if _, code, err := x.e.svc.queueImageCopy(x.e.ctx, imageRolloutPrincipal, testImageName, imageDigest("1"), x.wl2.ID, ImageCopyReasonPreCopy); err != nil || code != CopyReasonAlreadyRunning {
+		t.Fatalf("second queue = %q %v", code, err)
+	}
+	if _, code, err := x.e.svc.queueImageCopy(x.e.ctx, x.owner, testImageName, imageDigest("1"), x.wl2.ID, ImageCopyReasonRollout); err != nil || code != "server.not_found" {
+		t.Fatalf("unmanaged = %q %v", code, err)
+	}
+	if len(x.pushed) != 0 {
+		t.Fatalf("pushes after refusals = %v", x.pushed)
+	}
+}
+
+func TestImageCopyEndPushesWorkloadDocument(t *testing.T) {
+	x := newRolloutFixture(t)
+	queue := func(target string) string {
+		t.Helper()
+		id, code, err := x.e.svc.queueImageCopy(x.e.ctx, imageRolloutPrincipal, testImageName, imageDigest("1"), target, ImageCopyReasonRollout)
+		if err != nil || code != "" {
+			t.Fatalf("queue = %q %v", code, err)
+		}
+		return id
+	}
+	report := func(target, jobID, phase string, res *AgentTransferJobResult) {
+		t.Helper()
+		rep := AgentTransferJobReport{JobID: jobID, Phase: phase, Result: res, ErrorCode: "copy.io_failed"}
+		if _, err := x.e.svc.RecordTransferReport(x.e.ctx, target, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantEnded := func(jobID, state string, target string) {
+		t.Helper()
+		job, _ := x.e.routes.StorageJob(x.e.ctx, jobID)
+		if job.State != state {
+			t.Fatalf("job = %s %s (%s)", job.State, job.ErrorCode, job.ErrorMessage)
+		}
+		if !slices.Equal(x.pushed, []string{target}) {
+			t.Fatalf("%s: pushes = %v", state, x.pushed)
+		}
+		x.pushed = nil
+	}
+
+	// Done: the arm64 subset of the layout.
+	id := queue(x.wl2.ID)
+	x.pushed = nil
+	files := imageCopyFiles("oci-layout", "index.json", blobRelOf("1"), blobRelOf("3"), blobRelOf("5"), blobRelOf("8"))
+	report(x.wl2.ID, id, transferPhaseDone, &AgentTransferJobResult{Path: "/var/lib/images/agent-codex/2.16.1", Files: files})
+	wantEnded(id, routing.StorageJobDone, x.wl2.ID)
+
+	// Failed.
+	id = queue(x.wl1.ID)
+	x.pushed = nil
+	report(x.wl1.ID, id, transferPhaseFailed, nil)
+	wantEnded(id, routing.StorageJobFailed, x.wl1.ID)
+
+	// Cancelled.
+	id = queue(x.wl1.ID)
+	x.pushed = nil
+	if err := x.e.svc.CancelStorageJob(x.e.ctx, x.system, id); err != nil {
+		t.Fatal(err)
+	}
+	wantEnded(id, routing.StorageJobCancelled, x.wl1.ID)
+
+	// A copy of another kind pushes no workload document.
+	x.copies().installCaps(x.wl1.ID, InstallCaps{ModelsDir: true, BinariesDir: true, MaxConcurrentTransfers: 2})
+	x.pkg("spk_model", routing.StoragePackageReady, fileOf("a.gguf", 10))
+	x.imageCopyJobOfKind(t, "sjb_model", x.wl1.ID)
+	report(x.wl1.ID, "sjb_model", transferPhaseFailed, nil)
+	if job, _ := x.e.routes.StorageJob(x.e.ctx, "sjb_model"); job.State != routing.StorageJobFailed {
+		t.Fatalf("model copy = %s", job.State)
+	}
+	if len(x.pushed) != 0 {
+		t.Fatalf("model copy pushes = %v", x.pushed)
+	}
+}
+
+// imageCopyJobOfKind stores a running model copy onto target.
+func (x *rolloutFixture) imageCopyJobOfKind(t *testing.T, id, target string) {
+	t.Helper()
+	now := x.e.now
+	if err := x.e.routes.CreateStorageJob(x.e.ctx, routing.StorageJob{
+		ID: id, Kind: routing.StorageJobCopy, State: routing.StorageJobRunning, SourceServerID: x.st.ID, TargetServerID: target,
+		PackageID: "spk_model", PackageSnapshot: `{"kind":"model","name":"n-spk_model","files":[]}`, CreatedAt: now, StartedAt: &now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImageIngestPushesWorkloadDocuments(t *testing.T) {
+	x := newRolloutFixture(t)
+	// wl2's agent does not receive workload images.
+	x.e.svc.agentFeatures = fakeAgentFeatures{
+		x.st.ID:  {AgentFeatureStorageRole, AgentFeatureStorageVersions, AgentFeatureStorageImages},
+		x.wl1.ID: {AgentFeatureWorkloadRole, AgentFeatureWorkloadImages}, x.wl2.ID: {AgentFeatureWorkloadRole},
+	}
+	dto, err := x.e.svc.CreateStorageUpload(x.e.ctx, x.owner, x.st.ID, imageUpload("3.0.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.pushed = nil
+	res := imageResult()
+	res.Image.IndexDigest = imageDigest("9")
+	res.Files[slices.IndexFunc(res.Files, func(f AgentFileSpecDTO) bool { return f.RelPath == blobRelOf("1") })] = imageBlob("9", 100)
+	x.reportDone(dto.JobID, res)
+	if got := x.state(dto.PackageID); got != routing.StoragePackageReady {
+		t.Fatalf("uploaded package = %s", got)
+	}
+	if !slices.Equal(x.pushed, []string{x.wl1.ID}) {
+		t.Fatalf("pushes = %v", x.pushed)
+	}
+	// A refused ingest (the same image again) is no new version.
+	dto, err = x.e.svc.CreateStorageUpload(x.e.ctx, x.owner, x.st.ID, imageUpload("3.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.pushed = nil
+	x.reportDone(dto.JobID, res)
+	if len(x.pushed) != 0 {
+		t.Fatalf("duplicate pushes = %v", x.pushed)
+	}
+}

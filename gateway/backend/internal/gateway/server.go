@@ -328,6 +328,12 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetStorageJobProgressLookup is portal.Service.SetStorageJobProgressLookup,
+	// handed forward by cmd/gateway: New calls it with the Server's storage
+	// progress registry, so the portal reads the live phase and bytes of a
+	// running copy (the Workload images matrix). nil for a Server built
+	// without cmd/gateway.
+	SetStorageJobProgressLookup func(func(jobID string) (portal.StorageJobProgressDTO, bool))
 	// SetAgentInstancesDroppedHook is the same conduit for a definition write
 	// that drops an agent container's live instances:
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
@@ -1601,6 +1607,9 @@ func New(deps ServerDeps) *Server {
 		}, defaultClusterTimings())
 	}
 	s.routes()
+	if deps.SetStorageJobProgressLookup != nil {
+		deps.SetStorageJobProgressLookup(s.storageProgress.Get)
+	}
 	if deps.Portal != nil {
 		s.mcpDirectory = deps.Portal
 		s.mcpSealer = deps.Portal

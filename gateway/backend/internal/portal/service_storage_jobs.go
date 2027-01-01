@@ -284,6 +284,7 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 		}
 		s.transferDocumentChanged(id)
 	}
+	s.imageCopyEnded(job)
 	return pkgErr
 }
 

@@ -1232,6 +1232,9 @@ type Service struct {
 	// SetWorkloadContainerDocumentChangedHook); nil-safe via
 	// workloadDocumentChanged.
 	workloadChanged func(serverID string)
+	// storageJobProgress answers the live progress of a running storage job
+	// (see SetStorageJobProgressLookup); nil answers none.
+	storageJobProgress func(jobID string) (StorageJobProgressDTO, bool)
 	// agentInstancesDropped is the agent-instances-dropped hook (see
 	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
 	agentInstancesDropped func(containerID string, deleted bool)

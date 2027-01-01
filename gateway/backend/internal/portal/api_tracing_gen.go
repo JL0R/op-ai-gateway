@@ -6069,6 +6069,18 @@ func (_d *APIWithTracing) WorkloadImage(ctx context.Context, t1 auth.Token, s1 s
 	return _d.API.WorkloadImage(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) WorkloadImageRollout(ctx context.Context, t1 auth.Token, s1 string, s2 string, i1 ImageRolloutRequest, b1 bool) (ia1 []ImageRolloutTargetDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageRollout")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageRollout(ctx, t1, s1, s2, i1, b1)
+}
+
 func (_d *APIWithTracing) WorkloadImages(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImages")
 	defer span.End()

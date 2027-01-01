@@ -6,10 +6,15 @@ package portal
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"maps"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
+	"time"
 )
 
 // AgentFeatureWorkloadImages is the feature an agent declares (since agent
@@ -260,4 +265,746 @@ func (s *Service) addWorkloadImageKeys(ctx context.Context, serverID string, def
 		doc.ImageNames = names
 	}
 	return nil
+}
+
+// --- rollout ----------------------------------------------------------------
+
+// imageRolloutPrincipal is who the gateway's automatic image steps act as
+// (pre-copy, switch copies, self-heal): system scope, recorded as the
+// initiator of their jobs (spec §5.11). It is never taken from a request.
+var imageRolloutPrincipal = auth.Token{UserID: "system:image-rollout", Scopes: []string{"system"}}
+
+// Reasons of an image copy (the snapshot's Reason): why it was queued.
+const (
+	ImageCopyReasonRollout  = "rollout"
+	ImageCopyReasonSwitch   = "switch"
+	ImageCopyReasonPreCopy  = "pre_copy"
+	ImageCopyReasonSelfHeal = "self_heal"
+)
+
+// Codes a workload server would refuse an image copy with (imageCopyVerdict)
+// beside the copy.* codes it shares with the storage catalog copy.
+const (
+	ImageReasonServerOffline = "image.server_offline"
+	ImageReasonNoPlatform    = "image.no_platform"
+	ImageReasonNotAllowed    = "image.not_allowed"
+	ImageReasonNoSource      = "image.no_source"
+	ImageReasonNoSpace       = "install.no_space"
+)
+
+// storageDirWorkloadImages is the disk-telemetry directory kind of a
+// workload server's image root.
+const storageDirWorkloadImages = "workload_images"
+
+// imageSpaceFactor is how many times a platform's bytes the image root must
+// have free: the staged blobs plus Docker's unpacked estimate (spec §5.6).
+const imageSpaceFactor = 3
+
+// maxImageRolloutTargets bounds the servers of one rollout.
+const maxImageRolloutTargets = 32
+
+// ErrWorkloadImageRolloutInvalid is a rollout request that fails validation;
+// the wrapped message names the field.
+var ErrWorkloadImageRolloutInvalid = errors.New("workload_image.rollout_invalid")
+
+// ImageRolloutRequest names the workload servers of a rollout (1 to 32).
+type ImageRolloutRequest struct {
+	ServerIDs []string `json:"server_ids"`
+}
+
+// ImageRolloutTargetDTO is one server of a rollout: the image platform it
+// would receive (empty when its host platform is unknown), that platform's
+// bytes, and whether it can take the copy. Reason is the refusal code when
+// it cannot, Remedy what an operator does about it (the exact allowlist
+// entry). JobID is the queued copy of a confirmed rollout.
+type ImageRolloutTargetDTO struct {
+	ServerID   string `json:"server_id"`
+	ServerName string `json:"server_name"`
+	Platform   string `json:"platform"`
+	Bytes      int64  `json:"bytes"`
+	Eligible   bool   `json:"eligible"`
+	Reason     string `json:"reason,omitempty"`
+	Remedy     string `json:"remedy,omitempty"`
+	JobID      string `json:"job_id,omitempty"`
+}
+
+// imageHostPlatform is the image platform of a host package platform
+// (InstallCaps.Platform), "" for a host no image platform runs on.
+func imageHostPlatform(p string) string {
+	switch p {
+	case "linux-x86_64":
+		return "linux/amd64"
+	case "linux-aarch64":
+		return "linux/arm64"
+	}
+	return ""
+}
+
+// imageSource is a ready image package a copy can pull from, with its
+// storage server.
+type imageSource struct {
+	srv routing.AIServer
+	pkg routing.StoragePackage
+}
+
+// imagePlanInput is what every verdict on one image version shares: the
+// version's metadata (metaOK false when no copy of it is catalogued), its
+// ready sources the principal may read, sorted by server id, and the system
+// settings the agent presence is judged with.
+type imagePlanInput struct {
+	name, digest string
+	meta         routing.StorageImageMeta
+	metaOK       bool
+	sources      []imageSource
+	values       map[string]string
+	settingsOK   bool
+}
+
+// imagePlanInput collects the input of the verdicts on version digest of
+// name, for principal (authorizeStorageCatalog picks the storage servers the
+// sources may come from).
+func (s *Service) imagePlanInput(ctx context.Context, principal auth.Token, name, digest string) (imagePlanInput, error) {
+	in := imagePlanInput{name: name, digest: digest}
+	in.values, in.settingsOK = s.systemSettingsSnapshot(ctx)
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return imagePlanInput{}, err
+	}
+	slices.SortFunc(servers, func(a, b routing.AIServer) int { return strings.Compare(a.ID, b.ID) })
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleStorage) {
+			continue
+		}
+		if _, _, err := s.authorizeStorageCatalog(ctx, principal, srv.ID); errors.Is(err, ErrServerNotFound) {
+			continue
+		} else if err != nil {
+			return imagePlanInput{}, err
+		}
+		pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
+		if err != nil {
+			return imagePlanInput{}, err
+		}
+		slices.SortFunc(pkgs, func(a, b routing.StoragePackage) int { return strings.Compare(a.ID, b.ID) })
+		for _, p := range pkgs {
+			if p.Kind != routing.StorageKindImage || p.Name != name || !slices.Contains(workloadImageCatalogStates, p.State) {
+				continue
+			}
+			meta, ok := routing.ParseStorageImageMeta(p.ImageJSON)
+			if !ok || meta.IndexDigest != digest {
+				continue
+			}
+			if p.State == routing.StoragePackageReady {
+				if len(in.sources) == 0 {
+					// A ready copy speaks for the version.
+					in.meta, in.metaOK = meta, true
+				}
+				in.sources = append(in.sources, imageSource{srv: srv, pkg: p})
+			} else if !in.metaOK {
+				in.meta, in.metaOK = meta, true
+			}
+		}
+	}
+	return in, nil
+}
+
+// imageCopyPlan is a verdict on one server: the refusal code (and remedy),
+// else the source to copy from. hostPlatform is the server's image platform
+// and platform its row of the metadata (offered false when the image lacks
+// it or the host platform is unknown).
+type imageCopyPlan struct {
+	code, remedy string
+	hostPlatform string
+	platform     routing.StorageImagePlatform
+	offered      bool
+	src          imageSource
+}
+
+// planImageCopy judges a copy of in's version onto dst, whose current state
+// of the version is st; the first refusal that applies wins:
+//  1. the agent is not online (or its features are unknown):
+//     image.server_offline;
+//  2. it does not declare workload_images: copy.agent_too_old;
+//  3. it has no image root: copy.kind_not_configured;
+//  4. the image does not offer its host platform: image.no_platform;
+//  5. its allowlist verdict for the name is false: image.not_allowed, with
+//     the allowlist entry to add (an unknown verdict refuses nothing);
+//  6. the known free space of its image root is below imageSpaceFactor times
+//     the platform's bytes: install.no_space;
+//  7. no ready source has a network path to it: image.no_source;
+//  8. the version is ready there: copy.already_present; a copy is active:
+//     copy.already_running.
+//
+// Without metadata (the version is not catalogued) steps 4 to 6 cannot be
+// judged and are skipped. An error is a store failure, never a verdict.
+func (s *Service) planImageCopy(ctx context.Context, in imagePlanInput, dst routing.AIServer, st WorkloadImageServerState) (imageCopyPlan, error) {
+	var plan imageCopyPlan
+	refuse := func(code string) (imageCopyPlan, error) {
+		plan.code = code
+		return plan, nil
+	}
+	view := s.copyTargetView(ctx, dst)
+	plan.hostPlatform = imageHostPlatform(view.caps.Platform)
+	if i := slices.IndexFunc(in.meta.Platforms, func(p routing.StorageImagePlatform) bool { return p.Platform == plan.hostPlatform }); in.metaOK && plan.hostPlatform != "" && i >= 0 {
+		plan.platform, plan.offered = in.meta.Platforms[i], true
+	}
+	online, known, _ := s.workloadAgentState(ctx, dst, in.values, in.settingsOK)
+	switch {
+	case !online || !known:
+		return refuse(ImageReasonServerOffline)
+	case !s.agentHas(dst.ID, AgentFeatureWorkloadImages):
+		return refuse(CopyReasonAgentTooOld)
+	case !view.caps.ImagesDir:
+		return refuse(CopyReasonKindNotConfigured)
+	case in.metaOK && !plan.offered:
+		return refuse(ImageReasonNoPlatform)
+	}
+	if caps := s.workloadCapsOf(dst.ID); caps != nil && caps.Images != nil {
+		if allowed, ok := caps.Images.Verdicts[in.name]; ok && !allowed {
+			plan.remedy = "add " + routing.ImageRegistryHost + "/" + in.name + " to workload_docker_allowed_images"
+			return refuse(ImageReasonNotAllowed)
+		}
+	}
+	if plan.offered {
+		free, known, err := s.newestDiskFree(ctx, dst.ID, storageDirWorkloadImages)
+		if err != nil {
+			return imageCopyPlan{}, err
+		}
+		if known && free < imageSpaceFactor*uint64(max(plan.platform.Bytes, 0)) {
+			return refuse(ImageReasonNoSpace)
+		}
+	}
+	src, ok, err := s.imageCopySource(ctx, in.sources, dst)
+	if err != nil {
+		return imageCopyPlan{}, err
+	}
+	if !ok {
+		return refuse(ImageReasonNoSource)
+	}
+	plan.src = src
+	switch {
+	case st.State == WorkloadImageStateReady:
+		return refuse(CopyReasonAlreadyPresent)
+	case imageStateActive(st.State):
+		return refuse(CopyReasonAlreadyRunning)
+	}
+	return plan, nil
+}
+
+// imageCopySource is the first of sources (sorted by server id) with a
+// network path to dst; a storage server is never its own source.
+func (s *Service) imageCopySource(ctx context.Context, sources []imageSource, dst routing.AIServer) (imageSource, bool, error) {
+	for _, src := range sources {
+		if src.srv.ID == dst.ID {
+			continue
+		}
+		_, err := s.copyNetworkPath(ctx, src.srv, dst)
+		if errors.Is(err, errCopyNoNetworkPath) {
+			continue
+		}
+		if err != nil {
+			return imageSource{}, false, err
+		}
+		return src, true, nil
+	}
+	return imageSource{}, false, nil
+}
+
+// imageCopyVerdict is the refusal code (and remedy) a copy of the version
+// indexDigest of name onto dst would meet, "" when it would be queued, as
+// the gateway's automatic steps see it (imageRolloutPrincipal: every storage
+// server may be the source). An error is a store failure, never a verdict.
+func (s *Service) imageCopyVerdict(ctx context.Context, name, indexDigest string, dst routing.AIServer) (code, remedy string, err error) {
+	in, err := s.imagePlanInput(ctx, imageRolloutPrincipal, name, indexDigest)
+	if err != nil {
+		return "", "", err
+	}
+	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{dst})
+	if err != nil {
+		return "", "", err
+	}
+	plan, err := s.planImageCopy(ctx, in, dst, states[imageServerKey{IndexDigest: indexDigest, ServerID: dst.ID}])
+	if err != nil {
+		return "", "", err
+	}
+	return plan.code, plan.remedy, nil
+}
+
+// queueImageCopy queues a copy of the version indexDigest of name onto the
+// workload server serverID for principal (initiated_by), for reason (an
+// ImageCopyReason*). The target needs the workload right
+// (authorizeWorkloadServer, else server.not_found) and the verdict
+// (planImageCopy) must admit it, else its code is returned and nothing is
+// queued. The job is released at once and the target's workload document
+// pushed, so the copy is held before its import ends.
+func (s *Service) queueImageCopy(ctx context.Context, principal auth.Token, name, indexDigest, serverID, reason string) (jobID, code string, err error) {
+	dst, err := s.authorizeWorkloadServer(ctx, principal, serverID)
+	if errors.Is(err, ErrServerNotFound) {
+		return "", copyResultServerNotFound, nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	in, err := s.imagePlanInput(ctx, principal, name, indexDigest)
+	if err != nil {
+		return "", "", err
+	}
+	states, err := s.imageServerStatesFor(ctx, []routing.AIServer{dst})
+	if err != nil {
+		return "", "", err
+	}
+	plan, err := s.planImageCopy(ctx, in, dst, states[imageServerKey{IndexDigest: indexDigest, ServerID: dst.ID}])
+	if err != nil || plan.code != "" {
+		return "", plan.code, err
+	}
+	job, code, err := s.insertImageCopy(ctx, principal, plan, dst, reason)
+	if err != nil || code != "" {
+		return "", code, err
+	}
+	s.startImageCopies(ctx, []routing.StorageJob{job})
+	return job.ID, "", nil
+}
+
+// insertImageCopy writes the queued copy plan admits (insertCopyJob). A
+// package that changed or is busy since the verdict is its code, as for a
+// storage catalog copy.
+func (s *Service) insertImageCopy(ctx context.Context, principal auth.Token, plan imageCopyPlan, dst routing.AIServer, reason string) (routing.StorageJob, string, error) {
+	job, code, err := s.insertCopyJob(ctx, principal, plan.src.srv, dst, routing.StorageInstallTargetNative, plan.src.pkg,
+		copyLinks{imagePlatform: plan.platform.Platform, reason: reason})
+	switch {
+	case errors.Is(err, ErrStoragePackageNotReady), errors.Is(err, ErrStoragePackageBusy):
+		return routing.StorageJob{}, err.Error(), nil
+	case err != nil:
+		return routing.StorageJob{}, "", err
+	}
+	if code == "" {
+		slog.Info("workload image: copy queued", "image", plan.src.pkg.Name, "version", plan.src.pkg.Version,
+			"server_id", dst.ID, "job_id", job.ID, "reason", reason)
+	}
+	return job, code, nil
+}
+
+// startImageCopies runs what follows queued image copies: the storage policy
+// pass, the release of each source's and target's queued jobs, and a push of
+// every target's workload document (its held images now name the copy).
+func (s *Service) startImageCopies(ctx context.Context, created []routing.StorageJob) {
+	if len(created) == 0 {
+		return
+	}
+	s.reconcileStoragePoliciesForCopy(ctx)
+	bySource := map[string][]routing.StorageJob{}
+	for _, j := range created {
+		bySource[j.SourceServerID] = append(bySource[j.SourceServerID], j)
+	}
+	for _, src := range slices.Sorted(maps.Keys(bySource)) {
+		s.releaseCopyJobs(context.WithoutCancel(ctx), src, bySource[src])
+	}
+	for _, j := range created {
+		s.workloadDocumentChanged(j.TargetServerID)
+	}
+}
+
+// imageCopySnapshot gives the snapshot of a copy of the image package pkg
+// the platform variant it delivers: the platform's row of the metadata as
+// Image, its layer count, and the platform as the package platform (the
+// agent requires them equal). It returns the job's byte total: the
+// platform's bytes plus oci-layout, index.json and the index blob. Metadata
+// that does not parse, lacks the platform, or a layout without those files
+// is ErrStoragePackageNotReady.
+func imageCopySnapshot(snap *StorageJobSnapshot, pkg routing.StoragePackage, platform string) (int64, error) {
+	meta, ok := routing.ParseStorageImageMeta(pkg.ImageJSON)
+	if !ok || pkg.Kind != routing.StorageKindImage {
+		return 0, ErrStoragePackageNotReady
+	}
+	i := slices.IndexFunc(meta.Platforms, func(p routing.StorageImagePlatform) bool { return p.Platform == platform })
+	if i < 0 {
+		return 0, ErrStoragePackageNotReady
+	}
+	p := meta.Platforms[i]
+	snap.Image = &AgentImageCopyDTO{
+		IndexDigest: meta.IndexDigest, Platform: p.Platform, ManifestDigest: p.ManifestDigest, ConfigDigest: p.ConfigDigest, Bytes: p.Bytes,
+	}
+	snap.ImageLayers = p.Layers
+	snap.Platform = p.Platform
+	head := map[string]bool{storageImageLayoutFile: false, storageImageIndexFile: false, imageBlobRel(meta.IndexDigest): false}
+	total := p.Bytes
+	for _, f := range snap.Files {
+		if seen, ok := head[f.RelPath]; ok && !seen {
+			head[f.RelPath] = true
+			total += f.Size
+		}
+	}
+	for _, seen := range head {
+		if !seen {
+			return 0, ErrStoragePackageNotReady
+		}
+	}
+	return total, nil
+}
+
+// imageBlobRel is the layout rel_path of the blob with digest
+// sha256:<hex>.
+func imageBlobRel(digest string) string {
+	return storageImageBlobsDir + strings.TrimPrefix(digest, "sha256:")
+}
+
+// activeImageCopy reports whether a queued or running copy onto dstID sends
+// the same image version as the image package pkg, from any source.
+func activeImageCopy(active []routing.StorageJob, pkg routing.StoragePackage, dstID string) bool {
+	meta, ok := routing.ParseStorageImageMeta(pkg.ImageJSON)
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(active, func(j routing.StorageJob) bool {
+		if j.Kind != routing.StorageJobCopy || j.TargetServerID != dstID {
+			return false
+		}
+		name, digest, ok := imageCopyVersion(j)
+		return ok && name == pkg.Name && digest == meta.IndexDigest
+	})
+}
+
+// imageCopyEnded pushes the target's workload document when job, a copy
+// that just ended (done, failed or cancelled), sent an image: its held
+// images follow at once, not at the agent's next poll.
+func (s *Service) imageCopyEnded(job routing.StorageJob) {
+	if job.Kind != routing.StorageJobCopy {
+		return
+	}
+	if _, _, ok := imageCopyVersion(job); ok {
+		s.workloadDocumentChanged(job.TargetServerID)
+	}
+}
+
+// imageCatalogChanged pushes the workload document of every server whose
+// agent declares workload_images: a new catalog version changes their
+// image_names and held images.
+func (s *Service) imageCatalogChanged(ctx context.Context) {
+	if s.workloadChanged == nil {
+		return
+	}
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		slog.Warn("workload images: listing servers for the document push failed", "err", err)
+		return
+	}
+	for _, srv := range servers {
+		if s.agentHas(srv.ID, AgentFeatureWorkloadImages) {
+			s.workloadDocumentChanged(srv.ID)
+		}
+	}
+}
+
+// normalizeImageRolloutTargets validates and deduplicates the requested
+// servers, keeping the request order.
+func normalizeImageRolloutTargets(req ImageRolloutRequest) ([]string, error) {
+	invalid := func(msg string) error { return fmt.Errorf("%w: %s", ErrWorkloadImageRolloutInvalid, msg) }
+	if len(req.ServerIDs) > maxImageRolloutTargets {
+		return nil, invalid(fmt.Sprintf("a rollout has 1 to %d servers", maxImageRolloutTargets))
+	}
+	out := make([]string, 0, len(req.ServerIDs))
+	for _, id := range req.ServerIDs {
+		id = strings.TrimSpace(id)
+		if !routing.ValidStorageSegment(id) {
+			return nil, invalid("a server id must be a safe segment of at most 128 characters")
+		}
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, invalid(fmt.Sprintf("a rollout has 1 to %d servers", maxImageRolloutTargets))
+	}
+	return out, nil
+}
+
+// WorkloadImageRollout previews (confirm false) or queues (confirm true) the
+// copies of version of the image name onto the requested workload servers
+// (spec §5.6, §5.10). The version must be one the caller sees in the catalog
+// (else ErrWorkloadImageNotFound); each source is the first ready package of
+// the version, by server id, on a storage server the caller may read with a
+// network path to the target. Each target needs the workload right
+// (authorizeWorkloadServer, never the AI right: a workload-only server has
+// no ai role), else its row is server.not_found. Every other row carries the
+// verdict (planImageCopy); with confirm an eligible row gets its queued job,
+// reason rollout, initiated by the caller.
+func (s *Service) WorkloadImageRollout(ctx context.Context, principal auth.Token, name, version string, req ImageRolloutRequest, confirm bool) ([]ImageRolloutTargetDTO, error) {
+	if err := s.requireWorkloadImageModules(ctx); err != nil {
+		return nil, err
+	}
+	ids, err := normalizeImageRolloutTargets(req)
+	if err != nil {
+		return nil, err
+	}
+	if !routing.ValidImageName(name) || !routing.ValidStorageSegment(version) {
+		return nil, ErrWorkloadImageNotFound
+	}
+	cat, err := s.loadWorkloadImageCatalog(ctx, principal, name)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(cat.images[name], func(v *workloadImageVersion) bool {
+		return v.hasMeta && slices.ContainsFunc(v.copies, func(p routing.StoragePackage) bool { return p.Version == version })
+	})
+	if i < 0 {
+		return nil, ErrWorkloadImageNotFound
+	}
+	digest := cat.images[name][i].meta.IndexDigest
+	in, err := s.imagePlanInput(ctx, principal, name, digest)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]ImageRolloutTargetDTO, len(ids))
+	var targets []routing.AIServer
+	dsts := make([]*routing.AIServer, len(ids))
+	for k, id := range ids {
+		rows[k].ServerID = id
+		dst, err := s.authorizeWorkloadServer(ctx, principal, id)
+		if errors.Is(err, ErrServerNotFound) {
+			rows[k].Reason = copyResultServerNotFound
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		dsts[k] = &dst
+		targets = append(targets, dst)
+	}
+	states, err := s.imageServerStatesFor(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	var created []routing.StorageJob
+	for k, dst := range dsts {
+		if dst == nil {
+			continue
+		}
+		plan, err := s.planImageCopy(ctx, in, *dst, states[imageServerKey{IndexDigest: digest, ServerID: dst.ID}])
+		if err != nil {
+			return nil, err
+		}
+		row := &rows[k]
+		row.ServerName, row.Platform, row.Bytes = dst.Name, plan.hostPlatform, plan.platform.Bytes
+		row.Reason, row.Remedy, row.Eligible = plan.code, plan.remedy, plan.code == ""
+		if !confirm || !row.Eligible {
+			continue
+		}
+		job, code, err := s.insertImageCopy(ctx, principal, plan, *dst, ImageCopyReasonRollout)
+		switch {
+		case err != nil:
+			// This target only: the ones queued before it keep their jobs.
+			slog.Warn("workload image rollout: queueing a copy failed", "server_id", dst.ID, "err", err)
+			row.Eligible, row.Reason = false, CopyResultFailed
+		case code != "":
+			row.Eligible, row.Reason = false, code
+		default:
+			row.JobID = job.ID
+			created = append(created, job)
+		}
+	}
+	s.startImageCopies(ctx, created)
+	return rows, nil
+}
+
+// --- per-server states --------------------------------------------------------
+
+// States of an image version on a workload server (WorkloadImageServerState).
+const (
+	WorkloadImageStateQueued    = "queued"
+	WorkloadImageStateCopying   = "copying"
+	WorkloadImageStateVerifying = "verifying"
+	WorkloadImageStateImporting = "importing"
+	WorkloadImageStatePreparing = "preparing"
+	WorkloadImageStateReady     = "ready"
+	WorkloadImageStateFailed    = "failed"
+)
+
+// imageServerKey keys the state of an image version (its index digest) on a
+// server.
+type imageServerKey struct{ IndexDigest, ServerID string }
+
+// WorkloadImageServerState is the state of an image version on a workload
+// server: one of the WorkloadImageState* constants, the failure code, the
+// copy job it comes from, the bytes moved and to move, and since when it
+// holds (the job's creation, start or end).
+type WorkloadImageServerState struct {
+	State, Code, JobID    string
+	BytesDone, BytesTotal int64
+	Since                 time.Time
+}
+
+// WorkloadImageServerDTO is one cell of an image's matrix: a version's state
+// on one workload server.
+type WorkloadImageServerDTO struct {
+	ServerID   string    `json:"server_id"`
+	ServerName string    `json:"server_name"`
+	State      string    `json:"state"`
+	Code       string    `json:"code"`
+	JobID      string    `json:"job_id"`
+	BytesDone  int64     `json:"bytes_done"`
+	BytesTotal int64     `json:"bytes_total"`
+	Since      time.Time `json:"since"`
+}
+
+// SetStorageJobProgressLookup sets (or replaces) how the live progress of a
+// running storage job is read (the gateway's progress registry); nil reads
+// none. A setter for the same construction-order reason as
+// SetTransferDocumentChangedHook.
+func (s *Service) SetStorageJobProgressLookup(fn func(jobID string) (StorageJobProgressDTO, bool)) {
+	s.storageJobProgress = fn
+}
+
+// imageStateActive reports whether state is a copy on its way.
+func imageStateActive(state string) bool {
+	switch state {
+	case WorkloadImageStateQueued, WorkloadImageStateCopying, WorkloadImageStateVerifying,
+		WorkloadImageStateImporting, WorkloadImageStatePreparing:
+		return true
+	}
+	return false
+}
+
+// imageServerStates is the state of every image version on every workload
+// server that has one (imageServerStatesFor).
+func (s *Service) imageServerStates(ctx context.Context) (map[imageServerKey]WorkloadImageServerState, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	servers = slices.DeleteFunc(servers, func(srv routing.AIServer) bool { return !srv.HasRole(routing.ServerRoleWorkload) })
+	return s.imageServerStatesFor(ctx, servers)
+}
+
+// imageServerStatesFor is the state of every image version on servers that
+// has one, from the newest image copy job per (version, server) that was
+// not cancelled (a cancelled copy leaves what was there):
+//   - queued is queued;
+//   - running follows the phase the agent last reported: transferring is
+//     copying, verifying and installing (the verified files committed) are
+//     verifying, importing and preparing are themselves, queued is queued,
+//     and no known phase is copying;
+//   - failed is failed with the job's code;
+//   - done is ready while the agent reports the image present, failed with
+//     the agent's code while it reports it failed, and no state otherwise.
+func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AIServer) (map[imageServerKey]WorkloadImageServerState, error) {
+	out := map[imageServerKey]WorkloadImageServerState{}
+	for _, srv := range servers {
+		jobs, err := s.routes.StorageJobsByTargetKind(ctx, srv.ID, routing.StorageJobCopy, false, 0)
+		if err != nil {
+			return nil, err
+		}
+		reported := map[string]WorkloadImageEntry{}
+		if caps := s.workloadCapsOf(srv.ID); caps != nil && caps.Images != nil {
+			for _, e := range caps.Images.Entries {
+				if _, digest, ok := routing.ParseImageReference(e.Image); ok {
+					reported[digest] = e
+				}
+			}
+		}
+		seen := map[string]bool{}
+		for _, j := range jobs { // newest first
+			if j.State == routing.StorageJobCancelled {
+				continue
+			}
+			_, digest, ok := imageCopyVersion(j)
+			if !ok || seen[digest] {
+				continue
+			}
+			seen[digest] = true
+			entry, hasEntry := reported[digest]
+			if st, ok := s.imageJobState(j, entry, hasEntry); ok {
+				out[imageServerKey{IndexDigest: digest, ServerID: srv.ID}] = st
+			}
+		}
+	}
+	return out, nil
+}
+
+// imageJobState maps one image copy job (and the agent's entry for its
+// version, when it reports one) to a state (imageServerStatesFor); ok is
+// false for none.
+func (s *Service) imageJobState(j routing.StorageJob, entry WorkloadImageEntry, hasEntry bool) (WorkloadImageServerState, bool) {
+	st := WorkloadImageServerState{JobID: j.ID, BytesTotal: j.BytesTotal, Since: j.CreatedAt}
+	if j.FinishedAt != nil {
+		st.Since = *j.FinishedAt
+	}
+	switch j.State {
+	case routing.StorageJobQueued:
+		st.State = WorkloadImageStateQueued
+	case routing.StorageJobRunning:
+		if j.StartedAt != nil {
+			st.Since = *j.StartedAt
+		}
+		phase := s.copyPhaseOf(j.ID, &st)
+		st.State = imageStateOfPhase(phase)
+	case routing.StorageJobFailed:
+		st.State, st.Code = WorkloadImageStateFailed, j.ErrorCode
+	case routing.StorageJobDone:
+		switch {
+		case hasEntry && entry.State == "present":
+			st.State, st.BytesDone = WorkloadImageStateReady, j.BytesTotal
+		case hasEntry && entry.State == "failed":
+			st.State, st.Code = WorkloadImageStateFailed, entry.Code
+		default:
+			return WorkloadImageServerState{}, false
+		}
+	default:
+		return WorkloadImageServerState{}, false
+	}
+	return st, true
+}
+
+// copyPhaseOf is the phase the target last reported for the running copy
+// jobID, from the live progress (which also sets st's bytes) or else the
+// phase the portal noted; "" when neither knows one.
+func (s *Service) copyPhaseOf(jobID string, st *WorkloadImageServerState) string {
+	if s.storageJobProgress != nil {
+		if p, ok := s.storageJobProgress(jobID); ok {
+			st.BytesDone = p.BytesDone
+			if p.BytesTotal > 0 {
+				st.BytesTotal = p.BytesTotal
+			}
+			return p.Phase
+		}
+	}
+	s.storage.mu.Lock()
+	defer s.storage.mu.Unlock()
+	return s.storage.copyPhase[jobID]
+}
+
+// imageStateOfPhase maps a running image copy's reported phase to its state.
+func imageStateOfPhase(phase string) string {
+	switch phase {
+	case "queued":
+		return WorkloadImageStateQueued
+	case "verifying", "installing":
+		return WorkloadImageStateVerifying
+	case transferPhaseImporting:
+		return WorkloadImageStateImporting
+	case transferPhasePreparing:
+		return WorkloadImageStatePreparing
+	}
+	return WorkloadImageStateCopying
+}
+
+// imageMatrix is the matrix row of the version digest: its state on each of
+// servers that has one, sorted by server name, then id.
+func imageMatrix(digest string, servers []routing.AIServer, states map[imageServerKey]WorkloadImageServerState) []WorkloadImageServerDTO {
+	out := []WorkloadImageServerDTO{}
+	if digest == "" {
+		return out
+	}
+	for _, srv := range servers {
+		st, ok := states[imageServerKey{IndexDigest: digest, ServerID: srv.ID}]
+		if !ok {
+			continue
+		}
+		out = append(out, WorkloadImageServerDTO{
+			ServerID: srv.ID, ServerName: srv.Name, State: st.State, Code: st.Code, JobID: st.JobID,
+			BytesDone: st.BytesDone, BytesTotal: st.BytesTotal, Since: st.Since,
+		})
+	}
+	slices.SortFunc(out, func(a, b WorkloadImageServerDTO) int {
+		return cmp.Or(strings.Compare(a.ServerName, b.ServerName), strings.Compare(a.ServerID, b.ServerID))
+	})
+	return out
 }

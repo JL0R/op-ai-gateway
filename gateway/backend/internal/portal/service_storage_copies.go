@@ -89,6 +89,9 @@ var (
 	ErrStorageCopyInvalid = errors.New("storage.copy_invalid")
 	// errCopyNoNetworkPath is a source/target pair without an allowed path.
 	errCopyNoNetworkPath = errors.New("copy: no network path")
+	// errImageCopyNotHere is a storage catalog copy of an image package:
+	// images go to workload servers through WorkloadImageRollout only.
+	errImageCopyNotHere = fmt.Errorf("%w: images are rolled out from the Workload images view", ErrStorageCopyInvalid)
 )
 
 func storageCopyInvalid(format string, args ...any) error {
@@ -391,6 +394,9 @@ func (s *Service) CopyTargets(ctx context.Context, principal auth.Token, storage
 	src, pkg, err := s.copySource(ctx, principal, storageID, packageID)
 	if err != nil {
 		return nil, err
+	}
+	if pkg.Kind == routing.StorageKindImage {
+		return nil, errImageCopyNotHere
 	}
 	list, err := s.ListServers(ctx, principal)
 	if err != nil {
@@ -712,7 +718,9 @@ func copySnapshot(pkg routing.StoragePackage) (StorageJobSnapshot, error) {
 // the package snapshot, the byte total and a fresh sealed secret. The
 // storage policy pass (a hook Task 8 fills) and the release of queued jobs
 // of the source and every target follow. A package an extract works on is
-// ErrStoragePackageBusy for the whole request.
+// ErrStoragePackageBusy for the whole request. A package of kind image is
+// ErrStorageCopyInvalid: images are rolled out from the Workload images view
+// (WorkloadImageRollout), onto workload servers.
 func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, storageID, packageID string, req CreateCopyJobsRequest) ([]CopyJobResultDTO, error) {
 	refs, err := normalizeCopyTargets(req)
 	if err != nil {
@@ -721,6 +729,9 @@ func (s *Service) CreateCopyJobs(ctx context.Context, principal auth.Token, stor
 	src, pkg, err := s.copySource(ctx, principal, storageID, packageID)
 	if err != nil {
 		return nil, err
+	}
+	if pkg.Kind == routing.StorageKindImage {
+		return nil, errImageCopyNotHere
 	}
 	deps, err := s.copyDependencies(ctx, pkg)
 	if err != nil {
@@ -811,12 +822,16 @@ func (s *Service) copyFailure(res *CopyJobResultDTO, code string, err error, fai
 // copyLinks are the dependencies of a copy job: the shared package ids it
 // depends on and the jobs onto the same target that install the missing ones.
 // asDependency marks the job itself as a dependency job (dependencyJobs): its
-// snapshot and agent entry carry as_dependency.
+// snapshot and agent entry carry as_dependency. imagePlatform, set exactly
+// for a copy of an image package (queueImageCopy), is the platform the copy
+// delivers; reason is why the gateway queued it (an ImageCopyReason*).
 type copyLinks struct {
-	ids          []string
-	jobs         []string
-	refs         []AgentDependencyRef
-	asDependency bool
+	ids           []string
+	jobs          []string
+	refs          []AgentDependencyRef
+	asDependency  bool
+	imagePlatform string
+	reason        string
 }
 
 // dependencyRef is the agent-facing reference to a shared package: its key and
@@ -1088,12 +1103,19 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 		return routing.StorageJob{}, "", ErrStoragePackageBusy
 	}
 	blocking, depJobs := activeCopies(active, cur.ID, dst.ID, target)
-	if blocking || (links.asDependency && len(depJobs) > 0) {
+	if blocking || (links.asDependency && len(depJobs) > 0) || (links.imagePlatform != "" && activeImageCopy(active, cur, dst.ID)) {
 		return routing.StorageJob{}, CopyReasonAlreadyRunning, nil
 	}
 	snap, err := copySnapshot(cur)
 	if err != nil {
 		return routing.StorageJob{}, "", err
+	}
+	bytesTotal := cur.SizeBytes
+	if links.imagePlatform != "" {
+		if bytesTotal, err = imageCopySnapshot(&snap, cur, links.imagePlatform); err != nil {
+			return routing.StorageJob{}, "", err
+		}
+		snap.Reason = links.reason
 	}
 	// An explicit copy of a package whose dependency copy onto the same
 	// target is still active waits for it (it then only keeps the package).
@@ -1107,7 +1129,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 	job := routing.StorageJob{
 		ID: "sjb_" + compactRandomHex(16), Kind: routing.StorageJobCopy, State: routing.StorageJobQueued,
 		InitiatedBy: principal.UserID, SourceServerID: src.ID, TargetServerID: dst.ID, PackageID: cur.ID,
-		PackageSnapshot: string(raw), SecretSealed: sealed, BytesTotal: cur.SizeBytes, CreatedAt: s.clock().UTC(),
+		PackageSnapshot: string(raw), SecretSealed: sealed, BytesTotal: bytesTotal, CreatedAt: s.clock().UTC(),
 		InstallTarget: target,
 	}
 	if err := s.routes.CreateStorageJob(ctx, job); err != nil {
@@ -1156,6 +1178,9 @@ func (s *Service) withdrawnFeatureVerdict(dstID string, job routing.StorageJob, 
 		// An older agent would put the package at a path it cannot
 		// represent.
 		return CopyReasonAgentTooOld, "the target agent no longer stores versioned packages"
+	case snap.Image != nil && s.featureWithdrawn(dstID, AgentFeatureWorkloadImages):
+		// An agent without workload_images is never sent an image entry.
+		return CopyReasonAgentTooOld, "the target agent no longer receives workload images"
 	}
 	return "", ""
 }
@@ -1244,8 +1269,9 @@ func (d copyDelivery) grant(job routing.StorageJob) AgentCopyGrantDTO {
 }
 
 // copyEntry is the target's entry: the package spec, entries and unpacked
-// size from the snapshot, the source endpoint, the opened secret and, for a
-// WSL copy only, the target (a native entry omits it).
+// size from the snapshot, the source endpoint, the opened secret, for a WSL
+// copy only the target (a native entry omits it) and, for an image copy only,
+// the platform variant it delivers.
 func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 	spec := packageSpecOf(job, d.snap)
 	spec.Files = copyFiles(d.snap)
@@ -1254,6 +1280,10 @@ func (d copyDelivery) copyEntry(job routing.StorageJob) AgentCopyJobDTO {
 		Source: AgentSourceEndpointDTO{Host: d.path.Host, Port: d.path.Port, TLS: d.path.TLS, ServerName: d.path.ServerName},
 		Secret: d.secret, ExpiresAt: d.expires, Dependencies: slices.Clone(d.snap.DependencyRefs),
 		AsDependency: d.snap.AsDependency,
+	}
+	if img := d.snap.Image; img != nil {
+		cp := *img
+		e.Image = &cp
 	}
 	if t := routing.StorageJobInstallTarget(job.InstallTarget); t != routing.StorageInstallTargetNative {
 		e.Target = t
@@ -1474,7 +1504,8 @@ func (s *Service) targetSection(ctx context.Context, serverID string, now time.T
 // non-empty bounded installed path, and the installed files. A model installs
 // exactly the snapshot's files (size, SHA-256 equal to the snapshot's); a
 // binary installs the files its archive manifest lists (the extracted tree),
-// compared by path and size, and by SHA-256 where the manifest has one.
+// compared by path and size, and by SHA-256 where the manifest has one. An
+// image copy installs a subset of the layout (imageCopyResultMismatch).
 func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
@@ -1489,11 +1520,62 @@ func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) str
 	if res.SnapshotDigest != "" && !validStorageSHA256(res.SnapshotDigest) {
 		return "the target reported an invalid snapshot digest"
 	}
+	if snap.Kind == routing.StorageKindImage {
+		return imageCopyResultMismatch(snap, res.Files)
+	}
 	wanted, msg := copyWantedFiles(snap)
 	if msg != "" {
 		return msg
 	}
 	return copyFilesMismatch(res.Files, wanted)
+}
+
+// imageCopyResultMismatch checks the files of a done image copy ("" when
+// they hold): the target pulls only its platform, so it reports a subset of
+// the snapshot's layout. Every reported file is a snapshot file of equal size
+// and SHA-256, reported once; oci-layout, index.json, the index blob and the
+// platform's manifest and config blobs are among them; and the other blobs
+// are the platform's layers. The layers are known only by their count, and a
+// manifest may list one twice, so like an upload's (imageResultMismatch)
+// they are bounded: at least one when the platform has layers, at most its
+// layer count.
+func imageCopyResultMismatch(snap StorageJobSnapshot, files []AgentFileSpecDTO) string {
+	img := snap.Image
+	if img == nil {
+		return "the job's image is unreadable"
+	}
+	want := make(map[string]StorageSnapshotFile, len(snap.Files))
+	for _, f := range snap.Files {
+		want[f.RelPath] = f
+	}
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		w, ok := want[f.RelPath]
+		if !ok {
+			return "the target reported a file the job does not have"
+		}
+		if _, dup := seen[f.RelPath]; dup {
+			return "the target reported a file twice"
+		}
+		seen[f.RelPath] = struct{}{}
+		if f.Size != w.Size {
+			return "the target reported a different file size"
+		}
+		if f.SHA256 != w.SHA256 {
+			return "the target reported a SHA-256 other than the manifest's"
+		}
+	}
+	head := map[string]struct{}{}
+	for _, rel := range []string{storageImageLayoutFile, storageImageIndexFile, imageBlobRel(img.IndexDigest), imageBlobRel(img.ManifestDigest), imageBlobRel(img.ConfigDigest)} {
+		if _, ok := seen[rel]; !ok {
+			return "the target reported no image layout, index, manifest or config"
+		}
+		head[rel] = struct{}{}
+	}
+	if layers := len(seen) - len(head); layers > snap.ImageLayers || (snap.ImageLayers > 0 && layers == 0) {
+		return "the reported blobs are not the platform's layers"
+	}
+	return ""
 }
 
 // copyWantedFile is the size and SHA-256 a copied file must have.
@@ -1590,6 +1672,7 @@ func (s *Service) recordCopyOutcome(ctx context.Context, job routing.StorageJob,
 	for _, id := range jobServerIDs(job) {
 		s.transferDocumentChanged(id)
 	}
+	s.imageCopyEnded(job)
 	return nil
 }
 
@@ -1631,6 +1714,7 @@ func (s *Service) cancelPackageCopiesLocked(ctx context.Context, packageID strin
 				touched = append(touched, id)
 			}
 		}
+		s.imageCopyEnded(j)
 	}
 	return touched, nil
 }

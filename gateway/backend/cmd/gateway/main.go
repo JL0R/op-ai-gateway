@@ -1262,6 +1262,7 @@ func buildRuntime(cfg config.Config, b depsBackend) (gateway.ServerDeps, func() 
 		SetRuntimeConfigChangedHook:     portalService.SetRuntimeConfigChangedHook,
 		SetTransferDocumentChangedHook:  portalService.SetTransferDocumentChangedHook,
 		SetWorkloadDocumentChangedHook:  portalService.SetWorkloadContainerDocumentChangedHook,
+		SetStorageJobProgressLookup:     portalService.SetStorageJobProgressLookup,
 		SetAgentInstancesDroppedHook:    portalService.SetAgentInstancesDroppedHook,
 		SetWorkloadInstanceGoneHook:     portalService.SetWorkloadInstanceGoneHook,
 		SetFileProjectInviteSender:      portalService.SetFileProjectInviteSender,

@@ -6,7 +6,9 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"strings"
@@ -94,5 +96,107 @@ func TestSystemSettingsWorkloadImagesRetentionInvalid(t *testing.T) {
 	rec := doJSON(t, env.srv, sysadmin, http.MethodPut, "/api/system/settings", `{"workload_images_retention":0}`)
 	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "system.workload_images_retention_invalid" {
 		t.Fatalf("retention 0 = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// rolloutRecordingPortal is the real portal with WorkloadImageRollout's
+// confirmed call recorded and answered with a queued job.
+type rolloutRecordingPortal struct {
+	portal.API
+	name, version string
+	req           portal.ImageRolloutRequest
+	confirmed     bool
+}
+
+func (p *rolloutRecordingPortal) WorkloadImageRollout(ctx context.Context, token auth.Token, name, version string, req portal.ImageRolloutRequest, confirm bool) ([]portal.ImageRolloutTargetDTO, error) {
+	if !confirm {
+		return p.API.WorkloadImageRollout(ctx, token, name, version, req, confirm)
+	}
+	p.name, p.version, p.req, p.confirmed = name, version, req, true
+	return []portal.ImageRolloutTargetDTO{{ServerID: req.ServerIDs[0], ServerName: "wl", Platform: "linux/amd64", Bytes: 10, Eligible: true, JobID: "sjb_rollout"}}, nil
+}
+
+func TestPortalWorkloadImageRollouts(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	meta, err := json.Marshal(routing.StorageImageMeta{
+		IndexDigest: "sha256:" + strings.Repeat("1", 64), IndexSize: 100, Origin: routing.StorageImageOriginUpload,
+		Platforms: []routing.StorageImagePlatform{{Platform: "linux/amd64", ManifestDigest: "sha256:" + strings.Repeat("2", 64), Bytes: 10, Layers: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.Routes.CreateStoragePackage(ctx, routing.StoragePackage{
+		ID: "spk_img1", ServerID: env.storageServer, Kind: routing.StorageKindImage, Name: "agent-codex", Version: "2.16.1",
+		ArchiveFormat: routing.StorageArchiveOCI, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		ImageJSON: string(meta), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/portal/workload-images/agent-codex/versions/2.16.1/rollouts"
+
+	// The preview: the workload server's agent is offline.
+	var preview struct {
+		Data []portal.ImageRolloutTargetDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, path, map[string]any{"server_ids": []string{"srv_wl"}}, http.StatusOK, &preview)
+	if len(preview.Data) != 1 || preview.Data[0].ServerID != "srv_wl" || preview.Data[0].Eligible || preview.Data[0].Reason != portal.ImageReasonServerOffline || preview.Data[0].JobID != "" {
+		t.Fatalf("preview = %+v", preview)
+	}
+
+	// ?confirm=1 reaches the portal as a confirmed rollout and answers the jobs.
+	rec := &rolloutRecordingPortal{API: env.srv.Portal}
+	env.srv.Portal = rec
+	var confirmed struct {
+		Data []portal.ImageRolloutTargetDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, path+"?confirm=1", map[string]any{"server_ids": []string{"srv_wl"}}, http.StatusOK, &confirmed)
+	if !rec.confirmed || rec.name != "agent-codex" || rec.version != "2.16.1" || len(rec.req.ServerIDs) != 1 ||
+		len(confirmed.Data) != 1 || confirmed.Data[0].JobID != "sjb_rollout" {
+		t.Fatalf("confirmed = %+v, recorded %+v", confirmed, rec)
+	}
+
+	for _, c := range []struct {
+		method, path, body string
+		status             int
+		code               string
+	}{
+		{http.MethodPost, "/api/portal/workload-images/agent-codex/versions/9.9.9/rollouts", `{"server_ids":["srv_wl"]}`, http.StatusNotFound, "workload_image.not_found"},
+		{http.MethodPost, "/api/portal/workload-images/unknown/versions/2.16.1/rollouts", `{"server_ids":["srv_wl"]}`, http.StatusNotFound, "workload_image.not_found"},
+		{http.MethodPost, path, `{"server_ids":` + rolloutServerIDs(33) + `}`, http.StatusBadRequest, "workload_image.rollout_invalid"},
+		{http.MethodPost, path, `{"server_ids":[]}`, http.StatusBadRequest, "workload_image.rollout_invalid"},
+		{http.MethodPost, path, `{"server_ids":"srv_wl"}`, http.StatusBadRequest, "request.invalid_json"},
+		{http.MethodGet, path, "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+	} {
+		rec := doJSON(t, env.srv, env.owner, c.method, c.path, c.body)
+		if rec.Code != c.status || errorCode(t, rec) != c.code {
+			t.Fatalf("%s %s %s = %d %s", c.method, c.path, c.body, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// rolloutServerIDs is a JSON array of n distinct server ids.
+func rolloutServerIDs(n int) string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("srv_%02d", i)
+	}
+	raw, _ := json.Marshal(ids)
+	return string(raw)
+}
+
+func TestNewWiresStorageJobProgressLookup(t *testing.T) {
+	var lookup func(string) (portal.StorageJobProgressDTO, bool)
+	srv := New(ServerDeps{SetStorageJobProgressLookup: func(fn func(string) (portal.StorageJobProgressDTO, bool)) { lookup = fn }})
+	if lookup == nil {
+		t.Fatal("New did not hand over the progress lookup")
+	}
+	srv.storageProgress.Set("srv_wl", portal.AgentTransferJobReport{JobID: "sjb_1", Phase: "transferring", BytesDone: 5, BytesTotal: 10}, time.Now())
+	if p, ok := lookup("sjb_1"); !ok || p.Phase != "transferring" || p.BytesDone != 5 || p.BytesTotal != 10 {
+		t.Fatalf("lookup = %+v %v", p, ok)
+	}
+	if _, ok := lookup("sjb_2"); ok {
+		t.Fatal("an unknown job has progress")
 	}
 }

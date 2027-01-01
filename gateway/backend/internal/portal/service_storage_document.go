@@ -625,6 +625,10 @@ type StorageJobSnapshot struct {
 	// it sends, which heldImagesFor reads. Additive; absent on every other
 	// job.
 	Image *AgentImageCopyDTO `json:"image,omitempty"`
+	// ImageLayers is, on a copy of an image package, the layer count of the
+	// platform Image names (the catalog's), which the done report is checked
+	// against (imageCopyResultMismatch). Additive; absent on every other job.
+	ImageLayers int `json:"image_layers,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
