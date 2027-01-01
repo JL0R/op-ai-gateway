@@ -153,7 +153,8 @@ build_guest() {
 # in the manifest and the script goes on, so the agent binaries are still built. Without
 # any rootfs no manifest is written (and an earlier one is removed).
 # The volume may be read by a running gateway, so an update never rewrites a layout in
-# place: each image is packed into $out/.staging/<name> and swapped in by renames, and the
+# place: each image is packed into $out/.staging/<name> and swapped in by renames (the previous
+# layout is kept in $out/.previous/<name> until the next build), and the
 # manifest is replaced last (atomically, by op-image-pack).
 build_images() {
   out="$OUT/images"
@@ -197,14 +198,16 @@ build_images() {
     # Swap the new layout in: two renames on the same filesystem, so the layout is absent
     # only between them. A failed pack (an error entry, nothing staged) drops the earlier
     # layout, because the manifest then reports the error.
-    rm -rf "$out/.staging/.old"
+    # The previous generation stays in $out/.previous/<name> until the next build replaces it,
+    # so an upload still streaming the old layout (the gateway holds it open) finishes.
+    rm -rf "$out/.previous/$name"
     if [ -e "$out/$name" ]; then
-      mv "$out/$name" "$out/.staging/.old"
+      mkdir -p "$out/.previous"
+      mv "$out/$name" "$out/.previous/$name"
     fi
     if [ -d "$out/.staging/$name" ]; then
       mv "$out/.staging/$name" "$out/$name"
     fi
-    rm -rf "$out/.staging/.old"
   done
   if [ -z "$found" ]; then
     rm -f "$out/manifest.json"
