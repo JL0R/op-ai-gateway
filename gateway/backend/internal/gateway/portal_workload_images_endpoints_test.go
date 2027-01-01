@@ -200,3 +200,105 @@ func TestNewWiresStorageJobProgressLookup(t *testing.T) {
 		t.Fatal("an unknown job has progress")
 	}
 }
+
+func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	digest := "sha256:" + strings.Repeat("1", 64)
+	meta, err := json.Marshal(routing.StorageImageMeta{
+		IndexDigest: digest, IndexSize: 100, Origin: routing.StorageImageOriginUpload,
+		Platforms: []routing.StorageImagePlatform{{Platform: "linux/amd64", ManifestDigest: "sha256:" + strings.Repeat("2", 64), Bytes: 10, Layers: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.Routes.CreateStoragePackage(ctx, routing.StoragePackage{
+		ID: "spk_img1", ServerID: env.storageServer, Kind: routing.StorageKindImage, Name: "agent-codex", Version: "2.16.1",
+		ArchiveFormat: routing.StorageArchiveOCI, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		ImageJSON: string(meta), CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.srv.Routes.CreateWorkloadContainer(ctx, routing.WorkloadContainer{
+		ID: "ctr_sw", Slug: "app-sw", Name: "App", ServerID: "srv_wl", Image: endpointContainerImage, MemoryMB: 256,
+		Mode: routing.WorkloadModeManual, WorkloadType: routing.WorkloadTypeGeneric, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var choices struct {
+		Data []portal.WorkloadImageChoiceDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", nil, http.StatusOK, &choices)
+	if len(choices.Data) != 1 || choices.Data[0].Name != "agent-codex" || len(choices.Data[0].Versions) != 1 ||
+		choices.Data[0].Versions[0].Reference != "op-images.invalid/agent-codex@"+digest || !choices.Data[0].Versions[0].Latest {
+		t.Fatalf("choices = %+v", choices)
+	}
+
+	const path = "/api/portal/workload-images/switches"
+	body := map[string]any{"definition_ids": []string{"ctr_sw"}, "name": "agent-codex"}
+	// The preview: the workload server's agent is offline, so the target is
+	// not ready there and the switch would wait.
+	var preview struct {
+		Data []portal.ImageSwitchPreviewDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, path, body, http.StatusOK, &preview)
+	if len(preview.Data) != 1 || preview.Data[0].DefinitionID != "ctr_sw" || preview.Data[0].ReadyOnServer ||
+		preview.Data[0].WaitReason != portal.ImageReasonNotReadyOnServer || preview.Data[0].ToVersion != "2.16.1" {
+		t.Fatalf("preview = %+v", preview)
+	}
+	if open, _ := env.srv.Routes.OpenWorkloadImageSwitches(ctx); len(open) != 0 {
+		t.Fatalf("a preview recorded %+v", open)
+	}
+	// ?confirm=1 records the switch, queued until the image is ready.
+	var applied struct {
+		Data []portal.WorkloadImageSwitchDTO `json:"data"`
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodPost, path+"?confirm=1", body, http.StatusOK, &applied)
+	if len(applied.Data) != 1 || applied.Data[0].State != routing.WorkloadImageSwitchQueued || applied.Data[0].Mode != routing.WorkloadImageSwitchMove {
+		t.Fatalf("applied = %+v", applied)
+	}
+	id := applied.Data[0].ID
+
+	for _, c := range []struct {
+		method, path, body string
+		status             int
+		code               string
+	}{
+		{http.MethodPost, path + "/" + id + "/rollback", "", http.StatusConflict, "workload_image.rollback_not_latest"},
+		{http.MethodPost, path + "/" + id + "/force", "", http.StatusConflict, "workload_image.switch_not_waiting"},
+		{http.MethodPost, path + "/wis_unknown/rollback", "", http.StatusNotFound, "workload_image.switch_not_found"},
+		{http.MethodPost, path + "/wis_unknown/force", "", http.StatusNotFound, "workload_image.switch_not_found"},
+		{http.MethodPost, path, `{"definition_ids":["ctr_missing"],"name":"agent-codex"}`, http.StatusNotFound, "container.not_found"},
+		{http.MethodPost, path, `{"definition_ids":[],"name":"agent-codex"}`, http.StatusBadRequest, "workload_image.switch_invalid"},
+		{http.MethodPost, path, `{"definition_ids":["ctr_sw"],"name":"agent-codex","to_version":"9.9.9"}`, http.StatusNotFound, "workload_image.not_found"},
+		{http.MethodPost, path, `{"definition_ids":"ctr_sw"}`, http.StatusBadRequest, "request.invalid_json"},
+		{http.MethodGet, path, "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{http.MethodGet, path + "/" + id + "/rollback", "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{http.MethodPost, "/api/portal/workload-images/choices", "{}", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+	} {
+		rec := doJSON(t, env.srv, env.owner, c.method, c.path, c.body)
+		if rec.Code != c.status || errorCode(t, rec) != c.code {
+			t.Fatalf("%s %s %s = %d %s", c.method, c.path, c.body, rec.Code, rec.Body.String())
+		}
+	}
+	// A stranger manages no definition: the switch does not exist for them.
+	rec := doJSON(t, env.srv, env.stranger, http.MethodPost, path+"/"+id+"/rollback", "")
+	if rec.Code != http.StatusNotFound || errorCode(t, rec) != "workload_image.switch_not_found" {
+		t.Fatalf("stranger rollback = %d %s", rec.Code, rec.Body.String())
+	}
+	// The choices need the workload module only.
+	if err := env.settings.SetSystemSetting(ctx, "storage_enabled", "false", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", nil, http.StatusOK, &choices)
+	if len(choices.Data) != 0 {
+		t.Fatalf("choices with storage off = %+v", choices)
+	}
+	setWorkloadSwitch(t, env.settings, false)
+	rec = doJSON(t, env.srv, env.owner, http.MethodGet, "/api/portal/workload-images/choices", "")
+	if rec.Code != http.StatusConflict || errorCode(t, rec) != "workload.module_disabled" {
+		t.Fatalf("workload off = %d %s", rec.Code, rec.Body.String())
+	}
+}

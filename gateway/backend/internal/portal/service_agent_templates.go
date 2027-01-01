@@ -128,6 +128,9 @@ type AgentTemplateInput struct {
 	RegistryAuth          *string           `json:"registry_auth"`
 	// Isolation is container or vm (empty: container on create).
 	Isolation string `json:"isolation"`
+	// ImageAutoUpdate (nil) keeps the stored setting on update; on create it
+	// defaults to on when the image is a catalog image, else off.
+	ImageAutoUpdate *bool `json:"image_auto_update"`
 }
 
 // AgentTemplateContainerDTO is the container definition behind a template,
@@ -148,6 +151,11 @@ type AgentTemplateContainerDTO struct {
 	// runs with (vm on a vm-only server, a personal template's included).
 	Isolation          string `json:"isolation"`
 	EffectiveIsolation string `json:"effective_isolation"`
+	// ImageAutoUpdate, ImageUpdate and ImageMove are the definition's, as in
+	// WorkloadContainerDTO.
+	ImageAutoUpdate bool                  `json:"image_auto_update"`
+	ImageUpdate     *WorkloadImageHintDTO `json:"image_update,omitempty"`
+	ImageMove       *WorkloadImageMoveDTO `json:"image_move,omitempty"`
 }
 
 // AgentTemplateDTO is one agent template. State is the gateway-side effective
@@ -210,6 +218,8 @@ func (d AgentTemplateDTO) Input() AgentTemplateInput {
 	if c := d.Container; c != nil {
 		in.ServerID, in.Image, in.MemoryMB, in.CPUMillis, in.StartupTimeoutSeconds = c.ServerID, c.Image, c.MemoryMB, c.CPUMillis, c.StartupTimeoutSeconds
 		in.Isolation = c.Isolation
+		auto := c.ImageAutoUpdate
+		in.ImageAutoUpdate = &auto
 	}
 	return in
 }
@@ -508,9 +518,9 @@ func (s *Service) agentTemplateState(ctx context.Context, c routing.WorkloadCont
 	return state, reason, running, nil
 }
 
-// agentTemplateDTO renders t. With detail the container definition and the
-// resource groups (groupIDs) are included.
-func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail bool, groupIDs []string, values map[string]string, settingsOK bool) (AgentTemplateDTO, error) {
+// agentTemplateDTO renders t. With detail the container definition (with the
+// image hints of hints) and the resource groups (groupIDs) are included.
+func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate, c routing.WorkloadContainer, detail bool, groupIDs []string, values map[string]string, settingsOK bool, hints *imageHintSource) (AgentTemplateDTO, error) {
 	state, reason, running, err := s.agentTemplateState(ctx, c, values, settingsOK)
 	if err != nil {
 		return AgentTemplateDTO{}, err
@@ -545,7 +555,10 @@ func (s *Service) agentTemplateDTO(ctx context.Context, t routing.AgentTemplate,
 		ServerID: c.ServerID, ServerName: server.Name, Image: c.Image, Args: append([]string{}, c.Args...), Env: env,
 		SecretNames: names, RegistryAuthSet: c.RegistryAuth != "", MemoryMB: c.MemoryMB, CPUMillis: c.CPUMillis,
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, Isolation: routing.NormalizeWorkloadIsolation(c.Isolation),
-		EffectiveIsolation: routing.EffectiveWorkloadIsolation(c, server),
+		EffectiveIsolation: routing.EffectiveWorkloadIsolation(c, server), ImageAutoUpdate: c.ImageAutoUpdate,
+	}
+	if dto.Container.ImageUpdate, dto.Container.ImageMove, err = hints.hints(ctx, c); err != nil {
+		return AgentTemplateDTO{}, err
 	}
 	if groupIDs != nil {
 		dto.ResourceGroupIDs = groupIDs
@@ -588,7 +601,7 @@ func (s *Service) reloadAgentTemplateDTO(ctx context.Context, id string) (AgentT
 		return AgentTemplateDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK)
+	return s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK, s.newImageHintSource())
 }
 
 // agentContainerRequest is the container definition of a template: stdio (no
@@ -631,6 +644,16 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err := s.requireAgentSlugFree(ctx, t.Slug); err != nil {
 		return AgentTemplateDTO{}, err
 	}
+	if strings.TrimSpace(in.Image) == "" {
+		// A new template defaults to the latest agent-codex of the catalog.
+		ref, ok, err := s.latestAgentCodexReference(ctx)
+		if err != nil {
+			return AgentTemplateDTO{}, err
+		}
+		if ok {
+			in.Image = ref
+		}
+	}
 	// The container slug is derived from the template id: unique, and never
 	// shown (an agent definition has no container URL).
 	req := agentContainerRequest("agt-"+strings.TrimPrefix(t.ID, "agt_"), t.Name, in, t.IdleTimeoutSeconds)
@@ -650,6 +673,10 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		Args: req.Args, Env: req.Env, MemoryMB: req.MemoryMB, CPUMillis: req.CPUMillis, Mode: req.Mode,
 		IdleTimeoutSeconds: req.IdleTimeoutSeconds, StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed,
 		WorkloadType: routing.WorkloadTypeAgent, Isolation: req.Isolation, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+		ImageAutoUpdate: defaultImageAutoUpdate(routing.WorkloadTypeAgent, req.Image),
+	}
+	if in.ImageAutoUpdate != nil {
+		c.ImageAutoUpdate = *in.ImageAutoUpdate
 	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, map[string]string{}); err != nil {
 		return AgentTemplateDTO{}, err
@@ -665,6 +692,7 @@ func (s *Service) CreateAgentTemplate(ctx context.Context, principal auth.Token,
 		return AgentTemplateDTO{}, agentTemplateCreateErr(err)
 	}
 	s.workloadDocumentChanged(server.ID)
+	s.finishEditorImage(ctx, principal, c, editorImageChange{}, true)
 	return s.reloadAgentTemplateDTO(ctx, t.ID)
 }
 
@@ -736,7 +764,7 @@ func (s *Service) GetAgentTemplate(ctx context.Context, principal auth.Token, id
 		return AgentTemplateDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.agentTemplateDTO(ctx, t, c, false, nil, values, settingsOK)
+	return s.agentTemplateDTO(ctx, t, c, false, nil, values, settingsOK, nil)
 }
 
 // AgentTemplatesForManager lists what the caller manages: the operator
@@ -759,6 +787,7 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 		return nil, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	hints := s.newImageHintSource()
 	out := []AgentTemplateDTO{}
 	for _, t := range templates {
 		c, err := s.routes.WorkloadContainer(ctx, t.ContainerID)
@@ -771,7 +800,7 @@ func (s *Service) AgentTemplatesForManager(ctx context.Context, principal auth.T
 		if !managerListsTemplate(principal, t, c, managed) {
 			continue
 		}
-		dto, err := s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK)
+		dto, err := s.agentTemplateDTO(ctx, t, c, true, groups[t.ID], values, settingsOK, hints)
 		if err != nil {
 			return nil, err
 		}
@@ -831,12 +860,19 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if err != nil {
 		return AgentTemplateDTO{}, err
 	}
+	image, err := s.planEditorImage(ctx, server.ID, c.Image, req.Image)
+	if err != nil {
+		return AgentTemplateDTO{}, err
+	}
 	drop := s.agentDropCheckOf(ctx, c)
 	previousServer := c.ServerID
-	c.Name, c.ServerID, c.Image, c.Args, c.Env = t.Name, server.ID, req.Image, req.Args, req.Env
+	c.Name, c.ServerID, c.Image, c.Args, c.Env = t.Name, server.ID, image.written(), req.Args, req.Env
 	c.MemoryMB, c.CPUMillis, c.IdleTimeoutSeconds = req.MemoryMB, req.CPUMillis, req.IdleTimeoutSeconds
 	c.StartupTimeoutSeconds, c.RegistryAuth, c.UpdatedAt = req.StartupTimeoutSeconds, registry, s.clock().UTC()
 	c.Isolation = req.Isolation
+	if in.ImageAutoUpdate != nil {
+		c.ImageAutoUpdate = *in.ImageAutoUpdate
+	}
 	if err := s.checkWorkloadDocumentBudget(ctx, server.ID, c, nil); err != nil {
 		return AgentTemplateDTO{}, err
 	}
@@ -852,6 +888,7 @@ func (s *Service) UpdateAgentTemplate(ctx context.Context, principal auth.Token,
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
+	s.finishEditorImage(ctx, principal, c, image, previousServer != server.ID && !image.pending)
 	return s.reloadAgentTemplateDTO(ctx, id)
 }
 
@@ -911,6 +948,7 @@ func (s *Service) DeleteAgentTemplate(ctx context.Context, principal auth.Token,
 		}
 		return err
 	}
+	s.cancelOpenImageSwitches(ctx, c.ID)
 	s.dropAgentInstances(c)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil

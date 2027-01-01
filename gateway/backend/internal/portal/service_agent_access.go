@@ -203,7 +203,7 @@ func (s *Service) UsableAgentTemplates(ctx context.Context, principal auth.Token
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
 	out := make([]AgentTemplateDTO, 0, len(usable))
 	for _, t := range usable {
-		dto, err := s.agentTemplateDTO(ctx, t, containers[t.ID], false, nil, values, settingsOK)
+		dto, err := s.agentTemplateDTO(ctx, t, containers[t.ID], false, nil, values, settingsOK, nil)
 		if err != nil {
 			return nil, err
 		}

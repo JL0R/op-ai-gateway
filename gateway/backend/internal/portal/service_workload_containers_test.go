@@ -379,7 +379,7 @@ func TestWorkloadContainerEffectiveStatePrecedence(t *testing.T) {
 				ID: "ctr_1", Slug: "app", Name: "app", ServerID: id, Image: testContainerImage, MemoryMB: 64, Mode: routing.WorkloadModePinned,
 				IdleTimeoutSeconds: 1, StartupTimeoutSeconds: 1, CreatedAt: now, UpdatedAt: now,
 			}
-			dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false)
+			dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false, nil)
 			if err != nil || dto.State != tt.wantState || dto.Reason != tt.wantReason {
 				t.Fatalf("state = %q/%q err=%v, want %q/%q", dto.State, dto.Reason, err, tt.wantState, tt.wantReason)
 			}
@@ -417,12 +417,12 @@ func TestWorkloadContainerDTOMergesAgentStatus(t *testing.T) {
 		Docker:     &WorkloadKindCaps{Allowed: true, Available: true},
 		Containers: []WorkloadContainerStatus{{ID: "ctr_1", State: "running", Restarts: 2}},
 	})
-	dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false)
+	dto, err := svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false, nil)
 	if err != nil || dto.State != "running" || dto.Restarts != 2 {
 		t.Fatalf("dto = %q restarts=%d err=%v", dto.State, dto.Restarts, err)
 	}
 	svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}})
-	if dto, err = svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false); err != nil || dto.State != "unknown" {
+	if dto, err = svc.workloadContainerDTO(ctx, token("usr_s", "system", "admin"), c, nil, false, nil); err != nil || dto.State != "unknown" {
 		t.Fatalf("unreported = %q err=%v", dto.State, err)
 	}
 }
@@ -467,7 +467,7 @@ func TestWorkloadContainerDTOSyncAndLeaseHolder(t *testing.T) {
 	report := func(principal auth.Token, st WorkloadContainerStatus) WorkloadContainerDTO {
 		t.Helper()
 		svc.NoteWorkloadCaps("srv", &WorkloadCaps{Docker: &WorkloadKindCaps{Allowed: true, Available: true}, Containers: []WorkloadContainerStatus{st}})
-		dto, err := svc.workloadContainerDTO(ctx, principal, c, nil, false)
+		dto, err := svc.workloadContainerDTO(ctx, principal, c, nil, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -937,7 +937,7 @@ func TestWorkloadContainerDTOInstancedDefinition(t *testing.T) {
 		})
 	}
 	dtoOf := func(c routing.WorkloadContainer) WorkloadContainerDTO {
-		dto, err := svc.workloadContainerDTO(ctx, admin, c, nil, false)
+		dto, err := svc.workloadContainerDTO(ctx, admin, c, nil, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

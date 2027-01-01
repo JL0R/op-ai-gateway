@@ -73,7 +73,7 @@ func pinnedImageRefs(defs []routing.WorkloadContainer) map[string]bool {
 // heldImagesIn is heldImagesFor for the definitions defs on serverID, of
 // which the document's entries name the references in named, over the
 // catalog versions (sorted newest first, the retention ranking: build time,
-// else when first catalogued). Every hold is next:
+// else when first catalogued). The definitions and copies hold as next:
 //   - a reference a definition pins that no entry names (the server runs no
 //     kind, or the entry needs a feature the agent lacks): the agent keeps
 //     only what the document names, so without it the image would be gone
@@ -90,6 +90,11 @@ func pinnedImageRefs(defs []routing.WorkloadContainer) map[string]bool {
 // Failed and cancelled copies are never held. The agent collects every
 // image the document does not name, so without the copy holds a freshly
 // delivered version would be removed before anything runs it.
+//
+// The switches add (heldSwitchImages), unless a definition pins the
+// reference: the target of every open switch onto serverID as next, and as
+// rollback the catalog reference each definition's latest applied switch
+// left, while the definition still runs that switch's target.
 func (s *Service) heldImagesIn(ctx context.Context, serverID string, defs []routing.WorkloadContainer, named map[string]bool, versions map[string][]*workloadImageVersion) ([]AgentHeldImageDTO, error) {
 	held := map[AgentHeldImageDTO]bool{}
 	hold := func(ref string) { held[AgentHeldImageDTO{Image: ref, Reason: HeldReasonNext}] = true }
@@ -146,11 +151,48 @@ func (s *Service) heldImagesIn(ctx context.Context, serverID string, defs []rout
 		}
 		hold(routing.ImageReference(name, versions[name][r].meta.IndexDigest))
 	}
+	if err := s.heldSwitchImages(ctx, serverID, defs, pinned, held); err != nil {
+		return nil, err
+	}
 	out := slices.Collect(maps.Keys(held))
 	slices.SortFunc(out, func(a, b AgentHeldImageDTO) int {
 		return cmp.Or(strings.Compare(a.Image, b.Image), strings.Compare(a.Reason, b.Reason))
 	})
 	return out, nil
+}
+
+// heldSwitchImages adds the holds of the image switches to held (see
+// heldImagesIn): next for the catalog target of every open switch onto
+// serverID, rollback for the catalog reference the latest applied switch of
+// each of defs left while the definition still runs its target. A reference
+// in pinned is kept through its pin and not held again.
+func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []routing.WorkloadContainer, pinned map[string]bool, held map[AgentHeldImageDTO]bool) error {
+	hold := func(image, reason string) {
+		if name, digest, ok := routing.ParseImageReference(image); ok {
+			if ref := routing.ImageReference(name, digest); !pinned[ref] {
+				held[AgentHeldImageDTO{Image: ref, Reason: reason}] = true
+			}
+		}
+	}
+	open, err := s.routes.OpenWorkloadImageSwitches(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sw := range open {
+		if sw.ServerID == serverID {
+			hold(sw.ToImage, HeldReasonNext)
+		}
+	}
+	for _, c := range defs {
+		sw, ok, err := s.latestAppliedImageSwitch(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		if ok && sw.ToImage == c.Image {
+			hold(sw.FromImage, HeldReasonRollback)
+		}
+	}
+	return nil
 }
 
 // imageVersionRank is the position of the version with index digest in

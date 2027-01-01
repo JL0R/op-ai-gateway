@@ -432,12 +432,18 @@ func (s *Service) imageManagedDefinitions(ctx context.Context, principal auth.To
 // definition pins it.
 var errWorkloadImageReferenced = errors.New("retention: a definition runs the image")
 
+// errWorkloadImageHeld is a version retention keeps because a workload
+// server holds it (heldImagesIn: a pending switch or copy, or a rollback
+// target).
+var errWorkloadImageHeld = errors.New("retention: a workload server holds the image")
+
 // retainWorkloadImages applies the image retention of name on the storage
 // server serverID after an ingest of it settled (spec §5.4): the newest
 // WorkloadImagesRetention ready versions stay (ranked like the catalog,
 // imageRetentionRanking); an older one is deleted through the normal
 // package delete, with reason retention and no initiating user, unless a
-// definition of any owner pins its digest, a job works on it (a copy
+// definition of any owner pins its digest, the held images of a server name
+// it (heldImageDigests, read once per pass), a job works on it (a copy
 // included) or it is excluded from clean-up. A package whose metadata does
 // not parse is never judged, so never deleted. A refusal is logged and left
 // for the next ingest of the name. Errors are logged: retention never fails
@@ -449,7 +455,12 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 		return
 	}
 	keep := WorkloadImagesRetention(values)
-	ids, err := s.workloadImageRetentionPlan(ctx, serverID, name, keep)
+	held, err := s.heldImageDigests(ctx, name)
+	if err != nil {
+		slog.Warn("workload image retention: reading the held images failed; nothing is deleted", "server_id", serverID, "err", err)
+		return
+	}
+	ids, err := s.workloadImageRetentionPlan(ctx, serverID, name, keep, held)
 	if err != nil {
 		slog.Warn("workload image retention: planning failed", "server_id", serverID, "err", err)
 		return
@@ -464,12 +475,12 @@ func (s *Service) retainWorkloadImages(ctx context.Context, serverID, name strin
 	}
 	for _, id := range ids {
 		err := s.runStoragePackageDelete(ctx, func() ([]string, error) {
-			return s.workloadImageRetentionDeleteLocked(ctx, srv, id, name, keep)
+			return s.workloadImageRetentionDeleteLocked(ctx, srv, id, name, keep, held)
 		})
 		switch {
 		case err == nil:
 			slog.Info("workload image retention: package deleted", "server_id", serverID, "package_id", id)
-		case retentionRefusal(err) || errors.Is(err, errWorkloadImageReferenced):
+		case retentionRefusal(err) || errors.Is(err, errWorkloadImageReferenced) || errors.Is(err, errWorkloadImageHeld):
 			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", id, "code", err.Error())
 		default:
 			slog.Warn("workload image retention: delete failed", "server_id", serverID, "package_id", id, "err", err)
@@ -541,8 +552,9 @@ func (s *Service) imageRetentionRanking(ctx context.Context, serverID, name stri
 }
 
 // workloadImageRetentionPlan lists the ranked ready image packages of name
-// on serverID beyond the keep newest that no definition pins, oldest first.
-func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name string, keep int) ([]string, error) {
+// on serverID beyond the keep newest that no definition pins and held does
+// not name, oldest first.
+func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name string, keep int, held map[string]bool) ([]string, error) {
 	ranked, err := s.imageRetentionRanking(ctx, serverID, name)
 	if err != nil || len(ranked) <= keep {
 		return nil, err
@@ -556,6 +568,10 @@ func (s *Service) workloadImageRetentionPlan(ctx context.Context, serverID, name
 		e := ranked[i]
 		if pinned[e.digest] {
 			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", e.pkg.ID, "code", errWorkloadImageReferenced.Error())
+			continue
+		}
+		if held[e.digest] {
+			slog.Info("workload image retention: package skipped", "server_id", serverID, "package_id", e.pkg.ID, "code", errWorkloadImageHeld.Error())
 			continue
 		}
 		ids = append(ids, e.pkg.ID)
@@ -583,6 +599,38 @@ func (s *Service) pinnedImageDigests(ctx context.Context, name string) (map[stri
 	return out, nil
 }
 
+// heldImageDigests are the digests of name that the held images of any
+// server's workload document name (heldImagesIn over the definitions on the
+// server), read once for a retention pass: the catalog once, then the
+// definitions, copies and switches per server.
+func (s *Service) heldImageDigests(ctx context.Context, name string) (map[string]bool, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	versions, err := s.allImageVersions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, srv := range servers {
+		defs, err := s.routes.WorkloadContainersByServer(ctx, srv.ID)
+		if err != nil {
+			return nil, err
+		}
+		held, err := s.heldImagesIn(ctx, srv.ID, defs, pinnedImageRefs(defs), versions)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range held {
+			if n, digest, ok := routing.ParseImageReference(h.Image); ok && n == name {
+				out[digest] = true
+			}
+		}
+	}
+	return out, nil
+}
+
 // reservedImageDigest reads a reference on the reserved image host leniently:
 // the repository name (up to a tag) and the sha256 digest after the last
 // '@'. ok is false for another host or a reference without such a digest.
@@ -603,12 +651,13 @@ func reservedImageDigest(ref string) (name, digest string, ok bool) {
 // catalogMu against a fresh ranking (it is still a ready image with
 // readable metadata and still beyond the keep newest, so the delete leaves
 // at least keep ready versions; it is not excluded, pinned by no
-// definition, and no job works on it, a copy included, which the normal
-// delete would cancel) and deletes it with reason retention, like
+// definition, not in held (the pass's held digests), and no job works on
+// it, a copy included, which the normal delete would cancel) and deletes it
+// with reason retention, like
 // retentionDeleteLocked. The installed-inventory epoch that one checks does
 // not apply: an image on a workload server is in use through the
 // definition that pins it.
-func (s *Service) workloadImageRetentionDeleteLocked(ctx context.Context, srv routing.AIServer, packageID, name string, keep int) ([]string, error) {
+func (s *Service) workloadImageRetentionDeleteLocked(ctx context.Context, srv routing.AIServer, packageID, name string, keep int, held map[string]bool) ([]string, error) {
 	ranked, err := s.imageRetentionRanking(ctx, srv.ID, name)
 	if err != nil {
 		return nil, err
@@ -629,6 +678,9 @@ func (s *Service) workloadImageRetentionDeleteLocked(ctx context.Context, srv ro
 	}
 	if pinned[e.digest] {
 		return nil, errWorkloadImageReferenced
+	}
+	if held[e.digest] {
+		return nil, errWorkloadImageHeld
 	}
 	busy, err := s.packageHasActiveJob(ctx, packageID)
 	if err != nil {

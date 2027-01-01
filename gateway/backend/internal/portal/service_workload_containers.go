@@ -93,6 +93,9 @@ type WorkloadContainerRequest struct {
 	// Isolation is container or vm; empty keeps the stored one on update and
 	// is container on create.
 	Isolation string `json:"isolation"`
+	// ImageAutoUpdate (nil) keeps the stored setting on update; on create it
+	// defaults to on for an agent definition on a catalog image, else off.
+	ImageAutoUpdate *bool `json:"image_auto_update"`
 }
 
 // WorkloadContainerDTO is one container definition. Secret values and the
@@ -127,6 +130,14 @@ type WorkloadContainerDTO struct {
 	VCPUs              int    `json:"vcpus,omitempty"`
 	// URLPath is "/containers/<slug>/", empty for a container without a port.
 	URLPath string `json:"url_path"`
+	// ImageAutoUpdate moves the definition to a newer catalog version of its
+	// image automatically. ImageUpdate is the "new version" hint of a
+	// definition on an older catalogued version, ImageMove the "move to the
+	// catalog image" offer of one the catalog does not know; each is omitted
+	// when it does not apply.
+	ImageAutoUpdate bool                  `json:"image_auto_update"`
+	ImageUpdate     *WorkloadImageHintDTO `json:"image_update,omitempty"`
+	ImageMove       *WorkloadImageMoveDTO `json:"image_move,omitempty"`
 	// State is the gateway-side part of the effective state (ready for an
 	// instanced definition the agent reports idle); Reason refines it.
 	State  string `json:"state"`
@@ -480,8 +491,9 @@ func applyContainerStatus(dto *WorkloadContainerDTO, st *WorkloadContainerStatus
 }
 
 // workloadContainerDTO builds the DTO of c for principal; the principal only
-// decides how much of a lease holder the DTO names (leaseHolder).
-func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, values map[string]string, settingsOK bool) (WorkloadContainerDTO, error) {
+// decides how much of a lease holder the DTO names (leaseHolder). hints gives
+// the image hints.
+func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token, c routing.WorkloadContainer, values map[string]string, settingsOK bool, hints *imageHintSource) (WorkloadContainerDTO, error) {
 	names, err := s.containerSecretNames(ctx, c.ID)
 	if err != nil {
 		return WorkloadContainerDTO{}, err
@@ -498,6 +510,10 @@ func (s *Service) workloadContainerDTO(ctx context.Context, principal auth.Token
 		StartupTimeoutSeconds: c.StartupTimeoutSeconds, ResourceGroupIDs: groupIDs,
 		WorkloadType: routing.NormalizeWorkloadType(c.WorkloadType), CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
 		Volumes: workloadVolumeDTOs(c.Volumes), Isolation: routing.NormalizeWorkloadIsolation(c.Isolation),
+		ImageAutoUpdate: c.ImageAutoUpdate,
+	}
+	if dto.ImageUpdate, dto.ImageMove, err = hints.hints(ctx, c); err != nil {
+		return WorkloadContainerDTO{}, err
 	}
 	if dto.Env == nil {
 		dto.Env = map[string]string{}
@@ -616,9 +632,10 @@ func (s *Service) ListWorkloadContainers(ctx context.Context, principal auth.Tok
 		return nil, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
+	hints := s.newImageHintSource()
 	out := make([]WorkloadContainerDTO, 0, len(containers))
 	for _, c := range containers {
-		dto, err := s.workloadContainerDTO(ctx, principal, c, values, settingsOK)
+		dto, err := s.workloadContainerDTO(ctx, principal, c, values, settingsOK, hints)
 		if err != nil {
 			return nil, err
 		}
@@ -685,6 +702,10 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		CPUMillis: req.CPUMillis, Mode: req.Mode, IdleTimeoutSeconds: req.IdleTimeoutSeconds,
 		StartupTimeoutSeconds: req.StartupTimeoutSeconds, RegistryAuth: sealed, WorkloadType: req.WorkloadType,
 		Volumes: volumes, Isolation: req.Isolation, CreatedBy: principal.UserID, CreatedAt: now, UpdatedAt: now,
+		ImageAutoUpdate: defaultImageAutoUpdate(req.WorkloadType, req.Image),
+	}
+	if req.ImageAutoUpdate != nil {
+		c.ImageAutoUpdate = *req.ImageAutoUpdate
 	}
 	if c.WorkloadType == routing.WorkloadTypeMcp && !s.mcpAgentSupported(server.ID) {
 		return WorkloadContainerDTO{}, ErrMcpAgentUnsupported
@@ -702,6 +723,7 @@ func (s *Service) CreateWorkloadContainer(ctx context.Context, principal auth.To
 		return WorkloadContainerDTO{}, err
 	}
 	s.workloadDocumentChanged(server.ID)
+	s.finishEditorImage(ctx, principal, c, editorImageChange{}, true)
 	return s.reloadContainerDTO(ctx, principal, c.ID)
 }
 
@@ -711,7 +733,7 @@ func (s *Service) reloadContainerDTO(ctx context.Context, principal auth.Token, 
 		return WorkloadContainerDTO{}, err
 	}
 	values, settingsOK := s.systemSettingsSnapshot(ctx)
-	return s.workloadContainerDTO(ctx, principal, c, values, settingsOK)
+	return s.workloadContainerDTO(ctx, principal, c, values, settingsOK, s.newImageHintSource())
 }
 
 // UpdateWorkloadContainer replaces a definition's editable fields. The slug,
@@ -774,13 +796,20 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if err != nil {
 		return WorkloadContainerDTO{}, err
 	}
+	image, err := s.planEditorImage(ctx, server.ID, cur.Image, req.Image)
+	if err != nil {
+		return WorkloadContainerDTO{}, err
+	}
 	drop := s.agentDropCheckOf(ctx, cur)
 	previousServer := cur.ServerID
-	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, req.Image, req.Port, req.HealthPath
+	cur.Name, cur.ServerID, cur.Image, cur.Port, cur.HealthPath = req.Name, server.ID, image.written(), req.Port, req.HealthPath
 	cur.Args, cur.Env, cur.MemoryMB, cur.CPUMillis, cur.Mode = req.Args, req.Env, req.MemoryMB, req.CPUMillis, req.Mode
 	cur.IdleTimeoutSeconds, cur.StartupTimeoutSeconds, cur.RegistryAuth = req.IdleTimeoutSeconds, req.StartupTimeoutSeconds, registry
 	previousType := cur.WorkloadType
 	cur.WorkloadType, cur.Volumes, cur.Isolation = req.WorkloadType, volumes, req.Isolation
+	if req.ImageAutoUpdate != nil {
+		cur.ImageAutoUpdate = *req.ImageAutoUpdate
+	}
 	cur.UpdatedAt = s.clock().UTC()
 	if err := s.checkMcpContainerUpdate(ctx, previousType, previousServer, cur); err != nil {
 		return WorkloadContainerDTO{}, err
@@ -799,6 +828,7 @@ func (s *Service) UpdateWorkloadContainer(ctx context.Context, principal auth.To
 	if previousServer != server.ID {
 		s.workloadDocumentChanged(previousServer)
 	}
+	s.finishEditorImage(ctx, principal, cur, image, previousServer != server.ID && !image.pending)
 	return s.reloadContainerDTO(ctx, principal, id)
 }
 
@@ -873,6 +903,7 @@ func (s *Service) DeleteWorkloadContainer(ctx context.Context, principal auth.To
 	if mcpServerID != "" {
 		s.mcpChange(McpChange{ServerIDs: []string{mcpServerID}})
 	}
+	s.cancelOpenImageSwitches(ctx, c.ID)
 	s.dropAgentInstances(c)
 	s.workloadDocumentChanged(c.ServerID)
 	return nil

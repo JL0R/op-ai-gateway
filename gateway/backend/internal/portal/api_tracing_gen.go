@@ -485,6 +485,30 @@ func (_d *APIWithTracing) ApplicationClusterCandidates(ctx context.Context, t1 a
 	return _d.API.ApplicationClusterCandidates(ctx, t1, s1, s2, s3)
 }
 
+func (_d *APIWithTracing) ApplyQueuedImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ApplyQueuedImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ApplyQueuedImageSwitches(ctx, t1)
+}
+
+func (_d *APIWithTracing) ApplyWorkloadImageSwitch(ctx context.Context, t1 auth.Token, i1 ImageSwitchRequest) (wa1 []WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ApplyWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ApplyWorkloadImageSwitch(ctx, t1, i1)
+}
+
 func (_d *APIWithTracing) AreaAccess(ctx context.Context, s1 string) (a1 AreaAccess, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AreaAccess")
 	defer span.End()
@@ -2062,6 +2086,18 @@ func (_d *APIWithTracing) FilesSettings(ctx context.Context) (f1 FilesSettings, 
 	return _d.API.FilesSettings(ctx)
 }
 
+func (_d *APIWithTracing) ForceWorkloadImageSwitch(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ForceWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ForceWorkloadImageSwitch(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) GatewayCARotationPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.GatewayCARotationPendingServers")
 	defer span.End()
@@ -3425,6 +3461,18 @@ func (_d *APIWithTracing) PrepareChatRun(ctx context.Context, t1 auth.Token, s1 
 	return _d.API.PrepareChatRun(ctx, t1, s1, p1)
 }
 
+func (_d *APIWithTracing) PreviewWorkloadImageSwitch(ctx context.Context, t1 auth.Token, i1 ImageSwitchRequest) (ia1 []ImageSwitchPreviewDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PreviewWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PreviewWorkloadImageSwitch(ctx, t1, i1)
+}
+
 func (_d *APIWithTracing) PriceListModels(ctx context.Context, t1 auth.Token) (pa1 []PriceListModelDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PriceListModels")
 	defer span.End()
@@ -4340,6 +4388,18 @@ func (_d *APIWithTracing) RevokeRunToken(ctx context.Context, s1 string) (err er
 		}
 	}()
 	return _d.API.RevokeRunToken(ctx, s1)
+}
+
+func (_d *APIWithTracing) RollbackWorkloadImageSwitch(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RollbackWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RollbackWorkloadImageSwitch(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) RotateCertificateCA(ctx context.Context, t1 auth.Token) (err error) {
@@ -6067,6 +6127,18 @@ func (_d *APIWithTracing) WorkloadImage(ctx context.Context, t1 auth.Token, s1 s
 		}
 	}()
 	return _d.API.WorkloadImage(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) WorkloadImageChoices(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageChoiceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageChoices")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageChoices(ctx, t1)
 }
 
 func (_d *APIWithTracing) WorkloadImageRollout(ctx context.Context, t1 auth.Token, s1 string, s2 string, i1 ImageRolloutRequest, b1 bool) (ia1 []ImageRolloutTargetDTO, err error) {

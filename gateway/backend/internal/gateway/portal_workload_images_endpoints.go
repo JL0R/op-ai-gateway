@@ -24,10 +24,27 @@ var workloadImageErrRows = []errRow{
 	{err: portal.ErrWorkloadImageRolloutInvalid, status: http.StatusBadRequest, code: "workload_image.rollout_invalid", msgFn: func(err error) string {
 		return strings.TrimPrefix(err.Error(), portal.ErrWorkloadImageRolloutInvalid.Error()+": ")
 	}},
+	{err: portal.ErrWorkloadImageSwitchInvalid, status: http.StatusBadRequest, code: "workload_image.switch_invalid", msgFn: func(err error) string {
+		return strings.TrimPrefix(err.Error(), portal.ErrWorkloadImageSwitchInvalid.Error()+": ")
+	}},
+	{err: portal.ErrWorkloadImageSwitchNotFound, status: http.StatusNotFound, code: "workload_image.switch_not_found", msg: "workload image switch not found"},
+	{err: portal.ErrWorkloadImageSwitchNotWaiting, status: http.StatusConflict, code: "workload_image.switch_not_waiting", msg: "the switch is not waiting for its definition to be idle"},
+	{err: portal.ErrWorkloadImageRollbackNotLatest, status: http.StatusConflict, code: "workload_image.rollback_not_latest", msg: "only a definition's latest applied switch that is still in effect can be rolled back"},
+	{err: portal.ErrContainerNotFound, status: http.StatusNotFound, code: codeContainerNotFound, msg: msgContainerNotFound},
 }
 
 // maxWorkloadImageRolloutBodyBytes bounds a rollout request (32 server ids).
 const maxWorkloadImageRolloutBodyBytes = 16 << 10
+
+// maxWorkloadImageSwitchBodyBytes bounds a switch request (64 definition
+// ids, an image name and a version).
+const maxWorkloadImageSwitchBodyBytes = 16 << 10
+
+// The path segments of the switch routes under pathPortalWorkloadImages.
+const (
+	workloadImageChoicesSegment  = "choices"
+	workloadImageSwitchesSegment = "switches"
+)
 
 // writeWorkloadImageError never includes request values in the message.
 func writeWorkloadImageError(w http.ResponseWriter, err error) {
@@ -60,12 +77,25 @@ func (s *Server) handlePortalWorkloadImages(w http.ResponseWriter, r *http.Reque
 }
 
 // handlePortalWorkloadImageItem backs GET /api/portal/workload-images/{name}
-// (one image with its versions and their matrix) and POST
-// /api/portal/workload-images/{name}/versions/{version}/rollouts.
+// (one image with its versions and their matrix), POST
+// /api/portal/workload-images/{name}/versions/{version}/rollouts, and the
+// picker and switch routes: GET …/choices, POST …/switches and POST
+// …/switches/{id}/rollback|force.
 func (s *Server) handlePortalWorkloadImageItem(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, pathPortalWorkloadImages+"/")
-	if parts := strings.Split(rest, "/"); len(parts) == 4 && parts[0] != "" && parts[1] == "versions" && parts[2] != "" && parts[3] == "rollouts" {
+	parts := strings.Split(rest, "/")
+	switch {
+	case len(parts) == 4 && parts[0] != "" && parts[1] == "versions" && parts[2] != "" && parts[3] == "rollouts":
 		s.handlePortalWorkloadImageRollout(w, r, parts[0], parts[2])
+		return
+	case rest == workloadImageChoicesSegment:
+		s.handlePortalWorkloadImageChoices(w, r)
+		return
+	case rest == workloadImageSwitchesSegment:
+		s.handlePortalWorkloadImageSwitches(w, r)
+		return
+	case len(parts) == 3 && parts[0] == workloadImageSwitchesSegment && parts[1] != "" && (parts[2] == "rollback" || parts[2] == "force"):
+		s.handlePortalWorkloadImageSwitchAction(w, r, parts[1], parts[2])
 		return
 	}
 	token, ok := s.requireWorkloadImageAccess(w, r, http.MethodGet)
@@ -110,4 +140,80 @@ func (s *Server) handlePortalWorkloadImageRollout(w http.ResponseWriter, r *http
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": rows})
+}
+
+// handlePortalWorkloadImageChoices backs GET
+// /api/portal/workload-images/choices: the images and ready versions the
+// definition editors' picker offers, as {data: [...]}. It needs gateway:use
+// and the workload module, no storage right.
+func (s *Server) handlePortalWorkloadImageChoices(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
+	if !ok || !s.requireWorkloadModule(w, r) || !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	list, err := s.Portal.WorkloadImageChoices(r.Context(), token)
+	if err != nil {
+		writeWorkloadImageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": list})
+}
+
+// handlePortalWorkloadImageSwitches backs POST
+// /api/portal/workload-images/switches with {definition_ids, name,
+// to_version}: the per-definition preview, or with ?confirm=1 the recorded
+// switches, as {data: [...]}.
+func (s *Server) handlePortalWorkloadImageSwitches(w http.ResponseWriter, r *http.Request) {
+	token, ok := s.requireWorkloadImageAccess(w, r, http.MethodPost)
+	if !ok {
+		return
+	}
+	raw, ok := readRawJSONLimit(w, r, maxWorkloadImageSwitchBodyBytes)
+	if !ok {
+		return
+	}
+	var req portal.ImageSwitchRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the switch request is not a valid JSON object", ""))
+		return
+	}
+	var (
+		data any
+		err  error
+	)
+	if r.URL.Query().Get("confirm") == "1" {
+		data, err = s.Portal.ApplyWorkloadImageSwitch(r.Context(), token, req)
+	} else {
+		data, err = s.Portal.PreviewWorkloadImageSwitch(r.Context(), token, req)
+	}
+	if err != nil {
+		writeWorkloadImageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": data})
+}
+
+// handlePortalWorkloadImageSwitchAction backs POST
+// /api/portal/workload-images/switches/{id}/rollback (back to the image the
+// switch left) and …/force (apply a switch waiting for idle now); the answer
+// is the switch the action recorded or applied.
+func (s *Server) handlePortalWorkloadImageSwitchAction(w http.ResponseWriter, r *http.Request, id, action string) {
+	token, ok := s.requireWorkloadImageAccess(w, r, http.MethodPost)
+	if !ok {
+		return
+	}
+	var (
+		dto portal.WorkloadImageSwitchDTO
+		err error
+	)
+	if action == "rollback" {
+		dto, err = s.Portal.RollbackWorkloadImageSwitch(r.Context(), token, id)
+	} else {
+		dto, err = s.Portal.ForceWorkloadImageSwitch(r.Context(), token, id)
+	}
+	if err != nil {
+		writeWorkloadImageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
 }

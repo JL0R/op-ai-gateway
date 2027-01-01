@@ -380,7 +380,7 @@ func TestWorkloadImageRetentionDeleteRechecksTheRanking(t *testing.T) {
 	// the delete runs only three are, so deleting it would leave two.
 	var err error
 	_ = f.e.svc.runStoragePackageDelete(f.e.ctx, func() ([]string, error) {
-		_, err = f.e.svc.workloadImageRetentionDeleteLocked(f.e.ctx, f.server(), "spk_v1", testImageName, 3)
+		_, err = f.e.svc.workloadImageRetentionDeleteLocked(f.e.ctx, f.server(), "spk_v1", testImageName, 3, nil)
 		return nil, err
 	})
 	if !errors.Is(err, errRetentionSkip) {
