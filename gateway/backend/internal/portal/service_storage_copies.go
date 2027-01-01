@@ -833,6 +833,8 @@ type copyLinks struct {
 	asDependency  bool
 	imagePlatform string
 	reason        string
+	// retryOf is, on an image copy, the stalled copy it retries.
+	retryOf string
 }
 
 // dependencyRef is the agent-facing reference to a shared package: its key and
@@ -1116,7 +1118,7 @@ func (s *Service) insertCopyJob(ctx context.Context, principal auth.Token, src, 
 		if bytesTotal, err = imageCopySnapshot(&snap, cur, links.imagePlatform); err != nil {
 			return routing.StorageJob{}, "", err
 		}
-		snap.Reason = links.reason
+		snap.Reason, snap.RetryOf = links.reason, links.retryOf
 	}
 	// An explicit copy of a package whose dependency copy onto the same
 	// target is still active waits for it (it then only keeps the package).

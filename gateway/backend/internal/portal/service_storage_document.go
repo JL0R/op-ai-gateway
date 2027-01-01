@@ -673,6 +673,10 @@ type StorageJobSnapshot struct {
 	// delete of its retention. Additive; absent on a job an operator
 	// created.
 	Reason string `json:"reason,omitempty"`
+	// RetryOf is, on the retry of a stalled image copy, the job id of the
+	// copy it replaces (DetectWorkloadImageStalls). Additive; absent on
+	// every other job.
+	RetryOf string `json:"retry_of,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
