@@ -4829,6 +4829,8 @@ const de = {
   // group. "Besitzer" is the account's owner, "Mitverwalter" a co-manager of a
   // management group who holds the vendor-account permission there.
   vendorAccountSharedBy: 'Geteilt von',
+  vendorAccountDeleted: 'gelöscht',
+  vendorAccountDeletedTooltip: 'Dieser Anbieter wurde gelöscht; Werte Stand {date}.',
   vendorAccountShareTitle: 'Freigabe',
   vendorAccountShareIntro:
     'Legt fest, wie weit dieses Anbieter-Konto mit den Mitverwaltern seiner Verwaltungsgruppen geteilt wird.',
@@ -11698,6 +11700,8 @@ const en: PortalMessages = {
   // group. "Owner" is the account's owner, "co-manager" a co-manager of a
   // management group who holds the vendor-account permission there.
   vendorAccountSharedBy: 'Shared by',
+  vendorAccountDeleted: 'deleted',
+  vendorAccountDeletedTooltip: 'This provider has been deleted; figures are as of {date}.',
   vendorAccountShareTitle: 'Sharing',
   vendorAccountShareIntro:
     'Sets how far this provider account is shared with the co-managers of its management groups.',

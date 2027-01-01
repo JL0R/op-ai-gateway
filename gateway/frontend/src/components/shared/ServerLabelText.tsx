@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 OnPrem AI Gateway contributors
 
+import { Box } from '@mui/material';
 import type { Translation } from './types';
 import { serverLabel, type ServerLabelRow } from './vendorServerLabel';
 
@@ -19,5 +20,12 @@ export function ServerLabelText({
 }>) {
   const label = serverLabel(t, row);
   if (label.text === '') return <>{fallback}</>;
+  if (label.deleted) {
+    return (
+      <Box component="span" title={label.title} sx={{ color: 'text.secondary' }}>
+        {label.text} · {t.vendorAccountDeleted}
+      </Box>
+    );
+  }
   return label.title ? <span title={label.title}>{label.text}</span> : <>{label.text}</>;
 }
