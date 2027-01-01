@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/tracing"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -166,5 +167,49 @@ func TestRolloutPassesHaveSpans(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("spans = %v\nwant %v", got, want)
+	}
+}
+
+// TestReferenceImportHasItsOwnSpan: the import the pass starts runs in the
+// background, past the pass's span, under a root span of its own
+// (gateway.WorkloadImageImport), not as a child of the ended pass span
+// (final review B-M5).
+func TestReferenceImportHasItsOwnSpan(t *testing.T) {
+	logs := logbuffer.NewBuffer(64, logbuffer.LevelTrace)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs.Handler(io.Discard)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	p, err := tracing.Setup(tracing.Options{Enabled: true, SampleRatio: 1}, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+
+	dir := t.TempDir()
+	layout := writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	writeTestManifest(t, dir, "2027-01-01T10:00:00Z", layout.indexDigest)
+	fp := &importRecordingPortal{}
+	s := &Server{Portal: rolloutImportPortal{fp}, agentBinaryDir: dir}
+	s.workloadImageRolloutPass(context.Background(), time.Now().UTC())
+	spans := func() map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, r := range logs.Snapshot() {
+			if r.Msg == "span" {
+				out[fmt.Sprint(r.Attrs["span"])] = r.Attrs
+			}
+		}
+		return out
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for spans()["gateway.WorkloadImageImport"] == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("spans = %v", spans())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := spans()
+	imp, pass := got["gateway.WorkloadImageImport"], got["gateway.WorkloadImageRollout.reference_import"]
+	if _, child := imp["parent_span_id"]; child || pass == nil || imp["trace_id"] == pass["trace_id"] {
+		t.Fatalf("import span %v, pass span %v", imp, pass)
 	}
 }

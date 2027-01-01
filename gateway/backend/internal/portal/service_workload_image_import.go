@@ -512,9 +512,10 @@ func referenceManifestStamp(m ReferenceImageManifest) string {
 // earlier run left running (recoverReferenceImports). Each plan first
 // settles the uploads of earlier plans: a done one (or one refused as a
 // duplicate of a ready image) marks its image imported, a failed or
-// cancelled one backs it off. Then, with the automatic import on, each
-// image without an error gets an upload onto each image storage server
-// unless:
+// cancelled one backs it off. Then, with the automatic import on and both
+// the workload and the storage module on (as every other rollout pass
+// requires), each image without an error gets an upload onto each image
+// storage server unless:
 //   - a ready image package of its name there has its index digest, or a
 //     package of its name and version is ingesting or being deleted there;
 //   - an upload of it onto that server is running;
@@ -551,11 +552,34 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 		return nil, err
 	}
 	var planned []ReferenceImageImport
-	if onto != nil || s.referenceAutoImport(ctx) {
+	if onto != nil || (s.referenceAutoImport(ctx) && s.requireWorkloadImageModules(ctx) == nil) {
 		if planned, err = s.planReferenceImportsOnServers(ctx, m, ref, now, onto); err != nil {
 			return nil, err
 		}
 	}
+	return append(rt.takeHandover(), planned...), nil
+}
+
+// SettleReferenceImageImports is the import pass while there is no build
+// manifest to plan from (it cannot be read, or it was removed): as a plan
+// does first, the first call of a process cancels the reference uploads an
+// earlier run left running (recoverReferenceImports) and the uploads of
+// earlier plans are settled; the uploads a manual import planned and has
+// not handed over yet are returned to be streamed. Nothing new is planned.
+func (s *Service) SettleReferenceImageImports(ctx context.Context, now time.Time) ([]ReferenceImageImport, error) {
+	rt := &s.refImports
+	rt.planMu.Lock()
+	defer rt.planMu.Unlock()
+	s.recoverReferenceImports(ctx)
+	if err := s.settleReferenceImports(ctx, now); err != nil {
+		return nil, err
+	}
+	return rt.takeHandover(), nil
+}
+
+// takeHandover returns the uploads a manual import planned that still run,
+// and forgets the handover.
+func (rt *referenceImportRuntime) takeHandover() []ReferenceImageImport {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	var out []ReferenceImageImport
@@ -565,7 +589,7 @@ func (s *Service) planReferenceImageImports(ctx context.Context, m ReferenceImag
 		}
 	}
 	rt.handover = nil
-	return append(out, planned...), nil
+	return out
 }
 
 // recoverReferenceImports cancels, once per process, the reference uploads

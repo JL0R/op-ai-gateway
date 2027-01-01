@@ -362,6 +362,7 @@ type API interface {
 	DetectWorkloadImageStalls(context.Context, time.Time) error
 	HealWorkloadImageDrift(context.Context, time.Time) error
 	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time) ([]ReferenceImageImport, error)
+	SettleReferenceImageImports(context.Context, time.Time) ([]ReferenceImageImport, error)
 	NoteReferenceImageImport(context.Context, string, error, time.Time)
 	NoteReferenceManifestInvalid(time.Time)
 	ReferenceImportUploadTarget(context.Context, string, string) (StorageListenerTarget, error)

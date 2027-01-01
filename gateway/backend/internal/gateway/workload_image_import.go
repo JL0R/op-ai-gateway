@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
+	"op-ai-gateway/internal/tracing"
 	"os"
 	"path"
 	"path/filepath"
@@ -22,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
 // The reference image import (spec §5.9): the agent-builder writes packed
@@ -345,13 +348,19 @@ func writeLayoutTar(w io.Writer, root *os.Root, files []layoutFile) error {
 // startReferenceImageImport runs importReferenceImages in the background
 // unless an import is running; a manual request made meanwhile is handed
 // over by the next pass. force reads the build manifest again whatever its
-// mtime (a manual request).
+// mtime (a manual request). The import outlives the pass that starts it, so
+// it runs under a span of its own (gateway.WorkloadImageImport), a new root
+// linked to the span of ctx (the pass's, when a pass starts it), which the
+// portal's plan and outcome spans nest under.
 func (s *Server) startReferenceImageImport(ctx context.Context, now time.Time, force bool) {
 	if s.Portal == nil || s.agentBinaryDir == "" || !s.refImages.running.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
 		defer s.refImages.running.Store(false)
+		ctx, span := tracing.Start(ctx, "gateway.WorkloadImageImport",
+			oteltrace.WithNewRoot(), oteltrace.WithLinks(oteltrace.LinkFromContext(ctx)))
+		defer span.End()
 		s.importReferenceImages(ctx, now, force)
 	}()
 }
@@ -376,7 +385,10 @@ func (s *Server) referenceImportPass(ctx context.Context, now time.Time) error {
 // its mtime changed, or with force), lets the portal plan the uploads at now
 // and streams each one, reporting how it ended (NoteReferenceImageImport). A
 // manifest that cannot be read or decoded is reported to the portal
-// (NoteReferenceManifestInvalid), which shows it.
+// (NoteReferenceManifestInvalid), which shows it. Without a manifest to plan
+// from (unreadable, or removed) the portal still settles the uploads of
+// earlier plans and hands over those a manual import planned
+// (SettleReferenceImageImports), which are streamed.
 func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force bool) {
 	if s.Portal == nil || s.agentBinaryDir == "" {
 		return
@@ -385,12 +397,13 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	if err != nil {
 		s.Portal.NoteReferenceManifestInvalid(s.refImages.badModTime())
 		portal.LogImageStep(ctx, slog.LevelWarn, "import: the build manifest cannot be read", portal.ImageLogFields{Actor: portal.ImageActorSystem, Code: portal.ErrReferenceManifestInvalid.Error()})
-		return
 	}
-	if !ok {
-		return
+	var imports []portal.ReferenceImageImport
+	if ok {
+		imports, err = s.Portal.PlanReferenceImageImports(ctx, m, now)
+	} else {
+		imports, err = s.Portal.SettleReferenceImageImports(ctx, now)
 	}
-	imports, err := s.Portal.PlanReferenceImageImports(ctx, m, now)
 	if err != nil {
 		portal.LogImageStep(ctx, slog.LevelWarn, "import: planning failed", portal.ImageLogFields{Actor: portal.ImageActorSystem, Code: "planning_failed"})
 		return

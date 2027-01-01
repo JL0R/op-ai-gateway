@@ -201,6 +201,19 @@ type importRecordingPortal struct {
 	outcomes  map[string]error
 	invalid   int
 	invalidAt []time.Time
+	// settles counts SettleReferenceImageImports, which hands over
+	// handover once.
+	settles  int
+	handover []portal.ReferenceImageImport
+}
+
+func (p *importRecordingPortal) SettleReferenceImageImports(context.Context, time.Time) ([]portal.ReferenceImageImport, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.settles++
+	out := p.handover
+	p.handover = nil
+	return out, nil
 }
 
 func (p *importRecordingPortal) PlanReferenceImageImports(_ context.Context, m portal.ReferenceImageManifest, _ time.Time) ([]portal.ReferenceImageImport, error) {
@@ -614,5 +627,39 @@ func TestRolloutPassStartsReferenceImport(t *testing.T) {
 	defer fp.mu.Unlock()
 	if len(fp.manifests) != 1 {
 		t.Fatalf("plans while running = %d", len(fp.manifests))
+	}
+}
+
+// TestImportWithoutAManifestStillSettles: with the build manifest removed,
+// or unreadable, the import pass plans nothing but still lets the portal
+// settle the earlier uploads, and streams the uploads a manual import handed
+// over (final review B-M1).
+func TestImportWithoutAManifestStillSettles(t *testing.T) {
+	dir := t.TempDir()
+	writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	_, size := readTarLayout(t, filepath.Join(dir, "images", "agent-codex"))
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"code":"upload.not_found"}`, http.StatusNotFound)
+	}))
+	defer listener.Close()
+	fp := &importRecordingPortal{listener: listener.URL, handover: []portal.ReferenceImageImport{
+		{JobID: "sjb_manual", ServerID: "srv_st", Name: "agent-codex", Dir: "agent-codex", TarSize: size},
+	}}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+	if fp.settles != 1 || len(fp.manifests) != 0 {
+		t.Fatalf("settles %d, plans %d without a manifest", fp.settles, len(fp.manifests))
+	}
+	if _, streamed := fp.outcomes["sjb_manual"]; !streamed || len(fp.targets) == 0 {
+		t.Fatalf("the handed-over upload was not streamed: outcomes %v, targets %v", fp.outcomes, fp.targets)
+	}
+	// An unreadable manifest settles too, and is noted.
+	if err := os.WriteFile(filepath.Join(dir, "images", "manifest.json"), []byte(`{`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+	if fp.settles != 2 || fp.invalid != 1 || len(fp.manifests) != 0 {
+		t.Fatalf("settles %d, invalid %d, plans %d with an unreadable manifest", fp.settles, fp.invalid, len(fp.manifests))
 	}
 }

@@ -728,3 +728,57 @@ func TestReferenceImportUploadTarget(t *testing.T) {
 		}
 	}
 }
+
+// TestReferenceAutoImportNeedsBothModules: with the workload module off, the
+// automatic import uploads nothing onto the image storage server, as every
+// other rollout pass does nothing; turned on, the next plan imports (final
+// review B-I1).
+func TestReferenceAutoImportNeedsBothModules(t *testing.T) {
+	f := newRefImportFixture(t)
+	setWorkloadModule(t, f.e.svc, false)
+	m := refManifest(refBuiltAt, "7")
+	if imports := f.plan(t, m, f.e.now, false); len(imports) != 0 {
+		t.Fatalf("imports with the workload module off = %+v", imports)
+	}
+	if jobs := f.uploadJobs(t); len(jobs) != 0 {
+		t.Fatalf("uploads with the workload module off = %+v", jobs)
+	}
+	setWorkloadModule(t, f.e.svc, true)
+	if imports := f.plan(t, m, f.e.now.Add(time.Minute), false); len(imports) != 1 {
+		t.Fatalf("imports with both modules on = %+v", imports)
+	}
+}
+
+// TestSettleReferenceImportsWithoutAManifest: while the build manifest is
+// gone, the settle pass still backs off a failed upload and recovers, after
+// a restart, the uploads an earlier run left (final review B-M1).
+func TestSettleReferenceImportsWithoutAManifest(t *testing.T) {
+	f := newRefImportFixture(t)
+	m := refManifest(refBuiltAt, "1")
+	imports := f.plan(t, m, f.e.now, false)
+	if len(imports) != 1 {
+		t.Fatalf("imports = %+v", imports)
+	}
+	rep := AgentTransferJobReport{JobID: imports[0].JobID, Phase: transferPhaseFailed, ErrorCode: "archive.corrupt", ErrorMessage: "bad"}
+	if _, err := f.e.svc.RecordTransferReport(f.e.ctx, f.st.ID, AgentTransferReport{Jobs: []AgentTransferJobReport{rep}}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := f.e.svc.SettleReferenceImageImports(f.e.ctx, f.e.now.Add(time.Minute)); err != nil || len(out) != 0 {
+		t.Fatalf("settle = %+v, %v", out, err)
+	}
+	if _, row := f.importRow(t, "agent-codex"); row.State != ReferenceImportBackoff || row.Failures != 1 || row.Code != "archive.corrupt" {
+		t.Fatalf("row after the settle = %+v", row)
+	}
+	// A restart: the first settle cancels the upload the earlier run left.
+	again := f.plan(t, m, f.e.now.Add(time.Hour), false)
+	if len(again) != 1 {
+		t.Fatalf("retry = %+v", again)
+	}
+	f.restart()
+	if _, err := f.e.svc.SettleReferenceImageImports(f.e.ctx, f.e.now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if job, _ := f.e.routes.StorageJob(f.e.ctx, again[0].JobID); job.State != routing.StorageJobCancelled {
+		t.Fatalf("the upload left by the earlier run = %+v", job)
+	}
+}

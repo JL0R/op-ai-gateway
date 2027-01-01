@@ -5500,6 +5500,18 @@ func (_d *APIWithTracing) SetWorkloadKinds(ctx context.Context, t1 auth.Token, s
 	return _d.API.SetWorkloadKinds(ctx, t1, s1, wa1)
 }
 
+func (_d *APIWithTracing) SettleReferenceImageImports(ctx context.Context, t1 time.Time) (ra1 []ReferenceImageImport, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SettleReferenceImageImports")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SettleReferenceImageImports(ctx, t1)
+}
+
 func (_d *APIWithTracing) StartMirrorPrefill(ctx context.Context, t1 auth.Token, s1 string) (m1 MirrorPrefillRunDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.StartMirrorPrefill")
 	defer span.End()
