@@ -1722,7 +1722,7 @@ the storage's byte for byte.
   type WorkloadImageHintDTO struct{ Name, CurrentVersion, LatestVersion, LatestReference string; ReadyOnServer bool }
   type WorkloadImageMoveDTO struct{ Name, LatestVersion, LatestReference string }
   func imageMoveCandidate(image string, names []string) (string, bool) // the last path component, with an optional "op-" prefix dropped, equals a name
-  // routes: GET /api/portal/workload-images/choices; POST …/switches (preview; ?confirm=1 applies);
+  // routes: GET /api/portal/workload-image-choices; POST …/switches (preview; ?confirm=1 applies);
   //   POST …/switches/{id}/rollback; POST …/switches/{id}/force
   ```
 - **Switch rules:**
