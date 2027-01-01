@@ -131,6 +131,11 @@ type CreateStorageUploadRequest struct {
 	// Shared makes the package a shared package other packages can depend on.
 	Shared bool                `json:"shared"`
 	Files  []UploadFileRequest `json:"files"`
+	// Reference marks an image upload of a reference build (the gateway's
+	// own import, never a request): its settle records origin
+	// reference_build with the build's time and revision. Only an image
+	// keeps it.
+	Reference *StorageImageReference `json:"-"`
 }
 
 // UploadFileRequest is one file of an upload. ExpectedSHA256 is optional (64
@@ -303,6 +308,7 @@ func normalizeImageUpload(req CreateStorageUploadRequest, out *CreateStorageUplo
 	f := req.Files[0]
 	f.RelPath = storageImageArchiveRel
 	out.Files = []UploadFileRequest{f}
+	out.Reference = req.Reference
 	return nil
 }
 
@@ -465,6 +471,7 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
 		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)), Shared: pkg.Shared,
+		Reference: up.Reference,
 	}
 	for _, f := range up.Files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size})
@@ -934,10 +941,12 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		return "", s.failIngestPackage(ctx, pkg, code)
 	}
 	hfPaths := map[string]string{}
+	var reference *StorageImageReference
 	if snap, ok := parseStorageSnapshot(job); ok {
 		for _, f := range snap.HFFiles {
 			hfPaths[f.RelPath] = f.Path
 		}
+		reference = snap.Reference
 	}
 	files := make([]routing.StoragePackageFile, 0, len(out.Result.Files))
 	var size int64
@@ -946,7 +955,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		size += f.Size
 	}
 	if pkg.Kind == routing.StorageKindImage {
-		if err := s.settleImagePackageLocked(ctx, pkg, out.Result.Image, files, size); err != nil {
+		if err := s.settleImagePackageLocked(ctx, pkg, out.Result.Image, reference, files, size); err != nil {
 			return "", err
 		}
 		return pkg.Name, nil
@@ -987,12 +996,17 @@ const storageImageVersionLabel = "org.opencontainers.image.version"
 
 // settleImagePackageLocked makes an ingested image package ready with its
 // layout files and the image's metadata (origin upload, the version label of
-// its first platform). An image another ready image package of the same
+// its first platform; with ref, origin reference_build with the build's time
+// and git revision). An image another ready image package of the same
 // name on the same server already holds (the same index digest) is refused
 // with image.duplicate, naming that package's version (a validated
 // segment). Call with catalogMu held.
-func (s *Service) settleImagePackageLocked(ctx context.Context, pkg routing.StoragePackage, img *AgentImageResultDTO, files []routing.StoragePackageFile, size int64) error {
+func (s *Service) settleImagePackageLocked(ctx context.Context, pkg routing.StoragePackage, img *AgentImageResultDTO, ref *StorageImageReference, files []routing.StoragePackageFile, size int64) error {
 	meta := storageImageMetaOf(img)
+	if ref != nil {
+		builtAt := ref.BuiltAt.UTC()
+		meta.Origin, meta.BuiltAt, meta.GitRevision = routing.StorageImageOriginReferenceBuild, &builtAt, ref.GitRevision
+	}
 	pkgs, err := s.routes.StoragePackagesByServer(ctx, pkg.ServerID)
 	if err != nil {
 		return err

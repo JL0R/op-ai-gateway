@@ -207,6 +207,7 @@ var migrations = []migration{
 	{version: 172, name: "storage_packages_image_json", up: migration172Up},
 	{version: 173, name: "workload_image_switches", up: migration173Up},
 	{version: 174, name: "workload_containers_image_auto_update", up: migration174Up},
+	{version: 175, name: "ai_servers_storage_workload_images", up: migration175Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7252,4 +7253,13 @@ func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 // keeps the migration re-runnable.
 func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "image_auto_update integer not null default 0")
+}
+
+// migration175Up gives a server the storage_workload_images mark (0/1,
+// default 0): a storage server the gateway imports the reference workload
+// images onto. An integer, not boolean, like the other ai_servers flags
+// (user_agents_allowed, files_allowed): sanitizeArgs binds a Go bool as 0/1
+// on both drivers. addColumnIfMissing keeps the migration re-runnable.
+func migration175Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "storage_workload_images integer not null default 0")
 }

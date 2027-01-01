@@ -1065,6 +1065,9 @@ type Server struct {
 	// first use (storageListenerClient), or set beforehand by a test.
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
+	// refImages is the reference image manifest poller and its one running
+	// import (workload_image_import.go); usable at its zero value.
+	refImages referenceImagePoller
 
 	// The brokers (git_broker.go, http_broker.go). brokerMaxBytes caps one
 	// request body and one response body (0 = defaultBrokerMaxBytes);

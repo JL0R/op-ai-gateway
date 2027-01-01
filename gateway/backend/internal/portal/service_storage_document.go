@@ -664,6 +664,10 @@ type StorageJobSnapshot struct {
 	GHTag       string `json:"gh_tag,omitempty"`
 	GHAssetID   int64  `json:"gh_asset_id,omitempty"`
 	GHAssetName string `json:"gh_asset_name,omitempty"`
+	// Reference is, on the upload of a reference build, the build's time and
+	// git revision, which the image settle records. Additive; absent on
+	// every other job.
+	Reference *StorageImageReference `json:"reference,omitempty"`
 	// Reason is why the gateway created the job by itself: auto_download
 	// for a GitHub import of a source in mode auto, retention for a package
 	// delete of its retention. Additive; absent on a job an operator

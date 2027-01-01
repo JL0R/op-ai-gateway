@@ -314,3 +314,95 @@ func TestPortalWorkloadImageSwitchRoutes(t *testing.T) {
 		t.Fatalf("workload off = %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// importRequestPortal is the real portal with RequestReferenceImageImport
+// recorded and accepted.
+type importRequestPortal struct {
+	portal.API
+	requested []string
+}
+
+func (p *importRequestPortal) RequestReferenceImageImport(_ context.Context, token auth.Token) error {
+	p.requested = append(p.requested, token.UserID)
+	return nil
+}
+
+func TestPortalWorkloadImageImportRoutes(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	const path = "/api/portal/workload-images/imports"
+
+	// No agent declares storage_images: there is no image storage server.
+	var dto portal.WorkloadImageImportsDTO
+	doGroupReq(t, env.srv, env.owner, http.MethodGet, path, nil, http.StatusOK, &dto)
+	if !dto.AutoImport || dto.Problem != portal.ImageReasonNoStorageServer || dto.CanImport || len(dto.Images) != 0 || dto.Servers == nil {
+		t.Fatalf("imports = %+v", dto)
+	}
+	for _, c := range []struct {
+		method string
+		status int
+		code   string
+	}{
+		{http.MethodPost, http.StatusConflict, portal.ImageReasonNoStorageServer},
+		{http.MethodPut, http.StatusMethodNotAllowed, "request.method_not_allowed"},
+	} {
+		rec := doJSON(t, env.srv, env.owner, c.method, path, "")
+		if rec.Code != c.status || errorCode(t, rec) != c.code {
+			t.Fatalf("%s = %d %s", c.method, rec.Code, rec.Body.String())
+		}
+	}
+
+	// An accepted request answers 202 (the streams run in the background).
+	rec := &importRequestPortal{API: env.srv.Portal}
+	env.srv.Portal = rec
+	if got := doJSON(t, env.srv, env.owner, http.MethodPost, path, ""); got.Code != http.StatusAccepted || len(rec.requested) != 1 || rec.requested[0] != "usr_owner" {
+		t.Fatalf("POST = %d %s, requested %v", got.Code, got.Body.String(), rec.requested)
+	}
+	env.srv.Portal = rec.API
+
+	// The module guards answer first.
+	if err := env.settings.SetSystemSetting(context.Background(), "storage_enabled", "false", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := doJSON(t, env.srv, env.owner, http.MethodGet, path, ""); got.Code == http.StatusOK {
+		t.Fatalf("GET with the storage module off = %d", got.Code)
+	}
+}
+
+func TestPortalStorageServerWorkloadImagesToggle(t *testing.T) {
+	env := newWorkloadContainerEnv(t)
+	ctx := context.Background()
+	path := "/api/portal/storage-servers/" + env.storageServer + "/workload-images"
+
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPut, path, `{"enabled":true}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("enable = %d %s", rec.Code, rec.Body.String())
+	}
+	if srv, err := env.srv.Routes.AIServerByID(ctx, env.storageServer); err != nil || !srv.StorageWorkloadImages {
+		t.Fatalf("after enable = %+v, %v", srv.StorageWorkloadImages, err)
+	}
+	for _, c := range []struct {
+		who    *http.Cookie
+		method string
+		body   string
+		status int
+		code   string
+	}{
+		{env.owner, http.MethodPut, `{}`, http.StatusBadRequest, "request.invalid_json"},
+		{env.owner, http.MethodPut, `{"enabled":"yes"}`, http.StatusBadRequest, "request.invalid_json"},
+		{env.owner, http.MethodGet, "", http.StatusMethodNotAllowed, "request.method_not_allowed"},
+		{env.stranger, http.MethodPut, `{"enabled":false}`, http.StatusNotFound, "server.not_found"},
+	} {
+		rec := doJSON(t, env.srv, c.who, c.method, path, c.body)
+		if rec.Code != c.status || errorCode(t, rec) != c.code {
+			t.Fatalf("%s %s = %d %s", c.method, c.body, rec.Code, rec.Body.String())
+		}
+	}
+	if srv, _ := env.srv.Routes.AIServerByID(ctx, env.storageServer); !srv.StorageWorkloadImages {
+		t.Fatal("a refused request changed the mark")
+	}
+	if rec := doJSON(t, env.srv, env.owner, http.MethodPut, path, `{"enabled":false}`); rec.Code != http.StatusNoContent {
+		t.Fatalf("disable = %d %s", rec.Code, rec.Body.String())
+	}
+	if srv, _ := env.srv.Routes.AIServerByID(ctx, env.storageServer); srv.StorageWorkloadImages {
+		t.Fatal("the mark survived the disable")
+	}
+}

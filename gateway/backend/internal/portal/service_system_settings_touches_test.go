@@ -52,6 +52,7 @@ var nonReconcileFields = []string{
 	"AgentsEnabled",
 	"McpCallRetentionDays",
 	"WorkloadImagesRetention",
+	"WorkloadImagesAutoImport",
 	"VendorSubscriptionSharingEnabled",
 	"VendorAccountRoutingMode",
 	"VendorOpenAICodexClientVersion",

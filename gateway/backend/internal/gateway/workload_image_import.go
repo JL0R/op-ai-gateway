@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 OnPrem AI Gateway contributors
+
+package gateway
+
+import (
+	"archive/tar"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/routing"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// The reference image import (spec §5.3): the agent-builder writes packed
+// reference images and their build manifest next to the agent binaries
+// (<AgentBinaryDir>/images/manifest.json beside images/<dir>/), and the
+// gateway uploads them onto the image storage servers without user action.
+// This file reads the manifest and streams the layouts; the portal decides
+// what to upload (PlanReferenceImageImports).
+
+// referenceImagesDir is the directory below the agent binary directory that
+// holds the build manifest and the packed layouts.
+const referenceImagesDir = "images"
+
+// referenceManifestName is the build manifest's file name in
+// referenceImagesDir.
+const referenceManifestName = "manifest.json"
+
+// maxReferenceManifestBytes bounds the build manifest the gateway reads.
+const maxReferenceManifestBytes = 1 << 20
+
+// maxReferenceLayoutBlobs bounds the blobs of a layout the gateway streams.
+const maxReferenceLayoutBlobs = 4096
+
+// tarBlockSize is a tar block: every header is one, every file's content is
+// padded to whole ones, and the archive ends with two zero ones.
+const tarBlockSize = 512
+
+var (
+	errReferenceManifestSchema = errors.New("the build manifest has another schema")
+	errReferenceLayoutInvalid  = errors.New("the image layout has an unexpected entry")
+	errReferenceLayoutChanged  = errors.New("the image layout changed since the build manifest was read")
+	errReferenceChunkRefused   = errors.New("the storage listener did not take the chunk whole")
+)
+
+// referenceImagePoller keeps the build manifest the last read found and its
+// mtime, so a pass reads the file only when it changed, and whether an
+// import is running (one at a time).
+type referenceImagePoller struct {
+	mu       sync.Mutex
+	loaded   bool
+	modTime  time.Time
+	manifest portal.ReferenceImageManifest
+	// bad marks a manifest at modTime that could not be read: it is not
+	// read again (nor logged again) until its mtime changes.
+	bad     bool
+	running atomic.Bool
+}
+
+// current is the build manifest below dir: read at the first call, whenever
+// its mtime changed since the last read, and with force (a manual import);
+// otherwise the one read before. ok is false while there is none (or the
+// file at its mtime could not be read).
+func (p *referenceImagePoller) current(dir string, force bool) (m portal.ReferenceImageManifest, ok bool, err error) {
+	fi, err := os.Stat(filepath.Join(dir, referenceImagesDir, referenceManifestName))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if errors.Is(err, fs.ErrNotExist) {
+		p.loaded, p.bad = false, false
+		return portal.ReferenceImageManifest{}, false, nil
+	}
+	if err != nil {
+		return portal.ReferenceImageManifest{}, false, err
+	}
+	if p.loaded && !force && fi.ModTime().Equal(p.modTime) {
+		return p.manifest, !p.bad, nil
+	}
+	m, mtime, err := loadReferenceImageManifest(dir)
+	if err != nil {
+		p.loaded, p.bad, p.modTime = true, true, fi.ModTime()
+		return portal.ReferenceImageManifest{}, false, err
+	}
+	p.loaded, p.bad, p.modTime, p.manifest = true, false, mtime, m
+	slog.Info("workload image import: build manifest read", "built_at", m.BuiltAt, "git_revision", m.GitRevision, "images", len(m.Images))
+	return m, true, nil
+}
+
+// loadReferenceImageManifest reads <dir>/images/manifest.json (schema 1)
+// and returns it with its mtime. Each entry without an error whose layout
+// directory is a safe name gets the size of its layout's tar (tarLayout) as
+// TarSize; an entry whose layout cannot be read keeps 0, which the portal
+// does not import.
+func loadReferenceImageManifest(dir string) (portal.ReferenceImageManifest, time.Time, error) {
+	f, err := os.Open(filepath.Join(dir, referenceImagesDir, referenceManifestName))
+	if err != nil {
+		return portal.ReferenceImageManifest{}, time.Time{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return portal.ReferenceImageManifest{}, time.Time{}, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxReferenceManifestBytes {
+		return portal.ReferenceImageManifest{}, time.Time{}, errors.New("the build manifest is not a regular file of at most 1 MiB")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxReferenceManifestBytes+1))
+	if err != nil {
+		return portal.ReferenceImageManifest{}, time.Time{}, err
+	}
+	var m portal.ReferenceImageManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return portal.ReferenceImageManifest{}, time.Time{}, fmt.Errorf("decode the build manifest: %w", err)
+	}
+	if m.Schema != 1 {
+		return portal.ReferenceImageManifest{}, time.Time{}, errReferenceManifestSchema
+	}
+	for i := range m.Images {
+		img := &m.Images[i]
+		img.TarSize = 0
+		if img.Error != "" || !validReferenceLayoutDir(img.Dir) {
+			continue
+		}
+		files, err := layoutFiles(filepath.Join(dir, referenceImagesDir, img.Dir))
+		if err != nil {
+			slog.Warn("workload image import: an image layout cannot be read", "image", img.Name, "err", err)
+			continue
+		}
+		img.TarSize = layoutTarSize(files)
+	}
+	return m, fi.ModTime(), nil
+}
+
+// validReferenceLayoutDir reports whether d names a directory directly in
+// the images directory: a safe segment, not . or .., without a separator.
+func validReferenceLayoutDir(d string) bool {
+	return routing.ValidStorageSegment(d) && d != "." && d != ".." && !strings.ContainsAny(d, `/\`)
+}
+
+// layoutFile is one file of a layout: its path in the layout (and the tar)
+// and its size.
+type layoutFile struct {
+	name string
+	size int64
+}
+
+// layoutFiles lists the files of the OCI layout in dir in tar order:
+// oci-layout, index.json, then blobs/sha256/<hex> sorted. Each must be a
+// regular file (no symlink), every entry of blobs/sha256 a blob named by a
+// sha256 hex; other entries of dir are not part of the layout.
+func layoutFiles(dir string) ([]layoutFile, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	regular := func(name string) (layoutFile, error) {
+		fi, err := root.Lstat(filepath.FromSlash(name))
+		if err != nil {
+			return layoutFile{}, err
+		}
+		if !fi.Mode().IsRegular() {
+			return layoutFile{}, errReferenceLayoutInvalid
+		}
+		return layoutFile{name: name, size: fi.Size()}, nil
+	}
+	var out []layoutFile
+	for _, name := range []string{"oci-layout", "index.json"} {
+		f, err := regular(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	for _, d := range []string{"blobs", "blobs/sha256"} {
+		fi, err := root.Lstat(filepath.FromSlash(d))
+		if err != nil {
+			return nil, err
+		}
+		if !fi.IsDir() {
+			return nil, errReferenceLayoutInvalid
+		}
+	}
+	blobDir, err := root.Open(filepath.FromSlash("blobs/sha256"))
+	if err != nil {
+		return nil, err
+	}
+	entries, err := blobDir.ReadDir(maxReferenceLayoutBlobs + 1)
+	_ = blobDir.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(entries) > maxReferenceLayoutBlobs {
+		return nil, errReferenceLayoutInvalid
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !validBlobHex(e.Name()) || !e.Type().IsRegular() {
+			return nil, errReferenceLayoutInvalid
+		}
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+	for _, h := range names {
+		f, err := regular(path.Join("blobs/sha256", h))
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// validBlobHex reports whether h is 64 lowercase hex digits.
+func validBlobHex(h string) bool {
+	if len(h) != 64 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		if c := h[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// layoutTarSize is the size of the tar tarLayout writes of files: a header
+// block per file, its content padded to whole blocks, and the two end
+// blocks.
+func layoutTarSize(files []layoutFile) int64 {
+	size := int64(2 * tarBlockSize)
+	for _, f := range files {
+		size += tarBlockSize + (f.size+tarBlockSize-1)/tarBlockSize*tarBlockSize
+	}
+	return size
+}
+
+// tarLayout streams a deterministic tar of the OCI layout in dir (the
+// archive an image upload carries): oci-layout, index.json and
+// blobs/sha256/* sorted (layoutFiles), each a USTAR regular file of mode
+// 0644 owned by 0:0 with mtime 0, no directory entries. The size is known
+// before the first byte; a file that changes size while it is streamed
+// fails the stream. The caller closes the reader.
+func tarLayout(dir string) (io.ReadCloser, int64, error) {
+	files, err := layoutFiles(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer root.Close()
+		pw.CloseWithError(writeLayoutTar(pw, root, files))
+	}()
+	return pr, layoutTarSize(files), nil
+}
+
+// writeLayoutTar writes the tar of files below root to w.
+func writeLayoutTar(w io.Writer, root *os.Root, files []layoutFile) error {
+	tw := tar.NewWriter(w)
+	for _, f := range files {
+		hdr := &tar.Header{
+			Typeflag: tar.TypeReg, Name: f.name, Size: f.size, Mode: 0o644,
+			ModTime: time.Unix(0, 0), Format: tar.FormatUSTAR,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		src, err := root.Open(filepath.FromSlash(f.name))
+		if err != nil {
+			return err
+		}
+		_, err = io.CopyN(tw, src, f.size)
+		_ = src.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return tw.Close()
+}
+
+// startReferenceImageImport runs importReferenceImages in the background
+// unless an import is running; a manual request made meanwhile is handed
+// over by the next pass.
+func (s *Server) startReferenceImageImport(ctx context.Context, now time.Time, manual bool) {
+	if s.Portal == nil || s.agentBinaryDir == "" || !s.refImages.running.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.refImages.running.Store(false)
+		s.importReferenceImages(ctx, now, manual)
+	}()
+}
+
+// referenceImportPass is the rollout loop's import pass: it starts the
+// import in the background (a stream may take minutes) and never fails.
+func (s *Server) referenceImportPass(ctx context.Context, now time.Time) error {
+	s.startReferenceImageImport(ctx, now, false)
+	return nil
+}
+
+// importReferenceImages reads the build manifest (at the first call, when
+// its mtime changed, or manual), lets the portal plan the uploads at now and
+// streams each one, reporting how it ended (NoteReferenceImageImport).
+func (s *Server) importReferenceImages(ctx context.Context, now time.Time, manual bool) {
+	if s.Portal == nil || s.agentBinaryDir == "" {
+		return
+	}
+	m, ok, err := s.refImages.current(s.agentBinaryDir, manual)
+	if err != nil {
+		slog.Warn("workload image import: the build manifest cannot be read", "err", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	imports, err := s.Portal.PlanReferenceImageImports(ctx, m, now, manual)
+	if err != nil {
+		slog.Warn("workload image import: planning failed", "err", err)
+		return
+	}
+	for _, imp := range imports {
+		err := ctx.Err()
+		if err == nil {
+			err = s.streamReferenceImage(ctx, imp)
+		}
+		// A stream cut by a shutdown is still settled (its upload cancelled).
+		s.Portal.NoteReferenceImageImport(context.WithoutCancel(ctx), imp.JobID, err, time.Now().UTC())
+	}
+}
+
+// streamReferenceImage streams the tar of imp's layout into its upload in
+// chunks of StorageUploadChunkBytes, each to the listener the portal
+// resolves for it (StorageUploadTarget, as imageRolloutPrincipal) and each
+// feeding the upload's idle timeout.
+func (s *Server) streamReferenceImage(ctx context.Context, imp portal.ReferenceImageImport) error {
+	if !validReferenceLayoutDir(imp.Dir) {
+		return errReferenceLayoutInvalid
+	}
+	rc, size, err := tarLayout(filepath.Join(s.agentBinaryDir, referenceImagesDir, imp.Dir))
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if size != imp.TarSize {
+		return errReferenceLayoutChanged
+	}
+	principal := portal.ImageRolloutPrincipal()
+	client := s.storageListenerClient()
+	for offset := int64(0); offset < size; {
+		n := min(int64(portal.StorageUploadChunkBytes), size-offset)
+		t, err := s.Portal.StorageUploadTarget(ctx, principal, imp.ServerID, imp.JobID)
+		if err != nil {
+			return err
+		}
+		res, err := client.PutChunk(ctx, t, imp.JobID, 0, offset, io.LimitReader(rc, n), n)
+		if err != nil {
+			return err
+		}
+		if res.ReceivedBytes != offset+n {
+			return errReferenceChunkRefused
+		}
+		offset += n
+		s.Portal.NoteUploadChunk(imp.JobID, time.Now().UTC())
+	}
+	return nil
+}

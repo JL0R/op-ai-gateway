@@ -3076,6 +3076,18 @@ func (_d *RoutingStoreWithTracing) SetServerOwners(ctx context.Context, serverID
 	return _d.Store.SetServerOwners(ctx, serverID, userIDs)
 }
 
+func (_d *RoutingStoreWithTracing) SetServerStorageWorkloadImages(ctx context.Context, serverID string, enabled bool) (err error) {
+	ctx, span := Start(ctx, "routing.Store.SetServerStorageWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.Store.SetServerStorageWorkloadImages(ctx, serverID, enabled)
+}
+
 func (_d *RoutingStoreWithTracing) SetServerUserAgentsAllowed(ctx context.Context, serverID string, allowed bool) (err error) {
 	ctx, span := Start(ctx, "routing.Store.SetServerUserAgentsAllowed")
 	defer span.End()

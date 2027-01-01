@@ -160,7 +160,7 @@ func writePortalStorageError(w http.ResponseWriter, err error, defaultCode strin
 // .../compare, and POST .../extract, and the GitHub routes GET|POST
 // .../github/sources, PUT|DELETE .../github/sources/{sid}, POST
 // .../github/listings, GET .../github/listings/{rid} and POST
-// .../github/imports.
+// .../github/imports, and PUT .../workload-images (the image storage mark).
 func (s *Server) handlePortalStorageServerItem(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.requireWebScope(w, r, scopeGatewayUse)
 	if !ok {
@@ -214,6 +214,8 @@ var storageServerLeafRoutes = map[string]func(*Server, http.ResponseWriter, *htt
 	"compare":  (*Server).handleStorageCompare,
 	"extract":  (*Server).handleStorageExtract,
 	"mirror":   (*Server).handleStorageMirror,
+	// workload-images marks the server as an image storage server.
+	"workload-images": (*Server).handleStorageWorkloadImages,
 }
 
 // requireStorageServerItemModule is the module guard of the storage-server subroutes:
@@ -224,6 +226,35 @@ func (s *Server) requireStorageServerItemModule(w http.ResponseWriter, r *http.R
 		return s.requireMirrorModule(w, r)
 	}
 	return s.requireStorageModule(w, r)
+}
+
+// storageWorkloadImagesRequest is the body of PUT .../workload-images;
+// enabled is required.
+type storageWorkloadImagesRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// handleStorageWorkloadImages serves PUT .../workload-images with
+// {"enabled":bool}: it marks (or unmarks) the server as an image storage
+// server, which the reference images are imported onto (manage gate), and
+// answers 204.
+func (s *Server) handleStorageWorkloadImages(w http.ResponseWriter, r *http.Request, token auth.Token, serverID string) {
+	if !requireMethod(w, r, http.MethodPut) {
+		return
+	}
+	var req storageWorkloadImagesRequest
+	if !decodeStorageHFJSON(w, r, &req) {
+		return
+	}
+	if req.Enabled == nil {
+		writeJSON(w, http.StatusBadRequest, apierror.Response(codeRequestInvalidJSON, "the body must carry enabled (true or false)", ""))
+		return
+	}
+	if err := s.Portal.SetStorageServerWorkloadImages(r.Context(), token, serverID, *req.Enabled); err != nil {
+		writePortalStorageError(w, err, codeStorageCatalogFailed)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleStorageCatalog serves GET .../packages.

@@ -427,6 +427,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
 	updated.WorkloadRouterPort, updated.WorkloadRouterToken = stored.WorkloadRouterPort, stored.WorkloadRouterToken
 	updated.UserAgentsAllowed = stored.UserAgentsAllowed
+	updated.StorageWorkloadImages = stored.StorageWorkloadImages
 	updated.WorkloadIsolation = stored.WorkloadIsolation
 	m.servers[host.ID] = updated
 	return nil
@@ -445,6 +446,20 @@ func (m *MemoryStore) UpdateServerLastSeen(_ context.Context, id string, lastSee
 	server.LastSeenAt = &seen
 	server.UpdatedAt = updatedAt
 	m.servers[id] = server
+	return nil
+}
+
+// SetServerStorageWorkloadImages writes only the storage_workload_images
+// mark.
+func (m *MemoryStore) SetServerStorageWorkloadImages(_ context.Context, serverID string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[serverID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	server.StorageWorkloadImages = enabled
+	m.servers[serverID] = server
 	return nil
 }
 

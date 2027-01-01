@@ -381,3 +381,13 @@ func (s *SQLStore) SetServerWorkloadIsolation(ctx context.Context, serverID, iso
 	}
 	return requireAffected(res)
 }
+
+// SetServerStorageWorkloadImages writes only the storage_workload_images
+// mark. An unknown server is ErrNotFound.
+func (s *SQLStore) SetServerStorageWorkloadImages(ctx context.Context, serverID string, enabled bool) error {
+	res, err := s.exec(ctx, `update ai_servers set storage_workload_images = ? where id = ?`, enabled, serverID)
+	if err != nil {
+		return fmt.Errorf("set server storage workload images: %w", err)
+	}
+	return requireAffected(res)
+}

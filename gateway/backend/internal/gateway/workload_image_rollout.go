@@ -13,10 +13,12 @@ import (
 // runs its passes.
 const workloadImageRolloutInterval = time.Minute
 
-// RunWorkloadImageRollout runs the workload image switch passes every
-// workloadImageRolloutInterval until ctx is cancelled; the caller runs it in
-// its own goroutine.
+// RunWorkloadImageRollout runs the workload image switch passes and the
+// reference image import every workloadImageRolloutInterval until ctx is
+// cancelled; the caller runs it in its own goroutine. The import also runs
+// once at the start, so the build manifest is read then.
 func (s *Server) RunWorkloadImageRollout(ctx context.Context) {
+	s.startReferenceImageImport(ctx, time.Now().UTC(), false)
 	ticker := time.NewTicker(workloadImageRolloutInterval)
 	defer ticker.Stop()
 	s.runWorkloadImageRollout(ctx, ticker.C)
@@ -35,11 +37,13 @@ func (s *Server) runWorkloadImageRollout(ctx context.Context, ticks <-chan time.
 	}
 }
 
-// workloadImageRolloutPass runs the switch passes in order at now: the
-// queued switches whose target became ready, the auto-switch, the
-// confirmation of switches waiting for idle, and the auto-rollback. One
-// pass's error is logged and does not stop the later ones. Each pass is a
-// portal.API method, so it gets its span from the tracing decorator.
+// workloadImageRolloutPass runs the passes in order at now: the queued
+// switches whose target became ready, the auto-switch, the confirmation of
+// switches waiting for idle, the auto-rollback, and the reference image
+// import (started in the background, referenceImportPass). One pass's error
+// is logged and does not stop the later ones. Each switch pass is a
+// portal.API method, so it gets its span from the tracing decorator; so do
+// the import's plan and outcome calls.
 func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 	if s.Portal == nil {
 		return
@@ -52,6 +56,7 @@ func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 		{"auto_switch", s.Portal.AutoSwitchWorkloadImages},
 		{"confirm_idle", s.Portal.ConfirmIdleImageSwitches},
 		{"rollback_failed", s.Portal.RollBackFailedImageSwitches},
+		{"reference_import", s.referenceImportPass},
 	}
 	for _, p := range passes {
 		if ctx.Err() != nil {

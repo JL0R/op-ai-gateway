@@ -358,6 +358,11 @@ type API interface {
 	AutoSwitchWorkloadImages(context.Context, time.Time) error
 	ConfirmIdleImageSwitches(context.Context, time.Time) error
 	RollBackFailedImageSwitches(context.Context, time.Time) error
+	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time, bool) ([]ReferenceImageImport, error)
+	NoteReferenceImageImport(context.Context, string, error, time.Time)
+	WorkloadImageImports(context.Context, auth.Token) (WorkloadImageImportsDTO, error)
+	RequestReferenceImageImport(context.Context, auth.Token) error
+	SetStorageServerWorkloadImages(context.Context, auth.Token, string, bool) error
 	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
 	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
 	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)

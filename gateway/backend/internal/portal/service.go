@@ -1248,6 +1248,9 @@ type Service struct {
 	mirror mirrorRuntime
 	// workload is the agents' latest workload blocks (service_workload_servers.go).
 	workload workloadRuntime
+	// refImports is the reference image import's backoff, ledger and running
+	// uploads (service_workload_image_import.go).
+	refImports referenceImportRuntime
 	// imageSwitchMu serializes every write of a definition's image: switch
 	// apply, rollback, force, supersede and cancel, and the editor saves that
 	// write the whole definition row (service_workload_image_switches.go).
@@ -2326,6 +2329,10 @@ type ServerDTO struct {
 	ManagedRuntimeOnly  bool `json:"managed_runtime_only"`
 	// FilesAllowed lets the server hold file areas (needs the storage role).
 	FilesAllowed bool `json:"files_allowed"`
+	// StorageWorkloadImages marks the server as an image storage server: the
+	// gateway imports the reference workload images onto it (it also needs
+	// the storage role and an agent declaring storage_images).
+	StorageWorkloadImages bool `json:"storage_workload_images"`
 	// FilesAreaStore reports whether this is a storage server whose agent
 	// currently declares area_store (false for a server without the storage
 	// role and while the declaration is not known). Opting the server in to
@@ -6214,6 +6221,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		RuntimeMaxProcesses:         server.RuntimeMaxProcesses,
 		ManagedRuntimeOnly:          server.ManagedRuntimeOnly,
 		FilesAllowed:                server.FilesAllowed,
+		StorageWorkloadImages:       server.StorageWorkloadImages,
 		FilesAreaStore:              server.HasRole(routing.ServerRoleStorage) && s.agentHas(server.ID, AgentFeatureAreaStore),
 		EstimatedWatts:              server.EstimatedWatts,
 		IdleWatts:                   server.IdleWatts,
