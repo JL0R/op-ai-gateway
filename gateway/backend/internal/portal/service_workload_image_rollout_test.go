@@ -9,6 +9,7 @@ import (
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -763,4 +764,180 @@ func TestSweepJudgesImageCopyTargetByWorkloadRole(t *testing.T) {
 			t.Fatalf("job = %s %s", j.State, j.ErrorCode)
 		}
 	})
+}
+
+// addWorkloadServer adds the workload server id, online with
+// workload_images and a ready image root of the host platform, like the
+// rollout fixture's wl1 and wl2.
+func (x *switchFixture) addWorkloadServer(t *testing.T, id, platform string) routing.AIServer {
+	t.Helper()
+	srv := mustCreateAIServer(t, x.e, routing.AIServer{ID: id, Name: "name-" + id, Roles: []string{routing.ServerRoleWorkload}})
+	x.declare(id, AgentFeatureWorkloadRole, AgentFeatureStorageTarget, AgentFeatureWorkloadImages)
+	presence := x.e.svc.agentPresence.(fakeAgentPresenceReader)
+	presence.reporting[id] = true
+	x.workloadTarget(id, platform)
+	return srv
+}
+
+// preCopyJobs are the image copies onto serverID whose reason is pre_copy.
+func (x *switchFixture) preCopyJobs(t *testing.T, serverID string) []routing.StorageJob {
+	t.Helper()
+	jobs, err := x.e.routes.StorageJobsByTargetKind(x.e.ctx, serverID, routing.StorageJobCopy, false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(jobs, func(j routing.StorageJob) bool {
+		snap, ok := parseStorageSnapshot(j)
+		return !ok || snap.Reason != ImageCopyReasonPreCopy
+	})
+}
+
+func (x *switchFixture) preCopyPass(t *testing.T, now time.Time) {
+	t.Helper()
+	if err := x.e.svc.PreCopyWorkloadImages(x.e.ctx, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// preCopyJobAt stores a copy job of the version imageDigest(d) onto target
+// for reason, in state (with code when failed), finished at finished.
+func (x *switchFixture) preCopyJobAt(t *testing.T, id, target, d, reason, state, code string, finished time.Time) {
+	t.Helper()
+	snap, err := json.Marshal(StorageJobSnapshot{
+		ID: "spk_img2", Kind: routing.StorageKindImage, Name: testImageName, Version: "v", Reason: reason,
+		Image: &AgentImageCopyDTO{IndexDigest: imageDigest(d), Platform: "linux/amd64"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := finished.Add(-time.Minute)
+	j := routing.StorageJob{
+		ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: x.st.ID, TargetServerID: target,
+		PackageID: "spk_img2", PackageSnapshot: string(snap), BytesTotal: 100, CreatedAt: started, StartedAt: &started,
+		FinishedAt: &finished, ErrorCode: code,
+	}
+	if err := x.e.routes.CreateStorageJob(x.e.ctx, j); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPreCopyQueuesForOlderDefinitions: with 2.17.0 (imageDigest("9")) the
+// latest ready version, each server running a definition on 2.16.1 gets one
+// pre-copy of it, as the image-rollout system; a server already on 2.17.0
+// gets none, and a second pass queues nothing. The delivered version stays
+// held as next until a definition runs it.
+func TestPreCopyQueuesForOlderDefinitions(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64")
+	x.definition(t, "wlc_a", x.wl1.ID, testImageRef("1"))
+	x.definition(t, "wlc_b", x.wl1.ID, testImageRef("1"))
+	x.agentDefinition(t, "wlc_c", x.wl2.ID, testImageRef("1"), nil)
+	x.definition(t, "wlc_d", wl3.ID, testImageRef("9"))
+	x.preCopyPass(t, x.e.now)
+	for _, srv := range []routing.AIServer{x.wl1, x.wl2} {
+		jobs := x.preCopyJobs(t, srv.ID)
+		if len(jobs) != 1 {
+			t.Fatalf("pre-copies onto %s = %+v, want one", srv.ID, jobs)
+		}
+		if _, digest, _ := imageCopyVersion(jobs[0]); digest != imageDigest("9") || jobs[0].InitiatedBy != "system:image-rollout" ||
+			jobs[0].PackageID != "spk_img2" || jobs[0].State != routing.StorageJobRunning {
+			t.Fatalf("pre-copy onto %s = %+v (digest %s)", srv.ID, jobs[0], digest)
+		}
+	}
+	if jobs, _ := x.e.routes.StorageJobsByTargetKind(x.e.ctx, wl3.ID, routing.StorageJobCopy, false, 0); len(jobs) != 0 {
+		t.Fatalf("copies onto the server on the latest version = %+v", jobs)
+	}
+	x.preCopyPass(t, x.e.now.Add(time.Minute))
+	if a, b := x.preCopyJobs(t, x.wl1.ID), x.preCopyJobs(t, x.wl2.ID); len(a) != 1 || len(b) != 1 {
+		t.Fatalf("a second pass queued more: %d, %d", len(a), len(b))
+	}
+	// Delivered and present: nothing new is queued, and the version is held
+	// as next until a definition runs it.
+	job := x.preCopyJobs(t, x.wl1.ID)[0]
+	if err := x.e.routes.FinishStorageJob(x.e.ctx, job.ID, routing.StorageJobDone, x.e.now, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	x.entries[x.wl1.ID] = append(x.entries[x.wl1.ID], WorkloadImageEntry{Image: testImageRef("9"), State: "present"})
+	x.noteCaps(x.wl1.ID)
+	x.preCopyPass(t, x.e.now.Add(2*time.Minute))
+	if jobs := x.preCopyJobs(t, x.wl1.ID); len(jobs) != 1 {
+		t.Fatalf("pre-copies after delivery = %+v", jobs)
+	}
+	held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl1.ID)
+	if err != nil || !slices.Contains(held, AgentHeldImageDTO{Image: testImageRef("9"), Reason: HeldReasonNext}) {
+		t.Fatalf("held = %+v, %v", held, err)
+	}
+}
+
+// TestPreCopySkipsRefusedAndRecentFailure: a server whose verdict refuses
+// the copy gets none; neither does one where a pre-copy of the version
+// failed (or its import failed on the agent) less than an hour ago. A
+// failure of another reason, of another version or an hour old does not
+// hold a pre-copy back.
+func TestPreCopySkipsRefusedAndRecentFailure(t *testing.T) {
+	x := newSwitchFixture(t)
+	wl3 := x.addWorkloadServer(t, "srv_wl3", "linux-x86_64")
+	wl4 := x.addWorkloadServer(t, "srv_wl4", "linux-x86_64")
+	wl5 := x.addWorkloadServer(t, "srv_wl5", "linux-x86_64")
+	for i, srv := range []string{x.wl1.ID, x.wl2.ID, wl3.ID, wl4.ID, wl5.ID} {
+		x.definition(t, "wlc_"+strconv.Itoa(i), srv, testImageRef("1"))
+	}
+	// wl1: the allowlist refuses the image.
+	x.verdicts[x.wl1.ID] = map[string]bool{testImageName: false}
+	x.noteCaps(x.wl1.ID)
+	// wl2: a pre-copy failed 30 minutes ago.
+	x.preCopyJobAt(t, "sjb_fail_wl2", x.wl2.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-30*time.Minute))
+	// wl3: a pre-copy was delivered 10 minutes ago, but its import failed.
+	x.preCopyJobAt(t, "sjb_import_wl3", wl3.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobDone, "", x.e.now.Add(-10*time.Minute))
+	x.entries[wl3.ID] = []WorkloadImageEntry{{Image: testImageRef("9"), State: "failed", Code: "image.import_mismatch"}}
+	x.noteCaps(wl3.ID)
+	// wl4: a rollout of the version and a pre-copy of another version failed
+	// recently, a pre-copy of the version an hour ago.
+	x.preCopyJobAt(t, "sjb_rollout_wl4", wl4.ID, "9", ImageCopyReasonRollout, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
+	x.preCopyJobAt(t, "sjb_other_wl4", wl4.ID, "1", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-5*time.Minute))
+	x.preCopyJobAt(t, "sjb_old_wl4", wl4.ID, "9", ImageCopyReasonPreCopy, routing.StorageJobFailed, "copy.failed", x.e.now.Add(-2*time.Hour))
+	x.preCopyPass(t, x.e.now)
+	// The copies the passes queued: a source releases only so many at once.
+	queued := func(serverID string) int {
+		n := 0
+		for _, j := range x.preCopyJobs(t, serverID) {
+			if !routing.IsTerminalStorageJobState(j.State) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		srv  string
+		want int
+	}{{x.wl1.ID, 0}, {x.wl2.ID, 0}, {wl3.ID, 0}, {wl4.ID, 1}, {wl5.ID, 1}} {
+		if got := queued(c.srv); got != c.want {
+			t.Fatalf("pre-copies queued onto %s = %d, want %d", c.srv, got, c.want)
+		}
+	}
+	// An hour after the failures, wl2 and wl3 get theirs; the refusal stays.
+	x.preCopyPass(t, x.e.now.Add(time.Hour))
+	for _, c := range []struct {
+		srv  string
+		want int
+	}{{x.wl1.ID, 0}, {x.wl2.ID, 1}, {wl3.ID, 1}} {
+		if got := queued(c.srv); got != c.want {
+			t.Fatalf("an hour later, pre-copies queued onto %s = %d, want %d", c.srv, got, c.want)
+		}
+	}
+}
+
+// TestPreCopyIgnoresRegistryDefinitions: a definition on a registry image
+// takes no part, even one naming the digest of an older catalog version;
+// nor does a catalog reference of a name the catalog does not know.
+func TestPreCopyIgnoresRegistryDefinitions(t *testing.T) {
+	x := newSwitchFixture(t)
+	x.definition(t, "wlc_reg", x.wl1.ID, "registry.example/"+testImageName+"@"+imageDigest("1"))
+	x.definition(t, "wlc_unknown", x.wl2.ID, routing.ImageReference("other-image", imageDigest("1")))
+	x.preCopyPass(t, x.e.now)
+	for _, srv := range []string{x.wl1.ID, x.wl2.ID} {
+		if jobs, _ := x.e.routes.StorageJobsByTargetKind(x.e.ctx, srv, routing.StorageJobCopy, false, 0); len(jobs) != 0 {
+			t.Fatalf("copies onto %s = %+v", srv, jobs)
+		}
+	}
 }

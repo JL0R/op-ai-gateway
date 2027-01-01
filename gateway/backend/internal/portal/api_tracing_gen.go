@@ -3473,6 +3473,18 @@ func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1
 	return _d.API.PollVendorAccountDeviceConnect(ctx, t1, s1)
 }
 
+func (_d *APIWithTracing) PreCopyWorkloadImages(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PreCopyWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PreCopyWorkloadImages(ctx, t1)
+}
+
 func (_d *APIWithTracing) PrepareAgentStart(ctx context.Context, t1 auth.Token, a1 AgentStartInput) (a2 AgentStartPlan, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PrepareAgentStart")
 	defer span.End()

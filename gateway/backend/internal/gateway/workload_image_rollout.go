@@ -13,11 +13,11 @@ import (
 // runs its passes.
 const workloadImageRolloutInterval = time.Minute
 
-// RunWorkloadImageRollout runs the workload image switch passes and the
-// reference image import every workloadImageRolloutInterval until ctx is
-// cancelled; the caller runs it in its own goroutine. The import also runs
-// once at the start, so the build manifest is read then; a manual import
-// streams under ctx as well.
+// RunWorkloadImageRollout runs the workload image switch passes, the
+// reference image import and the pre-copy every
+// workloadImageRolloutInterval until ctx is cancelled; the caller runs it in
+// its own goroutine. The import also runs once at the start, so the build
+// manifest is read then; a manual import streams under ctx as well.
 func (s *Server) RunWorkloadImageRollout(ctx context.Context) {
 	s.refImages.setLoopContext(ctx)
 	s.startReferenceImageImport(ctx, time.Now().UTC(), false)
@@ -41,11 +41,14 @@ func (s *Server) runWorkloadImageRollout(ctx context.Context, ticks <-chan time.
 
 // workloadImageRolloutPass runs the passes in order at now: the queued
 // switches whose target became ready, the auto-switch, the confirmation of
-// switches waiting for idle, the auto-rollback, and the reference image
-// import (started in the background, referenceImportPass). One pass's error
-// is logged and does not stop the later ones. Each switch pass is a
-// portal.API method, so it gets its span from the tracing decorator; so do
-// the import's plan and outcome calls.
+// switches waiting for idle, the auto-rollback, the reference image import
+// (started in the background, referenceImportPass), and the pre-copy of
+// each image's latest ready version onto the servers whose definitions run
+// an older one (a version the import just made ready is pre-copied by a
+// later pass). One pass's error is logged and does not stop the later ones.
+// Each switch pass and the pre-copy is a portal.API method, so it gets its
+// span from the tracing decorator; so do the import's plan and outcome
+// calls.
 func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 	if s.Portal == nil {
 		return
@@ -59,6 +62,7 @@ func (s *Server) workloadImageRolloutPass(ctx context.Context, now time.Time) {
 		{"confirm_idle", s.Portal.ConfirmIdleImageSwitches},
 		{"rollback_failed", s.Portal.RollBackFailedImageSwitches},
 		{"reference_import", s.referenceImportPass},
+		{"pre_copy", s.Portal.PreCopyWorkloadImages},
 	}
 	for _, p := range passes {
 		if ctx.Err() != nil {
