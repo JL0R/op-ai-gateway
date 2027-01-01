@@ -1281,9 +1281,14 @@ type copyDerivation struct {
 }
 
 // copyPastPull reports whether a copy in phase is past its pull: the target
-// installs (or runs the install script) and dials the source no more.
+// installs (runs the install script, or imports and prepares an image) and
+// dials the source no more.
 func copyPastPull(phase string) bool {
-	return phase == "installing" || phase == "scripting"
+	switch phase {
+	case "installing", "scripting", transferPhaseImporting, transferPhasePreparing:
+		return true
+	}
+	return false
 }
 
 // noteCopyPhase records the newest phase the target reported for a running

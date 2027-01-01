@@ -183,6 +183,8 @@ var diskDirKinds = map[string]struct{}{
 	"storage_binaries": {}, "storage_models": {},
 	"install_binaries": {}, "install_models": {},
 	"storage_mirror": {}, "storage_areas": {},
+	// The image root of a workload host and Docker's data root.
+	"workload_images": {}, "docker_root": {},
 }
 
 // knownDiskDirs keeps the known dir kinds of one disk report, in order, with

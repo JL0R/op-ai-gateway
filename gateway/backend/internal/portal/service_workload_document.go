@@ -98,6 +98,14 @@ type AgentWorkloadDocumentDTO struct {
 	// IsolationPolicy is "vm" while the server's policy is vm only (the agent
 	// refuses any entry that is not vm), omitted for the default container.
 	IsolationPolicy string `json:"isolation_policy,omitempty"`
+	// HeldImages are the storage-delivered images the agent keeps beyond
+	// the containers' own (heldImagesFor), ImageNames the catalogued image
+	// names it reports an allowlist verdict for (catalogImageNames). Both
+	// are set only for an agent declaring AgentFeatureWorkloadImages and
+	// omitted when empty, so any other agent's document is unchanged; they
+	// enter the ETag, never a spec_hash.
+	HeldImages []AgentHeldImageDTO `json:"held_images,omitempty"`
+	ImageNames []string            `json:"image_names,omitempty"`
 	// AwaitsAgentFeatures marks a document derived while the agent's feature
 	// declaration is unknown (after a gateway start): it is held (503), never
 	// served, and never part of the wire form.
@@ -802,6 +810,9 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 			return AgentWorkloadDocumentDTO{}, err
 		}
 		doc.Containers = append(doc.Containers, entry)
+	}
+	if err := s.addWorkloadImageKeys(ctx, serverID, &doc); err != nil {
+		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
 	}
 	doc.ETag = agentWorkloadDocumentETag(doc)
 	return doc, nil

@@ -329,6 +329,24 @@ type AgentCopyJobDTO struct {
 	// only because a dependant needs it (dependencyJobs): the agent removes
 	// such a package again once its last dependant is deleted.
 	AsDependency bool `json:"as_dependency,omitempty"`
+	// Image is the one platform of an image package the copy delivers (the
+	// agent's transfer.ImageCopy); set exactly for a copy of kind image, for
+	// an agent declaring AgentFeatureWorkloadImages. The target fetches only
+	// that platform's manifest, config and layers, plus the index.
+	Image *AgentImageCopyDTO `json:"image,omitempty"`
+}
+
+// AgentImageCopyDTO names the platform variant of an image package a copy
+// delivers: the image's index digest, the platform ("linux/amd64" or
+// "linux/arm64"), that platform's manifest and config digests, and Bytes,
+// the platform's manifest, config and layer bytes. The agent's JSON
+// (transfer.ImageCopy) is the contract.
+type AgentImageCopyDTO struct {
+	IndexDigest    string `json:"index_digest"`
+	Platform       string `json:"platform"`
+	ManifestDigest string `json:"manifest_digest"`
+	ConfigDigest   string `json:"config_digest"`
+	Bytes          int64  `json:"bytes"`
 }
 
 // AgentDependencyRef names a shared package an agent must have installed: the
@@ -536,6 +554,11 @@ type AgentGitHubAssetDTO struct {
 
 // Job phases an agent reports (server-agent/internal/transfer PhaseDone ...).
 const (
+	// transferPhaseImporting and transferPhasePreparing follow an image
+	// copy's verified bytes: the load into the local Docker image store and
+	// the VM rootfs prepared ahead.
+	transferPhaseImporting = "importing"
+	transferPhasePreparing = "preparing"
 	transferPhaseDone      = "done"
 	transferPhaseFailed    = "failed"
 	transferPhaseCancelled = "cancelled"
@@ -597,6 +620,11 @@ type StorageJobSnapshot struct {
 	// dependant (the agent entry's as_dependency). Additive; absent on every
 	// other job.
 	AsDependency bool `json:"as_dependency,omitempty"`
+	// Image is, on a copy of an image package, the platform variant it
+	// delivers (the copy entry's image): the job's own record of the version
+	// it sends, which heldImagesFor reads. Additive; absent on every other
+	// job.
+	Image *AgentImageCopyDTO `json:"image,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -787,6 +815,9 @@ type InstallCaps struct {
 	// install root (they count only for an agent declaring
 	// AgentFeatureInstallWSLTargets).
 	Targets []InstallTarget `json:"targets,omitempty"`
+	// ImagesDir is whether the agent has an image root configured, so it
+	// can receive workload images.
+	ImagesDir bool `json:"images_dir,omitempty"`
 }
 
 // InstallTarget is one copy target of an agent (mirrors the agent's
@@ -829,7 +860,8 @@ func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer)
 // ValidTransferPhase reports whether p is a job phase an agent may report.
 func ValidTransferPhase(p string) bool {
 	switch p {
-	case "queued", "transferring", "verifying", "extracting", "installing", "scripting", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
+	case "queued", "transferring", "verifying", "extracting", "installing", "scripting",
+		transferPhaseImporting, transferPhasePreparing, transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
 		return true
 	}
 	return false

@@ -284,22 +284,8 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 		} else if err != nil {
 			return workloadImageCatalog{}, err
 		}
-		pkgs, err := s.routes.StoragePackagesByServer(ctx, srv.ID)
-		if err != nil {
+		if err := s.addCatalogImagePackages(ctx, srv.ID, only, cat.images, byKey); err != nil {
 			return workloadImageCatalog{}, err
-		}
-		for _, p := range pkgs {
-			if p.Kind != routing.StorageKindImage || !slices.Contains(workloadImageCatalogStates, p.State) || (only != "" && p.Name != only) {
-				continue
-			}
-			key := imageVersionKey(p)
-			v := byKey[key]
-			if v == nil {
-				v = &workloadImageVersion{}
-				byKey[key] = v
-				cat.images[p.Name] = append(cat.images[p.Name], v)
-			}
-			v.copies = append(v.copies, p)
 		}
 	}
 	if len(byKey) == 0 {
@@ -321,13 +307,66 @@ func (s *Service) loadWorkloadImageCatalog(ctx context.Context, principal auth.T
 			})
 		}
 	}
-	for _, versions := range cat.images {
+	settleImageVersions(cat.images)
+	return cat, nil
+}
+
+// addCatalogImagePackages adds the image packages of the storage server
+// serverID in a catalog state (of name only, when set) to images, merged
+// into versions by imageVersionKey through byKey.
+func (s *Service) addCatalogImagePackages(ctx context.Context, serverID, only string, images map[string][]*workloadImageVersion, byKey map[string]*workloadImageVersion) error {
+	pkgs, err := s.routes.StoragePackagesByServer(ctx, serverID)
+	if err != nil {
+		return err
+	}
+	for _, p := range pkgs {
+		if p.Kind != routing.StorageKindImage || !slices.Contains(workloadImageCatalogStates, p.State) || (only != "" && p.Name != only) {
+			continue
+		}
+		key := imageVersionKey(p)
+		v := byKey[key]
+		if v == nil {
+			v = &workloadImageVersion{}
+			byKey[key] = v
+			images[p.Name] = append(images[p.Name], v)
+		}
+		v.copies = append(v.copies, p)
+	}
+	return nil
+}
+
+// settleImageVersions settles every version of images and sorts each
+// image's versions newest first.
+func settleImageVersions(images map[string][]*workloadImageVersion) {
+	for _, versions := range images {
 		for _, v := range versions {
 			v.settle()
 		}
 		slices.SortFunc(versions, newestImageVersionFirst)
 	}
-	return cat, nil
+}
+
+// allImageVersions is the catalog of every storage server, unfiltered: the
+// versions of each image by name, settled and sorted newest first. It is
+// for the gateway's own decisions (the workload document), never shown to a
+// caller, who sees loadWorkloadImageCatalog.
+func (s *Service) allImageVersions(ctx context.Context) (map[string][]*workloadImageVersion, error) {
+	servers, err := s.routes.AIServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	images := map[string][]*workloadImageVersion{}
+	byKey := map[string]*workloadImageVersion{}
+	for _, srv := range servers {
+		if !srv.HasRole(routing.ServerRoleStorage) {
+			continue
+		}
+		if err := s.addCatalogImagePackages(ctx, srv.ID, "", images, byKey); err != nil {
+			return nil, err
+		}
+	}
+	settleImageVersions(images)
+	return images, nil
 }
 
 // imageManagedDefinitions are the container definitions the caller manages:

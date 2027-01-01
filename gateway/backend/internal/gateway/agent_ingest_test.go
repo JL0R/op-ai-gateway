@@ -262,3 +262,12 @@ func TestVendorlessReportKeepsStoredLegacyVendor(t *testing.T) {
 		t.Fatalf("spec GPU vendors = %v, want [nvidia] untouched", got)
 	}
 }
+
+// TestKnownDiskDirsWorkloadImages: the image root and Docker's data root of a
+// workload host are known dir kinds.
+func TestKnownDiskDirsWorkloadImages(t *testing.T) {
+	got := knownDiskDirs([]string{"workload_images", "docker_root", "bogus", "workload_images"})
+	if !slices.Equal(got, []string{"workload_images", "docker_root"}) {
+		t.Fatalf("dirs = %v", got)
+	}
+}
