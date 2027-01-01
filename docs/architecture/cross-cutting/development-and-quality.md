@@ -232,8 +232,9 @@ reports success on a broken corpus is worse than no checker.
   packer `server-agent/cmd/op-image-pack` and its packages, [Workload Images §19](workload-images.md#19-the-reference-build-and-the-automatic-import)):
   - **`agent-image-changes`** is the path filter of the other two. It runs on every push to `main` and, elsewhere,
     only when a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/`,
-    `gateway-connect/`, `gateway/deploy/Dockerfile.agent-builder` (or its ignore file), `server-agent/cmd/op-image-pack/`,
-    `server-agent/internal/imagepack/`, `server-agent/internal/ociimage/` or `ci.yml`. It needs the history
+    `gateway-connect/`, `gateway/deploy/Dockerfile.agent-builder` (or its ignore file), `gateway/deploy/build-agents.sh`
+    (or its test), `server-agent/cmd/op-image-pack/`, `server-agent/internal/imagepack/`,
+    `server-agent/internal/ociimage/`, `server-agent/internal/ocipull/` or `ci.yml`. It needs the history
     (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a diff that errors, runs everything. The later
     steps of both jobs carry `if: env.IMAGE_CHECKS == 'true'`.
   - **`agent-image`** checks that the agent-codex stages are the same block in both Dockerfiles
@@ -241,7 +242,9 @@ reports success on a broken corpus is worse than no checker.
     `repro_diff.sh`. It builds the reference agent image (`docker build -f images/agent-codex/Dockerfile -t
     op-agent-codex:ci .` from the repository root, no push; the build context is the root and `Dockerfile.dockerignore`
     admits only `gateway-connect/` and `images/agent-codex/`), builds the `agent-codex` stage of
-    `Dockerfile.agent-builder` to a root filesystem tar and packs it with `op-image-pack pack`, and runs the
+    `Dockerfile.agent-builder` to a root filesystem tar and packs it with `op-image-pack pack`, runs the shell
+    cases of `gateway/deploy/build-agents.test.sh` (the builder's `build_images`: the swap of a rebuilt layout,
+    a stale staging directory, world-readable layout files), and runs the
     **drift check**: `drift_check.sh` holds the Docker-built image against `images/agent-codex/image.json` (entrypoint,
     user, working directory, environment, labels) and against the packed layer (path, type, mode, owner, size and
     link target of every entry), so the two Dockerfiles cannot drift apart unnoticed. It then loads the **packed**
@@ -262,9 +265,9 @@ reports success on a broken corpus is worse than no checker.
     `var/lib/dpkg/status`, or an npm `package.json` under `usr/local/lib/node_modules`, present on both sides with
     other content. A tolerated difference is not silent:
     the step prints a `::warning::` annotation and writes the counts and the lists to the step summary. Any other
-    difference, or a difference in the config or manifest with no file difference, fails the job. **The first CI
-    result of this job is still to come** (the branch that added it is not pushed yet): whether the builds really
-    pack to one digest, or only to one modulo the tolerated files, is not known until it has run.
+    difference, or a difference in the config or manifest with no file difference, fails the job. Whether the
+    builds pack to one digest exactly, or only to one modulo the tolerated files, is what the job's step summary
+    shows on each run.
 - **Docs job**: `sh scripts/check-docs.test.sh` then `./scripts/check-docs.sh`
   ([§4.1](#41-documentation-consistency-make-lint-docs)). No toolchain setup —
   it needs only the checkout.

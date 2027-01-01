@@ -19498,6 +19498,8 @@ catalog, what identifies it, what a definition calls it and what keeps the volum
   against its digest, skips attestation manifests and platforms other than `linux/amd64` and
   `linux/arm64`, and writes a **canonical index** over the accepted platforms. The digest of that
   index is the image's identity, so one image has one digest whatever tool produced the archive.
+  A zstd-compressed layer is refused at upload (`image.media_type`): the workload servers' agent
+  reads gzip and uncompressed layers only.
 - **A definition names an image as `op-images.invalid/<name>@sha256:<canonical index digest>`.** `.invalid`
   is reserved (RFC 2606) and never resolves, so the reference cannot reach a real registry by accident;
   the one index digest serves every platform. A definition on that host must be exactly this form
@@ -19547,7 +19549,8 @@ moves, which servers would refuse the image and why. The agent's allowlist
   onto a workload server whose agent declares `workload_images` (agent 0.43.0). The copy entry
   carries the host's platform variant, and the target pulls only the index and that platform's
   manifest, config and layers from the storage listener, each verified against its digest, into
-  its own image root (`workload_image_dir`). The gateway accepts the done report as a subset of
+  its own image root (`workload_image_dir`, derived from the runtime cache file on Linux only and
+  set explicitly elsewhere). The gateway accepts the done report as a subset of
   the layout: the layout files, the index, the platform's manifest and config, 1 up to the
   platform's layer count of other blobs (a repeated layer is pulled once), and never another
   platform's manifest or config. The storage catalog's own copy refuses image packages.
@@ -19641,12 +19644,17 @@ MCP container.
   default for an agent template created on a catalog image (a new template defaults to the latest
   `agent-codex`), off for every other definition. It never downgrades, skips a version that failed
   on the server, and records `copy.agent_too_old` once per definition and version for an agent
-  that cannot apply when idle.
+  that cannot apply when idle. A newer latest supersedes a queued auto switch that is stale (its
+  target is no longer the latest), and a queued switch whose target failed on the server is a
+  listed problem (`switch_blocked`), so a version that never arrives cannot block a newer one.
 - **Auto-rollback:** an auto switch whose new image reaches `start_failed`, `crashed` or
-  `backoff` (not an offline agent, an unusable backend, an admission wait or an operator's stop)
-  within the startup timeout plus 5 minutes, judged from when the new spec was sent, is switched
-  back; the auto switch is marked `rolled_back` only once the rollback is applied or queued, and
-  its version counts as failed on that server until a person switches to it. A manual switch is
+  `backoff` for one of the image's own start reasons (not an offline agent, an unusable backend,
+  an admission wait, a volume or sync failure or an operator's stop) within the startup timeout
+  plus 5 minutes, **counted from the new image's first start** and only from what belongs to the
+  new image, is switched back. The rollback of an agent definition goes through the idle gate like
+  any other switch of it: the automatic path never ends a live session, so it may wait. The auto
+  switch is marked `rolled_back` once the rollback is applied or queued behind the gate, and its
+  version counts as failed on that server until a person switches to it. A manual switch is
   never rolled back automatically.
 - **The version a rollback needs stays:** the workload document holds the latest applied switch's
   catalog from-image as `rollback` and every open switch's target as `next`, and storage retention

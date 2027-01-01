@@ -276,7 +276,7 @@ whole document each time:
   back with the new document. The document is `Cache-Control: no-store` like the secrets it carries.
 - **`held_images`** and **`image_names`** are sent only to an agent that declares `workload_images`
   ([Workload Images §12](workload-images.md#12-held-images-and-collection)): the storage-delivered
-  references the agent must keep although no entry names them (`{image, reason}`, reason `next`),
+  references the agent must keep although no entry names them (`{image, reason}`, reason `next` or `rollback`),
   and the catalogued image names it reports its allowlist verdict for. Both are omitted otherwise,
   so the document of any other agent is byte for byte unchanged; neither enters a `spec_hash`, both
   enter the ETag. A server without an enabled kind still carries them (and no containers).

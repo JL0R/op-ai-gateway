@@ -3821,8 +3821,10 @@ structured `slog` line per state change or step**, so the Logs view above shows 
 an image. The message is `workload image: <step>`, where the step is a fixed phrase (for example
 `copy queued`, `copy stalled`, `missing on the server, copying it again`,
 `still missing after the self-heal copies`, `problem dismissed`, `import: imported`,
-`retention: package deleted`, `rollout pass failed: <pass>`). The attributes, each left out when
-empty:
+`retention: package deleted`, `rollout pass failed: <pass>`). The retention's skip lines put a
+fixed code in `code` (`retention.referenced`, `retention.held`, `retention.busy`,
+`retention.has_dependants`, `retention.not_found` or `retention.skipped`), never a sentence. The
+attributes, each left out when empty:
 
 | Attribute | Value |
 |---|---|
@@ -3848,7 +3850,9 @@ rollout loop (once a minute) runs under its own span
 `heal_drift`. The seven passes that are `portal.API` methods also have their generated decorator
 span (`portal.Service.<Method>`), which nests under the pass span, so a pass is one trace root; the
 reference import is no portal method and has only the pass span and the spans of the calls it
-makes. A failed pass records the error and an error status on its span, and writes the line
+makes. Each import it starts runs in the background under its **own root span
+`gateway.WorkloadImageImport`**, linked to the pass span, so the import's calls do not hang below a
+pass that has already ended. A failed pass records the error and an error status on its span, and writes the line
 `workload image: rollout pass failed: <pass>` with a fixed `code`.
 
 ## 8.6 Audio performance benchmarks

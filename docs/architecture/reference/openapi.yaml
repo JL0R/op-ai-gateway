@@ -8155,7 +8155,7 @@ paths:
       tags: [portal]
       summary: Preview or apply an image version switch of container definitions
       description: >
-        Body {definition_ids: [...], name, to_version}: 1 to 64 safe-segment
+        Body {definition_ids: [...], name, to_version, image_auto_update?}: 1 to 64 safe-segment
         definition ids (a repeat counts once), an image name and a version
         (empty for the latest ready one), else 400
         workload_image.switch_invalid; a body that is no JSON object is 400
@@ -8176,7 +8176,10 @@ paths:
         agent definition's live sessions and any other definition's live
         instances end), else queued with its copy (as system:image-rollout,
         reason switch); a refused definition and one already on the target
-        get none. Answers 200 {data: [{id, container_id, server_id,
+        get none. The optional boolean image_auto_update also sets each
+        definition's auto-update (also one already on the target, which gets
+        no switch; a refused definition gets nothing); absent, it stays as it
+        is. Answers 200 {data: [{id, container_id, server_id,
         image_name, from_image, from_version, to_image, to_version, mode,
         state, initiated_by, error_code, created_at, updated_at,
         applied_at}]}. A GET of this path is the detail of an image named
@@ -8305,17 +8308,20 @@ paths:
       summary: The open problems of the workload images
       description: >
         200 {data: [{key, kind, severity, code, server_id?, server_name?,
-        image?, version?, definition_id?, job_id?, switch_id?, remedy, since,
-        actions, retry_at?}]}: every open, not dismissed problem the caller
+        image?, version?, definition_id?, definition_name?, latest_version?,
+        job_id?, switch_id?, remedy, since, actions, retry_at?}]}: every open, not dismissed problem the caller
         sees, computed from the persisted states on every read; problems
         before info rows, then by kind, server name, image and version. kind is
         build_error, import_failed, no_image_storage, copy_failed, stalled,
-        drift_exhausted, auto_rollback, waiting_idle, predicted_refusal or
-        old_version; severity is problem, or info (old_version only, not
+        drift_exhausted, auto_rollback, waiting_idle, switch_blocked,
+        predicted_refusal or old_version; severity is problem, or info (old_version only, not
         counted by the badge). key is kind|server|subject|code|id and changes
         when the problem recurs. remedy is a fixed English text. actions is a
-        list (never null) of retry, switch_now and dismiss that this caller may
-        run. retry_at is, on an import_failed row whose image backs off, when
+        list (never null) of retry, switch_now, switch and dismiss that this
+        caller may run (switch, on an old_version row, is the offer to open
+        the switch dialog for definition_id and latest_version; it has no
+        endpoint of its own). definition_name and latest_version are set on
+        rows about a definition. retry_at is, on an import_failed row whose image backs off, when
         the next automatic attempt is due. 409 workload.module_disabled or
         storage.module_disabled.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]

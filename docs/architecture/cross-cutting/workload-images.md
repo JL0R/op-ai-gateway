@@ -254,7 +254,9 @@ the canonical layout in the job's staging directory:
   than `linux/amd64` and `linux/arm64` are **skipped** and their blobs dropped; an `arm64`
   variant of `""` or `v8` is accepted as `arm64`;
 - every blob must match its digest and the sizes the documents declare; every manifest's config
-  and layers must be present; media types must be known; a layer with external URLs is refused;
+  and layers must be present; media types must be known (a zstd-compressed layer is **refused at
+  upload** with `image.media_type`, because a workload server's agent reads gzip and uncompressed
+  layers only); a layer with external URLs is refused;
 - only regular files and the `blobs` directories are accepted (a symlink, a duplicate name or any
   other path is `image.unexpected_entry`);
 - the limits are 512 blobs, 64 GiB in total and 4 MiB per document;
@@ -361,11 +363,11 @@ The catalog routes answer `GET` only, the rollout and switch routes `POST` only,
 | `GET /api/portal/workload-images` | `{"data":[…]}`, one item per image name, ordered by name: `name`, `latest_version` (empty while none is ready), `latest_index_digest`, `versions`, `platforms` (of the latest version), `in_use`, `problems` (the open problems of the image the caller sees, info rows not counted, [§18.4](#184-the-problems-list)) |
 | `GET /api/portal/workload-images/{name}` | One image: `name`, `latest_version` and `versions[]` newest first, each with `version`, `reference`, `index_digest`, `image` (the package's image metadata), `created_at`, `storage[]` (`server_id`, `server_name`, `package_id`, `state`), `used_by[]` (`container_id`, `name`, `workload_type`, `server_id`, `server_name`, `image_auto_update`, `latest_applied_switch`, [§17.8](#178-moving-onto-the-catalog-hints-and-the-picker)) and `servers[]`, the version's row of the matrix ([§13](#13-states-and-the-matrix)) |
 | `POST /api/portal/workload-images/{name}/versions/{version}/rollouts` | Body `{"server_ids":[…]}`, 1 to 32 workload servers (each a safe segment; a repeated id counts once, request order kept). Answers `{"data":[…]}`, one row per server: `server_id`, `server_name`, `platform` (the image platform the server would receive, empty when its host platform is unknown), `bytes` (that platform's bytes), `eligible`, `reason` (the refusal code), `remedy` (what to do about it) and `job_id`. Without a query it is a **preview**; with `?confirm=1` every eligible row gets its queued copy job ([§8](#8-rollout-to-workload-servers)) |
-| `POST /api/portal/workload-images/switches` | Body `{"definition_ids":[…], "name", "to_version"}`: 1 to 64 definitions (each a safe segment; a repeated id counts once, request order kept), an image name, and a version (empty for the latest). Without a query a **preview**, `{"data":[…]}` with one row per definition: `definition_id`, `definition_name`, `workload_type`, `server_id`, `server_name`, `from_image`, `from_version` (empty for a reference the catalog does not know), `to_image`, `to_version`, `ready_on_server`, `wait_reason` (`image.not_ready_on_server` while the target is not ready there), `live_sessions` (an agent definition's live sessions), `live_instances` (what the agent reports pulling, starting or running), `refusal` (`image.no_platform` or `image.not_allowed`). With `?confirm=1` the switches are recorded and applied or queued, and the answer is `{"data":[…]}` with one recorded switch per definition that got one ([§17.2](#172-preview-apply-and-the-editors)) |
+| `POST /api/portal/workload-images/switches` | Body `{"definition_ids":[…], "name", "to_version", "image_auto_update"?}`: 1 to 64 definitions (each a safe segment; a repeated id counts once, request order kept), an image name, and a version (empty for the latest). Without a query a **preview**, `{"data":[…]}` with one row per definition: `definition_id`, `definition_name`, `workload_type`, `server_id`, `server_name`, `from_image`, `from_version` (empty for a reference the catalog does not know), `to_image`, `to_version`, `ready_on_server`, `wait_reason` (`image.not_ready_on_server` while the target is not ready there), `live_sessions` (an agent definition's live sessions), `live_instances` (what the agent reports pulling, starting or running), `refusal` (`image.no_platform` or `image.not_allowed`). With `?confirm=1` the switches are recorded and applied or queued, and the answer is `{"data":[…]}` with one recorded switch per definition that got one. The optional boolean `image_auto_update` also sets each definition's auto-update under the same lock (absent: unchanged) ([§17.2](#172-preview-apply-and-the-editors)) |
 | `POST /api/portal/workload-images/switches/{id}/rollback` | Rolls the switch back ([§17.7](#177-rollback)); answers the recorded rollback switch |
 | `POST /api/portal/workload-images/switches/{id}/force` | "Switch now": applies a `waiting_idle` switch at once ([§17.3](#173-who-waits-the-idle-rules-per-kind)); answers the switch |
 | `GET /api/portal/workload-image-choices` | The editors' picker: `{"data":[{name, versions:[{version, reference, built_at, latest}]}]}`, every image with a ready version with metadata, by name, versions newest first (`built_at` is what "newest" compares: the build time, else when the version was first catalogued). It shows names, versions and references only, so it needs no storage right; with the storage module off the list is empty ([§17.8](#178-moving-onto-the-catalog-hints-and-the-picker)) |
-| `GET /api/portal/workload-image-problems` | The open problems the caller sees, `{"data":[{key, kind, severity, code, server_id, server_name, image, version, definition_id, job_id, switch_id, remedy, since, actions, retry_at?}]}` ([§18.4](#184-the-problems-list)) |
+| `GET /api/portal/workload-image-problems` | The open problems the caller sees, `{"data":[{key, kind, severity, code, server_id, server_name, image, version, definition_id, definition_name?, latest_version?, job_id, switch_id, remedy, since, actions, retry_at?}]}` ([§18.4](#184-the-problems-list)) |
 | `POST /api/portal/workload-image-problems/{key}/retry`, `…/{key}/dismiss` | Run an action of a problem; `204`. `404 workload_image.problem_not_found`, `409 workload_image.problem_action_unavailable`, `409 workload_image.retry_refused` ([§18.4](#184-the-problems-list)) |
 | `GET /api/portal/workload-image-imports` | The state of the reference image import ([§19.5](#195-the-import-view-and-import-now)) |
 | `POST /api/portal/workload-image-imports` | "Import now" ([§19.5](#195-the-import-view-and-import-now)); `202` without a body |
@@ -424,7 +426,9 @@ right on the target server. A rollout needs:
 - the storage catalog read right on the **source**: the source of a copy is the first ready
   package of the version on a storage server the caller may read, by server id.
 
-The queued job records the caller as its initiator. A switch, a rollback and "switch now" need
+The queued job records the caller as its initiator. **Cancelling an image copy** onto a workload
+server (`POST /api/portal/storage-jobs/{job}/cancel`, from the matrix cell's job) needs the
+**workload right on the target**; the copies of any other kind keep the storage right. A switch, a rollback and "switch now" need
 the right to switch each definition (`authorizeImageDefinition`): an agent definition through the
 management of its agent template (`authorizeAgentTemplate`, a personal template by its creator),
 any other definition through the workload right on its server (`authorizeContainer`). Neither the
@@ -434,8 +438,8 @@ scope), which no request can name. The automatic steps (the auto-switch, the aut
 rollout loop) act as that principal too, and it is the `initiated_by` of the switches they
 record.
 
-A future problems list will live at `/api/portal/workload-image-problems`, deliberately not
-under `/workload-images/`, so an image can never be named `problems`.
+The problems list lives at `/api/portal/workload-image-problems`, deliberately not under
+`/workload-images/`, so an image can never be named `problems`.
 
 ## 7. Portal
 
@@ -444,25 +448,39 @@ storage module are on) has:
 
 - **The list**: one row per image with its latest version and the first 12 hex digits of the
   latest index digest, its platforms, how many definitions use one of its versions and how many
-  versions exist; a row opens the detail.
+  versions exist; a row opens the detail (and scrolls it into view). The list re-reads every 30
+  seconds and whenever an image import turns `imported`, so a freshly imported or uploaded image
+  shows without a reload.
 - **The detail**: the **matrix** first, then one card per version, newest first. The matrix has
   one row per version and one column per workload server that has a state for any version. A
   cell shows the state, the code's text for a failure, and the bytes: moved of total while a copy
   runs, the size once ready. A cell whose copy job names its source storage server links to
   `/storage-servers?server=<source id>&job=<job id>`. That page then opens the source's job list
   once, and the list highlights the job. A version card shows the version, the version label
-  when it differs, the origin, the date, a chip that copies the pinned reference, the platforms
-  with their size and layer count, the copies on the storage servers with their state, and the
-  definitions that use it. A version without metadata shows a pending note instead of a reference
-  and has no rollout.
+  when it differs, the origin, the catalog date, the build time and the first 12 characters of the
+  git revision of a reference build, a chip that copies the pinned reference, the platforms with
+  their size and layer count and the manifest and config digests (first 12 hex digits, each with a
+  copy button), the copies on the storage servers with their state, and the definitions that use
+  it. A version without metadata shows a pending note instead of a reference and has no rollout.
+  **While any cell is `queued`, `copying`, `verifying`, `importing` or `preparing`, the detail
+  re-reads every 5 seconds**, so the bytes moved and the state changes show by themselves; when
+  the last such cell ends, the list and the problems panel are re-read as well. A version card
+  with more than one used-by definition and an older version than the latest has **Switch all to
+  <latest>**, which opens the switch dialog with every definition of the card (up to 64; the
+  preview lists a refusal per row). The auto-update chip of a used-by row is a toggle: it sends a
+  switch request for that definition to its own version with `image_auto_update` set, so the
+  rights are those of a switch. The request supersedes the definition's open switches, as every
+  switch does ([§17.2](#172-preview-apply-and-the-editors)).
 - **The Roll out dialog** (a **Roll out** button per version card). It lists the workload servers
   the caller manages, the first 32 preselected. **Preview** then shows one row per server: the
   server, the platform it would receive, the size and the verdict. The verdict is eligible, or the
   refusal's text with its remedy; for `image.not_allowed` the exact allowlist entry
   `op-images.invalid/<name>` has a copy button. **Roll out** confirms and shows the queued jobs.
-  The detail reloads once a job was queued.
+  The detail reloads once a job was queued, and the problems panel and the navigation badge
+  follow.
 - **The upload dialog**: the storage server (only servers the caller manages whose agent
-  declares `storage_images`), the image name, the version (default the local time as
+  declares `storage_images`; a server marked as an image storage server is preselected, else the
+  first), the image name, the version (default the local time as
   `YYYYMMDD-HHMM`) and the archive file. It streams the file in chunks through the storage
   upload route, then reads the storage server's job list at one-second intervals until the job
   ends (bounded: it gives up after 30 reads in a row that do not show the job, or 1800 reads in
@@ -475,7 +493,7 @@ above the list:
 
 - **The image storage servers** (shown when the caller sees a storage server): every storage
   server with a checkbox "workload images" (the manage right writes the mark,
-  `PUT .../workload-images`) and a chip on each server the gateway imports onto by default, as
+  `PUT .../workload-images`; the checkbox is disabled for a server the caller may only read) and a chip on each server the gateway imports onto by default, as
   the import state lists them. Without a default, a notice asks to mark a server.
 - **The reference images** (shown to a caller who may read an image storage server, or when the
   problem is `image.storage_images_unsupported`; with `image.no_storage_server` the panel is
@@ -501,9 +519,13 @@ above the list:
 - **The hints**: a definition on an older catalogued version with auto-update off shows a "new
   version" badge (current and latest version, and "copied to the server first" while the latest
   is not ready there) with a **Switch** button, in the container list, in the agent template list
-  (its image column) and in the editor. A definition on a registry image the catalog has offers
-  **Move to the catalog image**; one with a latest applied switch still in effect offers
-  **Roll back**.
+  (its image column) and in the editor. A definition on a registry image the catalog has gets a
+  **move** badge with a **Move** button in the same two lists, and **Move to the catalog image**
+  in the editor; one with a latest applied switch still in effect offers **Roll back**. The
+  editor's **Switch**, **Move to the catalog image** and **Roll back** act on the *saved*
+  definition and close the form afterwards, so they stay disabled, with a "save the form changes
+  first" note, while the form has unsaved changes (any edited field, or an image or auto-update
+  value that differs from the saved one).
 - **The switch dialog** (from a hint, a move, or a used-by row of a version card in this view,
   which shows each definition's auto-update state, a **Switch** button to the latest version and
   **Roll back** on its latest applied switch) shows the preview rows: the definition, the server,
@@ -512,7 +534,18 @@ above the list:
   instances that end now) and a refusal with its remedy, the allowlist entry with a copy button
   for `image.not_allowed`. **Switch** confirms and shows each recorded switch's state; a
   `waiting_idle` switch offers **Switch now**, confirmed once more, which ends the live work. In
-  rollback mode the dialog asks to confirm and shows the rollback switch.
+  rollback mode the dialog asks to confirm and shows the rollback switch. A **move** (from the
+  editor, or the list's move badge) and the **Switch** of an old-version row in the problems panel
+  show a checkbox **Turn on auto-update**, ticked by default; while it stays ticked the request
+  carries `image_auto_update: true`, so the definition follows new versions from then on (the
+  same default as a new template). The intro says that an agent definition whose switch waits for
+  its copy also waits for its sessions to end ([§17.3](#173-who-waits-the-idle-rules-per-kind)).
+- **The problems panel** ([§18.4](#184-the-problems-list)): a row names its definition first
+  (`definition_name`), then the server, image and version. **Switch now** on a `waiting_idle` row
+  asks once more ("Yes, switch now and end live work"), as the switch dialog does. An
+  `old_version` row offers **Switch**, which opens the switch dialog for the row's definition and
+  `latest_version`. The panel re-reads after a switch, rollout, upload or storage mark made in
+  this view, and the navigation badge with it.
 
 The storage catalog offers no **Copy** action for an image package, and the storage job list
 names the phases `importing` and `preparing`. The performance view labels the disk kinds
@@ -597,9 +630,11 @@ for binaries and models ([Storage Servers §16.4](storage-servers.md#164-the-tar
 into its own **image root**.
 
 **The image root** is `workload_image_dir` (file or environment `OP_AGENT_WORKLOAD_IMAGE_DIR`,
-no flag form; [config](../reference/config-env.md)). It defaults to `images` next to the runtime
-cache file while `workload_allow_docker` or `workload_allow_qemu` is set, and is empty
-otherwise. An explicit value must be absolute and must not overlap another managed directory
+no flag form; [config](../reference/config-env.md)). **On Linux** it defaults to `images` next to
+the runtime cache file while `workload_allow_docker` or `workload_allow_qemu` is set, and is empty
+otherwise; **on Windows and macOS it is never derived** and has to be set explicitly. (A store-less
+or install-dir-less host, whose runtime cache sits in a directory the agent does not own, would
+otherwise get a derived root nobody chose.) An explicit value must be absolute and must not overlap another managed directory
 or hold the install ledger (a startup error). A derived default that collides with one turns
 images off with one warning instead, so an upgraded agent still starts. Copies stage in
 `<image root>/.staging/<job>/` and install at `<image root>/<name>/<version>/`. The image store's
@@ -675,7 +710,9 @@ which removes a record when it collects the image ([§12](#12-held-images-and-co
 
 - A committed image record of the job itself at admission skips the pull. It reserves only the
   unpacked estimate and hands the record over again; the ledger alone never makes an image job
-  `done`. A cancel while the installer closes keeps the record for the next start; a cancel of a
+  `done`. **When the image store already holds the image** (`ImageHeld`: the hand-over finished
+  before the agent stopped), the resume reserves nothing at all and the image stays: a full volume
+  must not fail a hand-over that is already done. A cancel while the installer closes keeps the record for the next start; a cancel of a
   job that left the document removes it.
 - The **startup reconcile** removes every committed image record whose job no image store entry
   holds and that the **cached** transfer document does not name. It reads only the cached
@@ -902,7 +939,7 @@ right on ([§6](#6-api)).
 | Event | Behaviour |
 |---|---|
 | Agent stopped between the commit and the end of the import | The record stays; the job, still in the document, hands it over again at start ([§9](#9-the-copy-on-the-workload-server)). A job the gateway dropped meanwhile loses its record at the startup reconcile or after the first live document |
-| Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample |
+| Agent restart | The persisted index re-attaches the Docker images by ID and the prepared VM images; every entry is re-verified at start (bounded to about 5 s) and before every sample. A **VM-prepared** entry is verified against its staged layout too (`index.json`, the platform manifest blob and the config and layer blobs it names must be regular files in `<image root>/<name>/<version>`, also on a VM-only host): a lost layout reads `missing`, and restored files read `present` again. A Docker-only entry ignores the layout |
 | Docker image pruned by hand | The entry reads `missing` in the next sample; a start of it is `image_not_delivered`. The state is `missing` while the gateway wants the version there and the sample judges the copy (else there is no state, and a new rollout is admitted). The self-heal queues a copy, within its bound ([§18.2](#182-drift-and-the-self-heal)). The new copy replaces the earlier record and layout at `<name>/<version>` ([§9](#9-the-copy-on-the-workload-server)), installs afresh and its import makes the image `present` again |
 | Docker image store switched (classic to containerd) | The entries of the old store read `missing` |
 | Image in use at collection | Docker refuses the removal; the entry is kept and retried at the next collection |
@@ -1020,7 +1057,7 @@ is the wrong disk. The image root (`workload_images`) is not affected.
 | job error | `image.digest_mismatch` | A blob's bytes do not match its digest |
 | job error | `image.blob_missing` | A manifest names a blob the archive does not hold |
 | job error | `image.manifest_invalid` | An index or manifest is malformed or disagrees with a size, digest or platform it declares |
-| job error | `image.media_type` | A media type is not one of the known OCI or Docker types |
+| job error | `image.media_type` | A media type is not one of the known OCI or Docker types, or a layer is zstd-compressed (refused at upload; re-export the image with gzip layers) |
 | job error | `image.foreign_layer` | A config or layer points at external URLs |
 | job error | `image.no_platform` | No `linux/amd64` or `linux/arm64` image in the archive |
 | job error | `image.platform_duplicate` | Two entries for one platform |
@@ -1157,6 +1194,14 @@ queued** (a store failure) fails the switch with `storage.copy_failed`, so no la
 behind its initiator's back. A copy that failed on the server is left as it is: the switch waits
 until a rollout delivers the version or a newer switch supersedes it.
 
+**A lost applied record.** The apply writes the definition's image and then records the switch
+`applied` in a separate store call (and, for a rollback, marks the reversed switch `rolled_back`).
+When the record is lost (a store error between the two), the switch still reads open while the
+definition already runs its target. The next pass that finds a switch for the same server whose
+definition image *is* its target (from-image and target differing, and not a generic `waiting_idle`
+switch, whose write is the idle write itself) records it applied ("switch found written, recorded
+applied") instead of writing it again. Until that pass the switch shows as open.
+
 **The latest applied switch** of a definition is the applied switch with the latest `applied_at`,
 then `updated_at`, then `created_at`, then the greater id. A switch applied at a time not after
 the previous one's `applied_at` is recorded a microsecond after it, so the latest is always the one
@@ -1180,7 +1225,10 @@ written.
 
 **Apply** (`?confirm=1`) plans the same way and then, under the lock, for each definition in
 request order: a refused one gets nothing; one that is gone or moved since the preview is left
-out. Its open switches are `superseded` (the latest choice wins), and one already on the target
+out. The request may carry `image_auto_update` (`true` or `false`): each definition's auto-update
+is then set first, under the same lock, **also for a definition that is already on the target**
+(which gets no switch, so this is how the catalog's toggle works); a refused definition gets
+nothing, and an omitted field leaves the value as it is. The portal sends `true` with a move. Its open switches are `superseded` (the latest choice wins), and one already on the target
 gets nothing more. Any other gets a switch initiated by the caller, `manual`, or `move` when the
 catalog does not know its image. A target **ready** on the server is **applied at once**, for
 every kind of definition: a generic or MCP definition's live instances restart on the new image,
@@ -1212,7 +1260,12 @@ the agent template editor):
   switch with its copy;
 - a change to a registry reference is written as before, with no switch;
 - a create, and a move to another server, queue the first copy of the catalog image the definition
-  runs onto its server when it is not there (reason `switch`); a refusal is logged only;
+  runs onto its server when it is not there (reason `switch`); a refusal is logged only. On a move
+  the catalog image the definition *left* on the new server does not count as pending there, and
+  the copy is queued whether or not the image was pending; a move whose catalog image is unchanged
+  but missing on the new server is delivered by that first copy plus the agent's
+  `image_not_delivered` retry. A failure to queue the copy is logged with the saving user as the
+  actor;
 - a delete cancels the definition's open switches.
 
 `image_auto_update` is a field of both editors ([§17.5](#175-auto-update)); an update that omits
@@ -1231,8 +1284,9 @@ before the `max_sessions` check) and so lands on the new instance. With a live s
 does not run: the switch turns `waiting_idle` and is tried again on every pass. Without a hub
 every apply runs at once. The gate applies to every switch of an agent definition that the rollout
 loop applies (queued `manual`, `move` and `rollback` switches, and `auto` ones). It does not apply
-to a confirmed switch whose target is ready, to "switch now", or to the rollback the auto-rollback
-applies at once.
+to a confirmed switch whose target is ready, to "switch now", or to a person's rollback. The
+**auto-rollback of an agent definition goes through the gate too**
+([§17.6](#176-auto-rollback)): it never ends a live session.
 
 **Generic and MCP definitions: the ServerAgent waits.** Only the **auto** switch waits
 ([§17.5](#175-auto-update)); any other switch applies at once, when confirmed or, after its copy,
@@ -1250,7 +1304,10 @@ the switch `applied` once a sample received at or after the image write shows th
 starting or pulling at all (a stopped container takes the new spec at its next start). Its
 `applied_at` is the confirmation; its `updated_at` stays the time the new spec was sent. The push
 that follows drops `apply`, an ETag-only change. A switch whose image write failed is written
-again by the pass.
+again by the pass. A `waiting_idle` switch whose agent **no longer declares**
+`workload_image_apply_when_idle` (an agent downgrade) is confirmed `applied` at once: an agent
+without the feature applies the written spec immediately, so the definition already runs the
+target, and failing or superseding the switch would contradict the image that is written.
 
 **"Switch now"** (`POST …/switches/{id}/force`) applies a `waiting_idle` switch at once, which
 ends the live work: an agent definition's sessions, or a generic or MCP container's old spec (the
@@ -1300,6 +1357,12 @@ an integer 0 or 1, default 0) moves a definition to the latest catalog version a
   `waiting_idle` and retried every pass); a generic or MCP definition's turns `waiting_idle` and
   writes the image with `apply: "when_idle"` ([§17.3](#173-who-waits-the-idle-rules-per-kind)), or,
   on an agent that lacks the feature, fails `copy.agent_too_old`.
+- **A newer latest supersedes a stale auto switch** (same pass, under the lock, before the
+  candidates are checked): an open queued auto switch whose target is no longer the latest, or has
+  left the catalog, is `superseded`, and the definition gets a switch to the newer latest in the
+  same pass. Without this a switch to a version that never reaches the server would block the
+  newer one forever. A queued switch whose target failed on its server stays visible as a
+  `switch_blocked` problem ([§18.4](#184-the-problems-list)).
 
 ### 17.6 Auto-rollback
 
@@ -1307,33 +1370,52 @@ An auto switch whose new image fails to start is switched back (the auto-rollbac
 minute, over the definitions on a catalog image). **A manual switch is never rolled back
 automatically.** Two cases count:
 
-- the definition's **latest applied switch, still in effect, is `auto`** and was applied no more
-  than the definition's **startup timeout plus 5 minutes** ago (`applied_at`);
+- the definition's **latest applied switch, still in effect, is `auto`** and the window
+  **startup timeout plus 5 minutes** has not ended. **The window starts at the new image's first
+  start, not at the switch**: a definition that nothing starts for hours (an `on_demand` one, an
+  agent definition with no session) is not judged, and is judged once its first start after the
+  switch happens. The first start is kept in memory per switch (the earliest wins) and is derived
+  again after a gateway restart: for an agent definition from the stored sessions created since
+  the switch was sent (when the session list is cut at its limit of 500, the send time stands
+  for the first one), for a generic or MCP definition from the container state's `since` of a
+  started state. While nothing has started, nothing is judged;
 - a generic or MCP definition's auto switch still **`waiting_idle` with its image written**, when
   the report shows the container on the switch's target: the agent took the new spec before the
-  confirmation pass saw it. No window applies here.
+  confirmation pass saw it. No window applies here, and no failure counts while the switch still
+  waits.
 
-**What counts as a failure** is judged from the agent's report, from **the time the new spec was
-sent** (the switch's `updated_at`, or its `applied_at` when earlier), so a failure of the old spec
-never counts:
+**What counts as a failure** is judged from the agent's report and counts **only what belongs to
+the new image**, from **the time the new spec was sent** (the switch's `updated_at`, or its
+`applied_at` when earlier), so a failure of the old spec never counts:
 
 - the gateway-side state of the definition must be clear: a gateway-side state such as
   `agent_offline`, `docker_not_usable` or `vm_not_usable` does not count;
-- the server's sample must have been received at or after the spec was sent;
+- the server's sample must have been received at or after the spec was sent (a generic or MCP
+  definition's instances count only in samples taken at or after `applied_at`);
 - the container is `start_failed`, `crashed` or `backoff`, with its `since` not before the spec was
-  sent and its reason none of `admission_wait`, `force_stopped`, `manual` and `idle`; or one of its
-  instances (an agent definition's per-session instances) is `start_failed` or `crashed` (an
-  instance reports no reason, so its `backoff` does not count);
+  sent **and its reason one of the start reasons of the image** (an allowlist:
+  `image_not_delivered`, `image_pull_failed`, `image_load_failed`, `image_ref_invalid`,
+  `image_not_allowed`, `image_digest_required`, `not_found`, `rootfs_prepare_failed`,
+  `start_timeout`, `exited`, `oom_killed`, `no_port`). Any other reason (`volume_lease_lost`,
+  `area_sync_failed`, `docker_unreachable`, an empty one, …) is not the image's fault and does not
+  count;
+- an agent definition's **per-session instance** that is `start_failed` or `crashed` counts only
+  when it maps to a session created since the switch. An instance reports no reason, so an
+  instance failure counts whatever its cause; its `backoff` does not count;
 - a container reported running an image other than the switch's target (`running_image`) fails
   on the old spec, which does not count.
 
 **The rollback** goes back to the auto switch's from-image: a `rollback` switch initiated by
 `system:image-rollout` is recorded (the definition's other open switches are superseded) and
-applied at once when the from-image is ready on the server (a registry reference always is), also
-for an agent definition, since its container is failing. Otherwise it is `queued` with its copy,
-and the apply-queued pass applies it once the copy is done, through the idle gate for an agent
-definition. **Only then** is the auto switch marked `rolled_back`, with the failing state as its
-`error_code`. A rollback that fails leaves the auto switch as it was for the next pass; one that
+applied at once when the from-image is ready on the server (a registry reference always is).
+**An agent definition's rollback goes through the idle gate**
+([§17.3](#173-who-waits-the-idle-rules-per-kind)): the auto-rollback never ends a live session,
+so it may wait. When it must wait, the auto switch is marked `rolled_back` (with the failing
+state as its `error_code`) and the rollback switch, `waiting_idle`, is applied by the
+apply-queued pass once the definition is idle. A from-image not ready on the server makes the
+rollback `queued` with its copy; the apply-queued pass applies it once the copy is done (through
+the idle gate for an agent definition), and **only then** is the auto switch marked
+`rolled_back`, with the failing state as its `error_code`. A rollback that fails leaves the auto switch as it was for the next pass; one that
 wrote the definition's image before it failed took effect, and the auto switch is marked. A
 queued rollback whose copy cannot be queued puts the auto switch back as it was. A `rolled_back`
 auto switch marks its version **failed on that server** ([§17.5](#175-auto-update)) until a person
@@ -1484,8 +1566,9 @@ There are no maintenance windows: a definition that is never idle waits.
 `{"data":[…]}`. It is computed from the persisted states on every read; **only the dismissals are
 stored** (`workload_image_problem_dismissals`, [Data Model](../reference/data-model.md)). A row has
 `key`, `kind`, `severity` (`problem`, or `info`), `code`, `server_id`, `server_name`, `image`,
-`version`, `definition_id`, `job_id`, `switch_id`, a fixed English `remedy`, `since` and `actions`
-(never null). The list shows problems before info rows, then by kind in the order below, server name,
+`version`, `definition_id`, `definition_name` and `latest_version` (both only where the row is
+about a definition: a switch row, and an `old_version` row with the catalog's latest version),
+`job_id`, `switch_id`, a fixed English `remedy`, `since` and `actions` (never null). The list shows problems before info rows, then by kind in the order below, server name,
 image and version.
 
 | Kind | Code | Open while | Actions |
@@ -1498,8 +1581,9 @@ image and version.
 | `drift_exhausted` | `image.drift_retries_exhausted` | the self-heal bound is used up | retry |
 | `auto_rollback` | the state that rolled the switch back (`start_failed`, `crashed`, `backoff`) | a definition's newest automatic switch is `rolled_back` | dismiss |
 | `waiting_idle` | `image.switch_waiting_idle` | a switch has waited for idle more than 24 hours | switch now |
-| `predicted_refusal` | the verdict the pre-copy meets (`image.not_allowed`, `image.no_platform`, `install.no_space`, `image.server_offline`, `copy.agent_too_old`, `copy.kind_not_configured`, `image.no_source`, …) | a server whose definitions run an older version would refuse the latest version; a version ready or on its way is none | dismiss |
-| `old_version` (info) | `image.newer_version_available` | a definition with auto-update off runs a version older than the latest | dismiss |
+| `switch_blocked` | the state's code of the target on the server (`failed`, `missing`, …), or the switch's own error code when the server has no state of it | a queued switch's target version failed on its server or cannot be delivered; it waits for a version that does not reach the server. The remedy: fix the cause, or switch the definition to another version | dismiss |
+| `predicted_refusal` | the verdict the pre-copy meets (`image.not_allowed`, `image.no_platform`, `install.no_space`, `image.server_offline`, `copy.agent_too_old`, `copy.kind_not_configured`, `image.no_source`, …) | a server whose definitions run an older version would refuse the latest version, **or a version a definition runs that the server lost** (state `missing`, or no state and the agent reports it missing) whose self-heal copy the same verdict refuses; a version ready or on its way is none. A refusal the pre-copy and the self-heal both meet is listed once | dismiss |
+| `old_version` (info) | `image.newer_version_available` | a definition with auto-update off runs a version older than the latest | switch (when the caller may switch the definition), dismiss |
 
 A copy, stall or drift row is kept only while its version is catalogued **and** the gateway still
 wants it on the server (a definition pins it, or it is held: the pre-copy target of a pinned version, an
@@ -1521,8 +1605,10 @@ path-escaped.
 - `POST /api/portal/workload-image-problems/{key}/dismiss` hides the problem **for everyone**, and
   dismissing again is harmless. Dismissals are global and never pruned.
 - `POST …/{key}/retry`:
-  - an `import_failed` retry imports the build now, like "import now"
-    ([§19.5](#195-the-import-view-and-import-now));
+  - an `import_failed` retry imports the image now onto **that row's server only** (checking the
+    manage right there; a server that is no image storage server any more answers
+    `403 storage.manage_forbidden`), where "import now" plans every image storage server the
+    caller manages ([§19.5](#195-the-import-view-and-import-now));
   - a `copy_failed` or `stalled` retry queues a copy of the version onto the server for the caller
     (the plan of [§8](#8-rollout-to-workload-servers)). A stalled copy still running is ended only
     once the new copy's verdict admits it;
@@ -1542,18 +1628,23 @@ sees; an info row is not counted.
 The Workload images view ([§7](#7-portal)) gains three things:
 
 - a **problems panel** at the top of the view. It lists the open problems with their server, image and
-  version, the code's text, the remedy, when the state began, the time of the next automatic import
-  attempt where there is one, and the actions the server offers (retry, switch now, dismiss). For
+  version (a row about a definition names it first), the code's text, the remedy, when the state
+  began, the time of the next automatic import attempt where there is one, and the actions the
+  server offers (retry, switch, switch now, dismiss; "switch now" asks a second time, "switch"
+  opens the switch dialog, [§7](#7-portal)). For
   `image.not_allowed` it names the exact `workload_docker_allowed_images` entry and copies it. The info
   rows are folded under "Notices". An action re-reads the list and the badge, and a stale row (404 or
   409) is shown as an error and re-read;
 - a **"Status" column** in the image list: the number of open problems of the image, or "OK";
 - an **attention badge** with the count of open problems (info rows excluded) on the Workload images
   navigation entry. The count is read once and then every 60 seconds while both modules are on, and
-  after an action in the panel; a failed poll keeps the last count silently.
+  after an action in the panel or after a switch, rollout, upload or storage mark made in the view;
+  a failed poll keeps the last count silently.
 
-The remedies are shown in German or English by code, then by kind, mirroring the gateway's fixed
-English ones; a code outside both tables shows the server's text. The matrix ([§7](#7-portal)) shows
+The remedies are shown in German or English by code, then by kind (including `no_image_storage`
+and `switch_blocked`), mirroring the gateway's fixed English ones; a code outside both tables
+shows the server's text. The `no_image_storage` text covers both cases (no storage server, or
+several unmarked ones) in one sentence. The matrix ([§7](#7-portal)) shows
 the two new states, "Missing" and "Stalled".
 
 ### 18.6 Logs and spans
@@ -1565,7 +1656,9 @@ portal's Logs view:
   catalog version only), `digest`, `package`, `server`, `job`, `switch`, `definition`, `state`,
   `code`, `outcome` (`retried`, `refused`, `exhausted`, `failed`, `manual`, `deleted`, `skipped`,
   `kept`), `actor` (a user id, or `system:image-rollout`) and `build`, each only when it has a
-  value.
+  value. The retention's skip lines carry **fixed codes** (`retention.referenced`,
+  `retention.held`, `retention.busy`, `retention.has_dependants`, `retention.not_found`,
+  `retention.skipped`), never a sentence.
 - **ServerAgent:** the same message style with `image`, `version`, `job`, `state` and `code`; its
   codes are fixed (`docker:<reason>`, `index:<class>`, or the import's code).
 
@@ -1620,14 +1713,23 @@ two differ, `dockerfile_sync_test.sh`), and its final stage takes their root fil
   `--platform`, built by emulation (QEMU binfmt on the build host). With `none` the directory is
   an empty placeholder and is skipped.
 - `/image-descriptors/agent-codex/image.json` and `/image-meta/git_revision` (the repository's
-  `HEAD`, empty when it cannot be read, as in a worktree; it is read from the build context and
-  never enters an image).
+  `HEAD`, empty when it cannot be read: in a worktree, or in a build context without `.git`. The
+  builder copies only `HEAD`, `packed-refs` and `refs/` of `.git` into a throw-away stage and
+  reads the revision from that subset, so the history never enters the build context).
+  `AGENT_IMAGE_OTHER_ARCH` must name the architecture the builder is **not** built for; the
+  build refuses the builder's own. The builder's Go release is the repository's CI pin (both
+  stages; change them together).
 
 The root filesystems are baked into the builder image at **image build time**; nothing of the
 image is built when the container runs. At container start `build-agents.sh` (`build_images`)
 packs every image that has a root filesystem and a descriptor into `<agents volume>/images/<name>/`
 with `op-image-pack pack`, then writes `<agents volume>/images/manifest.json` with
-`op-image-pack manifest`; the build time is `AGENT_BUILT_AT` or the current time. It is gated by
+`op-image-pack manifest`; the build time is `AGENT_BUILT_AT` or the current time. Each image is
+packed into `images/.staging/<name>` and **swapped in by two renames** (the old layout moved
+aside to `.staging/.old`), and the manifest is replaced last, so a reader sees the old build or
+the new one, never a half-written layout; a stale staging directory of a crashed run is cleared
+at the start and an exit trap removes it. Every layout file is **world-readable** (blobs `0644`,
+directories `0755`), because the gateway runs as a non-root user and reads the volume. It is gated by
 `BUILD_AGENTS` like the rest of the builder: a start without it keeps the volume's earlier result.
 A pack that fails writes an entry with an error code, the script goes on, and the agent binaries
 are still built. With no root filesystem at all it writes no manifest and removes an earlier one.
@@ -1697,6 +1799,13 @@ The gateway's rollout loop ([§17](#17-switching-image-versions)) runs once a mi
 import pass (`reference_import`, started in the background, because a stream may take minutes;
 one import runs at a time) works like this:
 
+0. **When it runs.** The automatic plan runs only while `workload_images_auto_import` is on
+   **and both the workload and the storage module are on**; an explicit "import now" onto a named
+   server is unchanged. Each started import runs in the background under **its own root span**
+   `gateway.WorkloadImageImport`, linked to the pass span, so it does not outlive a finished parent
+   ([Telemetry §8.5.3](telemetry-usage-observability.md#853-workload-image-log-lines-and-rollout-spans)).
+   While the build manifest cannot be read, the pass still **settles** what earlier plans started
+   (recover, settle, hand over) and streams what the settle returns; it only plans nothing new.
 1. **Read the build manifest** `<agent binary dir>/images/manifest.json` (the agents volume,
    `OP_AI_GATEWAY_AGENT_BINARY_DIR`): at the first pass, whenever its mtime changed and for a
    manual import, otherwise the earlier read is used. At most 1 MiB, schema 1, a valid RFC 3339
@@ -1828,7 +1937,7 @@ fixed.
 | `image.digest_mismatch` | A blob's bytes do not match its digest: the archive is damaged, or (on a copy) the layout changed; upload or copy again |
 | `image.blob_missing` | A manifest names a blob the archive (or the copied layout) does not hold; build the archive again |
 | `image.manifest_invalid` | An index or manifest is malformed or disagrees with a size, digest or platform it declares; build the archive again |
-| `image.media_type` | A media type is not one of the known OCI or Docker types; build with a current builder |
+| `image.media_type` | A media type is not one of the known OCI or Docker types, or a layer is zstd-compressed; build with a current builder and gzip layers |
 | `image.foreign_layer` | A config or layer points at external URLs; build an archive that holds its layers |
 | `image.no_platform` | No `linux/amd64` or `linux/arm64` image in the archive (upload), or the image has no variant of the server's platform (rollout); upload a build for that platform |
 | `image.platform_duplicate` | Two entries for one platform; build the archive with one image per platform |
