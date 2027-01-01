@@ -97,37 +97,53 @@ type rowCost struct {
 func (vp *vendorPricer) priceRow(row *usage.Row) {
 	info := vp.account(row.AccountID)
 	row.VendorCostMethod = string(vendorCostNone)
-	var price pricing.Price
-	priced := false
-	if row.BillingUnit == usage.BillingUnitTokens {
-		price, priced = vp.price(info, vendorModel(row.Event))
+	rp := vp.rowPrice(info, row)
+	if rp.equiv != nil {
+		row.APIEquivUSD = rp.equiv
 	}
-	if priced {
-		equiv := price.CostUSD(vendorTokens(row.Event))
-		row.APIEquivUSD = &equiv
-	}
-	if !info.found {
+	if !info.found || !rp.costed {
 		return
 	}
-	var rc rowCost
-	var ok bool
-	switch {
-	case isStatedCostRow(info, row.Event):
-		rc, ok = rowCost{amount: *row.VendorCostUSD, currency: vendorCostUnitUSD, method: vendorCostStated}, true
-	case priced:
-		rc, ok = vp.rowCost(info, row, *row.APIEquivUSD)
-	}
-	if !ok {
-		return
-	}
-	cost, unit := toEURIfPossible(rc.amount, rc.currency, vp.usdPerEUR())
+	cost, unit := toEURIfPossible(rp.cost.amount, rp.cost.currency, vp.usdPerEUR())
 	if !finite(cost) {
 		// a bad price never yields an unmarshalable figure
 		return
 	}
 	row.VendorCost, row.VendorCostUnit = &cost, unit
-	row.VendorCostMethod = string(rc.method)
-	attachCostEvidence(row, rc.share, vp.evidenceVisible(info.acc))
+	row.VendorCostMethod = string(rp.cost.method)
+	attachCostEvidence(row, rp.cost.share, vp.evidenceVisible(info.acc))
+}
+
+// rowPrice is what one vendor row is priced at before the currency
+// conversion: its API-equivalent (nil for an unpriced model or a row without
+// tokens) and, when costed, its cost.
+type rowPrice struct {
+	equiv  *float64
+	cost   rowCost
+	costed bool
+}
+
+// rowPrice prices row the way the read path does, short of the currency
+// conversion: priceRow shows it, rowSnapshot freezes it. A row of an account
+// that is not found is never costed.
+func (vp *vendorPricer) rowPrice(info vendorAccountInfo, row *usage.Row) rowPrice {
+	var rp rowPrice
+	if row.BillingUnit == usage.BillingUnitTokens {
+		if price, ok := vp.price(info, vendorModel(row.Event)); ok {
+			equiv := price.CostUSD(vendorTokens(row.Event))
+			rp.equiv = &equiv
+		}
+	}
+	if !info.found {
+		return rp
+	}
+	switch {
+	case isStatedCostRow(info, row.Event):
+		rp.cost, rp.costed = rowCost{amount: *row.VendorCostUSD, currency: vendorCostUnitUSD, method: vendorCostStated}, true
+	case rp.equiv != nil:
+		rp.cost, rp.costed = vp.rowCost(info, row, *rp.equiv)
+	}
+	return rp
 }
 
 // isStatedCostRow reports whether e's cost is the one its vendor stated: a
@@ -204,17 +220,23 @@ func (s *Service) vendorEvidenceVisible(ctx context.Context, principal auth.Toke
 // withSpend allows it. Nothing is set for a method without a factor or a
 // non-finite figure.
 func attachCostEvidence(row *usage.Row, wc windowCost, withSpend bool) {
-	switch wc.Method {
-	case vendorCostLearned, vendorCostFallbackLearn:
-		if usd := wc.Calibration.SumUSD; withSpend && finite(usd) {
-			row.VendorCostEvidenceUSD = &usd
-		}
-	case vendorCostManual:
-	default:
-		return
+	learned := wc.Method == vendorCostLearned || wc.Method == vendorCostFallbackLearn
+	if usd := wc.Calibration.SumUSD; learned && withSpend && finite(usd) {
+		row.VendorCostEvidenceUSD = &usd
 	}
-	if f := wc.Factor; finite(f) {
+	if f, ok := shareFactor(wc); ok {
 		row.VendorCostFactor = &f
+	}
+}
+
+// shareFactor is the factor a subscription share was priced with, for a
+// method that has one (learned, fallback_learned, manual) and when finite.
+func shareFactor(wc windowCost) (float64, bool) {
+	switch wc.Method {
+	case vendorCostLearned, vendorCostFallbackLearn, vendorCostManual:
+		return wc.Factor, finite(wc.Factor)
+	default:
+		return 0, false
 	}
 }
 

@@ -1611,9 +1611,12 @@ func (s *Service) UpdateVendorAccount(ctx context.Context, principal auth.Token,
 // account, like a MEMBER of a shared one (it reads the account through a resource
 // group, isMemberOfSharedVendorAccount), is ErrVendorAccountForbidden (they can see
 // it, so "not found" would be a lie) and everyone else -- system scope included --
-// ErrVendorAccountNotFound (404-no-leak). The bool reports that a row was removed
-// (always true on a nil error): there is no best-effort side effect to flag, unlike
-// DeleteServer.
+// ErrVendorAccountNotFound (404-no-leak). Before the delete, every spend row of the
+// account gets its snapshot (cost, API-equivalent and name as the read path shows
+// them now, ADR-198); a failed snapshot fails the delete and removes nothing. After
+// it, two best-effort sweeps (now, and after vendorDeleteLateSweepDelay) snapshot
+// the rows of requests that were still in flight; their failures are logged only.
+// The bool reports that a row was removed (always true on a nil error).
 // ErrVendorAccountsDisabled while the module flag is off. Deleting is not a sharing
 // endpoint, so the sharing flag does not REFUSE it; but the credential gate reads the
 // effective share level, so while vendor_account_sharing_enabled is off a CM and a
@@ -1629,12 +1632,19 @@ func (s *Service) DeleteVendorAccount(ctx context.Context, principal auth.Token,
 	if err := s.authorizeVendorAccountCredential(ctx, principal, acc); err != nil {
 		return false, err
 	}
+	// Freeze the rows' cost and the account's name first (ADR-198): without a
+	// snapshot nothing is deleted.
+	sweeper := s.newVendorDeleteSweeper(ctx, acc)
+	if err := sweeper.sweep(ctx); err != nil {
+		return false, err
+	}
 	if err := s.routes.DeleteVendorAccount(ctx, acc.ID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return false, ErrVendorAccountNotFound
 		}
 		return false, err
 	}
+	sweeper.afterDelete(ctx)
 	s.vendorUsagePulls.forget(acc.ID)
 	s.vendorGroupPulls.forget(acc.ID)
 	s.vendorAutoPulls.forget(acc.ID)
