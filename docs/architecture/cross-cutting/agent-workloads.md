@@ -127,6 +127,7 @@ clock that runs while no relay is open matches the session's.
 **Effective state.** A template shows the container's effective state; a server whose ServerAgent does not
 declare `workload_agent` shows `agent_unsupported` with the reason `agents.agent_unsupported`. This is a
 state, not an HTTP error: creating the template is not refused for it, starting a session is not possible.
+Where that precheck leaves `unknown`, the template's `state` and `reason` take the agent's report for the container, so a healthy template reads `ready` (an idle agent definition is waiting for a session, [Workload Containers §1.6](workload-containers.md#16-the-effective-state)); an offline agent, `agent_unsupported` and every other gateway-side state keep precedence. The manager views (the operator and personal template lists and details, and the create and update answers) also carry `instances_running`, the number of the template's active session instances (`WorkloadInstancesRunning`); the usable list (`GET /api/portal/agents?usable=1`, for users who may start) and a non-manager read omit it.
 
 **Visibility.** An operator template is usable by a user provisioned into a resource group it is linked into
 (`resource_group_agents`) or by a manager of its server. `GET /api/portal/agents?usable=1` lists what the
