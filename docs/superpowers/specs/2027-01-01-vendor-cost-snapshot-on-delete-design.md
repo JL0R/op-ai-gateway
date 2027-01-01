@@ -146,7 +146,9 @@ today, so none).
 ### Docs
 
 - New ADR-198 amending ADR-126 ("never stored" now has a second exception: the delete
-  snapshot) and the §5.6 sentence "a deleted account gets the API-equivalent only".
+  snapshot) and the §5.6 sentence "a deleted account gets the API-equivalent only", and
+  amending ADR-127 (a deleted account's snapshotted spend keeps counting toward the admin
+  vendor budget).
 - Data model: columns and migration 172 row; the `usage_events` paragraph.
 - External Vendor Accounts §5.6 and the delete section.
 
