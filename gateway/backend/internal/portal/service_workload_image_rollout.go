@@ -625,6 +625,11 @@ func imageCopySnapshot(snap *StorageJobSnapshot, pkg routing.StoragePackage, pla
 	}
 	snap.ImageLayers = p.Layers
 	snap.Platform = p.Platform
+	for _, o := range meta.Platforms {
+		if o.Platform != p.Platform {
+			snap.ImageOtherBlobs = append(snap.ImageOtherBlobs, o.ManifestDigest, o.ConfigDigest)
+		}
+	}
 	head := map[string]bool{storageImageLayoutFile: false, storageImageIndexFile: false, imageBlobRel(meta.IndexDigest): false}
 	total := p.Bytes
 	for _, f := range snap.Files {
@@ -824,25 +829,30 @@ type imageServerKey struct{ IndexDigest, ServerID string }
 
 // WorkloadImageServerState is the state of an image version on a workload
 // server: one of the WorkloadImageState* constants, the failure code, the
-// copy job it comes from, the bytes moved and to move, and since when it
-// holds (the job's creation, start or end).
+// copy job it comes from and that job's source storage server, the bytes
+// moved and to move, and since when it holds (the job's creation, start or
+// end).
 type WorkloadImageServerState struct {
 	State, Code, JobID    string
+	SourceServerID        string
 	BytesDone, BytesTotal int64
 	Since                 time.Time
 }
 
 // WorkloadImageServerDTO is one cell of an image's matrix: a version's state
-// on one workload server.
+// on one workload server. SourceServerID is the storage server of the cell's
+// copy job, where the job is listed; it is set only when the caller may read
+// that storage server (authorizeStorageCatalog).
 type WorkloadImageServerDTO struct {
-	ServerID   string    `json:"server_id"`
-	ServerName string    `json:"server_name"`
-	State      string    `json:"state"`
-	Code       string    `json:"code"`
-	JobID      string    `json:"job_id"`
-	BytesDone  int64     `json:"bytes_done"`
-	BytesTotal int64     `json:"bytes_total"`
-	Since      time.Time `json:"since"`
+	ServerID       string    `json:"server_id"`
+	ServerName     string    `json:"server_name"`
+	SourceServerID string    `json:"source_server_id,omitempty"`
+	State          string    `json:"state"`
+	Code           string    `json:"code"`
+	JobID          string    `json:"job_id"`
+	BytesDone      int64     `json:"bytes_done"`
+	BytesTotal     int64     `json:"bytes_total"`
+	Since          time.Time `json:"since"`
 }
 
 // SetStorageJobProgressLookup sets (or replaces) how the live progress of a
@@ -884,7 +894,12 @@ func (s *Service) imageServerStates(ctx context.Context) (map[imageServerKey]Wor
 //     and no known phase is copying;
 //   - failed is failed with the job's code;
 //   - done is ready while the agent reports the image present, failed with
-//     the agent's code while it reports it failed, and no state otherwise.
+//     the agent's code while it reports it failed, and importing or
+//     preparing while it reports that. Without an entry it is importing
+//     until a sample of the server that arrived after the job finished
+//     lacks it, then it has no state: the agent reports the image's status
+//     only with its next sample, and until then the copy counts as on its
+//     way (imageCopyVerdict refuses a second one).
 func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AIServer) (map[imageServerKey]WorkloadImageServerState, error) {
 	out := map[imageServerKey]WorkloadImageServerState{}
 	for _, srv := range servers {
@@ -892,6 +907,7 @@ func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AI
 		if err != nil {
 			return nil, err
 		}
+		sampleAt, sampled := s.workloadSampleAt(srv.ID)
 		reported := map[string]WorkloadImageEntry{}
 		if caps := s.workloadCapsOf(srv.ID); caps != nil && caps.Images != nil {
 			for _, e := range caps.Images.Entries {
@@ -911,7 +927,7 @@ func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AI
 			}
 			seen[digest] = true
 			entry, hasEntry := reported[digest]
-			if st, ok := s.imageJobState(j, entry, hasEntry); ok {
+			if st, ok := s.imageJobState(j, entry, hasEntry, sampleAt, sampled); ok {
 				out[imageServerKey{IndexDigest: digest, ServerID: srv.ID}] = st
 			}
 		}
@@ -920,10 +936,11 @@ func (s *Service) imageServerStatesFor(ctx context.Context, servers []routing.AI
 }
 
 // imageJobState maps one image copy job (and the agent's entry for its
-// version, when it reports one) to a state (imageServerStatesFor); ok is
-// false for none.
-func (s *Service) imageJobState(j routing.StorageJob, entry WorkloadImageEntry, hasEntry bool) (WorkloadImageServerState, bool) {
-	st := WorkloadImageServerState{JobID: j.ID, BytesTotal: j.BytesTotal, Since: j.CreatedAt}
+// version, when it reports one; sampleAt is when the server's newest sample
+// arrived, sampled false before any) to a state (imageServerStatesFor); ok
+// is false for none.
+func (s *Service) imageJobState(j routing.StorageJob, entry WorkloadImageEntry, hasEntry bool, sampleAt time.Time, sampled bool) (WorkloadImageServerState, bool) {
+	st := WorkloadImageServerState{JobID: j.ID, SourceServerID: j.SourceServerID, BytesTotal: j.BytesTotal, Since: j.CreatedAt}
 	if j.FinishedAt != nil {
 		st.Since = *j.FinishedAt
 	}
@@ -944,6 +961,13 @@ func (s *Service) imageJobState(j routing.StorageJob, entry WorkloadImageEntry, 
 			st.State, st.BytesDone = WorkloadImageStateReady, j.BytesTotal
 		case hasEntry && entry.State == "failed":
 			st.State, st.Code = WorkloadImageStateFailed, entry.Code
+		case hasEntry && entry.State == transferPhaseImporting:
+			st.State = WorkloadImageStateImporting
+		case hasEntry && entry.State == transferPhasePreparing:
+			st.State = WorkloadImageStatePreparing
+		case !hasEntry && (!sampled || j.FinishedAt == nil || !sampleAt.After(*j.FinishedAt)):
+			// Not reported yet: the agent's next sample tells.
+			st.State = WorkloadImageStateImporting
 		default:
 			return WorkloadImageServerState{}, false
 		}
@@ -987,8 +1011,10 @@ func imageStateOfPhase(phase string) string {
 }
 
 // imageMatrix is the matrix row of the version digest: its state on each of
-// servers that has one, sorted by server name, then id.
-func imageMatrix(digest string, servers []routing.AIServer, states map[imageServerKey]WorkloadImageServerState) []WorkloadImageServerDTO {
+// servers that has one, sorted by server name, then id. A cell names its
+// job's source storage server only when readable says the caller may read
+// it.
+func imageMatrix(digest string, servers []routing.AIServer, states map[imageServerKey]WorkloadImageServerState, readable map[string]bool) []WorkloadImageServerDTO {
 	out := []WorkloadImageServerDTO{}
 	if digest == "" {
 		return out
@@ -998,13 +1024,39 @@ func imageMatrix(digest string, servers []routing.AIServer, states map[imageServ
 		if !ok {
 			continue
 		}
-		out = append(out, WorkloadImageServerDTO{
+		dto := WorkloadImageServerDTO{
 			ServerID: srv.ID, ServerName: srv.Name, State: st.State, Code: st.Code, JobID: st.JobID,
 			BytesDone: st.BytesDone, BytesTotal: st.BytesTotal, Since: st.Since,
-		})
+		}
+		if readable[st.SourceServerID] {
+			dto.SourceServerID = st.SourceServerID
+		}
+		out = append(out, dto)
 	}
 	slices.SortFunc(out, func(a, b WorkloadImageServerDTO) int {
 		return cmp.Or(strings.Compare(a.ServerName, b.ServerName), strings.Compare(a.ServerID, b.ServerID))
 	})
 	return out
+}
+
+// readableImageSources is, of the source storage servers states name, those
+// principal may read (authorizeStorageCatalog).
+func (s *Service) readableImageSources(ctx context.Context, principal auth.Token, states map[imageServerKey]WorkloadImageServerState) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, st := range states {
+		id := st.SourceServerID
+		if _, known := out[id]; known || id == "" {
+			continue
+		}
+		_, _, err := s.authorizeStorageCatalog(ctx, principal, id)
+		switch {
+		case errors.Is(err, ErrServerNotFound):
+			out[id] = false
+		case err != nil:
+			return nil, err
+		default:
+			out[id] = true
+		}
+	}
+	return out, nil
 }

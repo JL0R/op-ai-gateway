@@ -243,9 +243,13 @@ func (s *Service) WorkloadImage(ctx context.Context, principal auth.Token, name 
 	if err != nil {
 		return WorkloadImageDetailDTO{}, err
 	}
+	readable, err := s.readableImageSources(ctx, principal, states)
+	if err != nil {
+		return WorkloadImageDetailDTO{}, err
+	}
 	for _, v := range versions {
 		vdto := workloadImageVersionDTO(v, cat.serverNames)
-		vdto.Servers = imageMatrix(vdto.IndexDigest, servers, states)
+		vdto.Servers = imageMatrix(vdto.IndexDigest, servers, states, readable)
 		dto.Versions = append(dto.Versions, vdto)
 	}
 	return dto, nil

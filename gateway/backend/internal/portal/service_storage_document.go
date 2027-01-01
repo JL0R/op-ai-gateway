@@ -629,6 +629,11 @@ type StorageJobSnapshot struct {
 	// platform Image names (the catalog's), which the done report is checked
 	// against (imageCopyResultMismatch). Additive; absent on every other job.
 	ImageLayers int `json:"image_layers,omitempty"`
+	// ImageOtherBlobs are, on a copy of an image package, the manifest and
+	// config digests of the image's other platforms: a done report naming
+	// one is refused (imageCopyResultMismatch). Additive; absent on every
+	// other job.
+	ImageOtherBlobs []string `json:"image_other_blobs,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`

@@ -432,6 +432,10 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 type workloadRuntime struct {
 	mu   sync.RWMutex
 	caps map[string]*WorkloadCaps
+	// capsAt is when each server's workload block was last noted (the
+	// gateway's receive time of its newest sample), also when the sample
+	// carried none.
+	capsAt map[string]time.Time
 	// goneHook is the instance-gone hook (SetWorkloadInstanceGoneHook).
 	goneHook func(serverID, containerID string)
 	// warnedDropped holds the servers whose rejected container entries were
@@ -453,6 +457,14 @@ func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 	// A container that ran and no longer does (this report against the last
 	// one) has lost its instance; the hook breaks the volume leases it held.
 	s.runGoneHook(s.workload.goneHook, serverID, goneContainers(s.workload.caps[serverID], caps))
+	if s.workload.capsAt == nil {
+		s.workload.capsAt = map[string]time.Time{}
+	}
+	now := time.Now
+	if s.clock != nil {
+		now = s.clock
+	}
+	s.workload.capsAt[serverID] = now().UTC()
 	if caps == nil || caps.DroppedContainers == 0 {
 		delete(s.workload.warnedDropped, serverID)
 	} else if !s.workload.warnedDropped[serverID] {
@@ -470,6 +482,16 @@ func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 		s.workload.caps = map[string]*WorkloadCaps{}
 	}
 	s.workload.caps[serverID] = cloneWorkloadCaps(caps)
+}
+
+// workloadSampleAt is when serverID's workload block was last noted (the
+// receive time of its newest sample); ok is false before its first sample in
+// this process.
+func (s *Service) workloadSampleAt(serverID string) (at time.Time, ok bool) {
+	s.workload.mu.RLock()
+	defer s.workload.mu.RUnlock()
+	at, ok = s.workload.capsAt[serverID]
+	return at, ok
 }
 
 // workloadCapsOf returns a copy of the server's workload block, nil when the

@@ -1535,7 +1535,8 @@ func copyResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) str
 // the snapshot's layout. Every reported file is a snapshot file of equal size
 // and SHA-256, reported once; oci-layout, index.json, the index blob and the
 // platform's manifest and config blobs are among them; and the other blobs
-// are the platform's layers. The layers are known only by their count, and a
+// are the platform's layers, none of them another platform's manifest or
+// config. The layers are known only by their count, and a
 // manifest may list one twice, so like an upload's (imageResultMismatch)
 // they are bounded: at least one when the platform has layers, at most its
 // layer count.
@@ -1571,6 +1572,14 @@ func imageCopyResultMismatch(snap StorageJobSnapshot, files []AgentFileSpecDTO) 
 			return "the target reported no image layout, index, manifest or config"
 		}
 		head[rel] = struct{}{}
+	}
+	for _, d := range snap.ImageOtherBlobs {
+		rel := imageBlobRel(d)
+		if _, own := head[rel]; !own {
+			if _, ok := seen[rel]; ok {
+				return "the target reported another platform's manifest or config"
+			}
+		}
 	}
 	if layers := len(seen) - len(head); layers > snap.ImageLayers || (snap.ImageLayers > 0 && layers == 0) {
 		return "the reported blobs are not the platform's layers"

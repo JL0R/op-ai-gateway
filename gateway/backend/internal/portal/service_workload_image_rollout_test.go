@@ -6,6 +6,7 @@ package portal
 import (
 	"encoding/json"
 	"errors"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"testing"
@@ -75,9 +76,16 @@ func (x *rolloutFixture) imagePackage(t *testing.T, id, version string, mutate f
 	return p
 }
 
-// imageCopyJob stores a copy job onto target sending the version digest of
-// testImageName, in state (with code when failed), created at created.
+// imageCopyJob stores a copy job from f.st onto target sending the version
+// digest of testImageName, in state (with code when failed), created at
+// created.
 func (x *rolloutFixture) imageCopyJob(t *testing.T, id, target, digest, state, code string, created time.Time) {
+	t.Helper()
+	x.imageCopyJobFrom(t, id, x.st.ID, target, digest, state, code, created)
+}
+
+// imageCopyJobFrom is imageCopyJob from the storage server source.
+func (x *rolloutFixture) imageCopyJobFrom(t *testing.T, id, source, target, digest, state, code string, created time.Time) {
 	t.Helper()
 	snap, err := json.Marshal(StorageJobSnapshot{
 		ID: "spk_img", Kind: routing.StorageKindImage, Name: testImageName, Version: "v",
@@ -87,7 +95,7 @@ func (x *rolloutFixture) imageCopyJob(t *testing.T, id, target, digest, state, c
 		t.Fatal(err)
 	}
 	j := routing.StorageJob{
-		ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: x.st.ID, TargetServerID: target,
+		ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: source, TargetServerID: target,
 		PackageID: "spk_img", PackageSnapshot: string(snap), BytesTotal: 100, CreatedAt: created, ErrorCode: code,
 	}
 	if state != routing.StorageJobQueued {
@@ -166,6 +174,26 @@ func TestImageRolloutPreviewPredictsRefusals(t *testing.T) {
 		{name: "active", reason: CopyReasonAlreadyRunning, setup: func(t *testing.T, x *rolloutFixture) {
 			x.imageCopyJob(t, "sjb_run", x.wl1.ID, imageDigest("1"), routing.StorageJobRunning, "", x.e.now)
 		}},
+		{name: "done, not reported yet", reason: CopyReasonAlreadyRunning, setup: func(t *testing.T, x *rolloutFixture) {
+			// No sample of wl1 arrived since the copy finished.
+			x.imageCopyJob(t, "sjb_done", x.wl1.ID, imageDigest("1"), routing.StorageJobDone, "", x.e.now)
+		}},
+		{
+			name: "not allowed wins over no space", reason: ImageReasonNotAllowed,
+			remedy: "add op-images.invalid/agent-codex to workload_docker_allowed_images",
+			setup: func(_ *testing.T, x *rolloutFixture) {
+				x.reportImages(x.wl1.ID, map[string]bool{testImageName: false})
+				x.copies().installDisk(x.wl1.ID, x.e.now, 9000, storageDirWorkloadImages)
+			},
+		},
+		{name: "no space wins over no source", reason: ImageReasonNoSpace, setup: func(_ *testing.T, x *rolloutFixture) {
+			x.copies().installDisk(x.wl1.ID, x.e.now, 9000, storageDirWorkloadImages)
+			x.copies().setLAN(x.wl1.ID, "10.0.0.5")
+		}},
+		{name: "no source wins over an active copy", reason: ImageReasonNoSource, setup: func(t *testing.T, x *rolloutFixture) {
+			x.copies().setLAN(x.wl1.ID, "10.0.0.5")
+			x.imageCopyJob(t, "sjb_run", x.wl1.ID, imageDigest("1"), routing.StorageJobRunning, "", x.e.now)
+		}},
 		{name: "offline wins over every later refusal", reason: ImageReasonServerOffline, setup: func(_ *testing.T, x *rolloutFixture) {
 			x.e.svc.agentPresence = fakeAgentPresenceReader{reporting: map[string]bool{}}
 			x.reportImages(x.wl1.ID, map[string]bool{testImageName: false})
@@ -180,6 +208,7 @@ func TestImageRolloutPreviewPredictsRefusals(t *testing.T) {
 			if version == "" {
 				version = "2.16.1"
 			}
+			before, _ := x.e.routes.ActiveStorageJobs(x.e.ctx)
 			rows := x.rollout(t, version, false, x.wl1.ID)
 			if len(rows) != 1 {
 				t.Fatalf("rows = %+v", rows)
@@ -195,8 +224,8 @@ func TestImageRolloutPreviewPredictsRefusals(t *testing.T) {
 				t.Fatalf("eligible row = %+v", r)
 			}
 			// A preview queues nothing.
-			if jobs, _ := x.e.routes.StorageJobsByTargetKind(x.e.ctx, x.wl1.ID, routing.StorageJobCopy, true, 0); len(jobs) > 0 && tc.reason != CopyReasonAlreadyRunning {
-				t.Fatalf("preview queued %+v", jobs)
+			if after, _ := x.e.routes.ActiveStorageJobs(x.e.ctx); len(after) != len(before) {
+				t.Fatalf("preview queued %+v", after)
 			}
 			// imageCopyVerdict (the system's view) agrees.
 			dst, err := x.e.routes.AIServerByID(x.e.ctx, x.wl1.ID)
@@ -396,6 +425,9 @@ func TestImageCopyResultMissingConfigRejected(t *testing.T) {
 		"wrong sha256":        append(imageCopyFiles(append(base, blobRelOf("5"))...), AgentFileSpecDTO{RelPath: blobRelOf("8"), Size: 3000, SHA256: hexOf("9")}),
 		"a file twice":        append(imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("8"))...), imageBlob("8", 3000)),
 		"nothing but layouts": imageCopyFiles("oci-layout", "index.json"),
+		// amd64's manifest (2) or config (4) in place of the arm64 layer.
+		"another manifest": imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("2"))...),
+		"another config":   imageCopyFiles(append(base, blobRelOf("5"), blobRelOf("4"))...),
 	} {
 		res := &AgentTransferJobResult{Path: "/var/lib/images/agent-codex/2.16.1", Files: files}
 		if msg := copyResultMismatch(job, res); msg == "" {
@@ -422,12 +454,22 @@ func TestImageServerStates(t *testing.T) {
 	// Done but not reported: no state; done and reported failed: the agent's code.
 	x.imageCopyJob(t, "sjb_gone", wl1, imageDigest("7"), routing.StorageJobDone, "", at(1))
 	x.imageCopyJob(t, "sjb_bad", wl1, imageDigest("6"), routing.StorageJobDone, "", at(1))
+	// Done and reported importing or preparing: that phase.
+	x.imageCopyJob(t, "sjb_dimp", wl1, imageDigest("4"), routing.StorageJobDone, "", at(1))
+	x.imageCopyJob(t, "sjb_dprep", wl1, imageDigest("5"), routing.StorageJobDone, "", at(1))
+	// Done after wl1's newest sample: importing until the next one tells.
+	x.imageCopyJob(t, "sjb_late", wl1, imageDigest("2"), routing.StorageJobDone, "", at(40))
+	x.e.svc.clock = func() time.Time { return at(30) }
 	x.reportImages(wl1, nil,
 		WorkloadImageEntry{Image: testImageRef("1"), State: "present"},
 		WorkloadImageEntry{Image: testImageRef("8"), State: "present"},
-		WorkloadImageEntry{Image: testImageRef("6"), State: "failed", Code: "image.import_mismatch"})
+		WorkloadImageEntry{Image: testImageRef("6"), State: "failed", Code: "image.import_mismatch"},
+		WorkloadImageEntry{Image: testImageRef("4"), State: "importing"},
+		WorkloadImageEntry{Image: testImageRef("5"), State: "preparing"})
 	// wl2 is not managed by the owner: its state is not in the owner's matrix.
 	x.imageCopyJob(t, "sjb_wl2", x.wl2.ID, imageDigest("1"), routing.StorageJobQueued, "", at(1))
+	// wl2 sent no sample yet: its done copy is importing.
+	x.imageCopyJob(t, "sjb_wl2d", x.wl2.ID, imageDigest("3"), routing.StorageJobDone, "", at(1))
 	progress := map[string]StorageJobProgressDTO{
 		"sjb_tr": {Phase: "transferring", BytesDone: 40, BytesTotal: 90},
 		"sjb_ve": {Phase: "verifying"}, "sjb_im": {Phase: transferPhaseImporting},
@@ -454,8 +496,12 @@ func TestImageServerStates(t *testing.T) {
 		"1": {State: WorkloadImageStateReady, JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5)},
 		"8": {State: WorkloadImageStateFailed, Code: "copy.io_failed", JobID: "sjb_new", BytesTotal: 100, Since: at(7)},
 		"6": {State: WorkloadImageStateFailed, Code: "image.import_mismatch", JobID: "sjb_bad", BytesTotal: 100, Since: at(2)},
+		"4": {State: WorkloadImageStateImporting, JobID: "sjb_dimp", BytesTotal: 100, Since: at(2)},
+		"5": {State: WorkloadImageStatePreparing, JobID: "sjb_dprep", BytesTotal: 100, Since: at(2)},
+		"2": {State: WorkloadImageStateImporting, JobID: "sjb_late", BytesTotal: 100, Since: at(41)},
 	}
 	for d, w := range want {
+		w.SourceServerID = x.st.ID
 		if got, ok := states[imageServerKey{IndexDigest: imageDigest(d), ServerID: wl1}]; !ok || got != w {
 			t.Errorf("state of %s = %+v (%v), want %+v", d, got, ok, w)
 		}
@@ -463,8 +509,12 @@ func TestImageServerStates(t *testing.T) {
 	if st, ok := states[imageServerKey{IndexDigest: imageDigest("7"), ServerID: wl1}]; ok {
 		t.Errorf("done but not reported = %+v, want no state", st)
 	}
-	if len(states) != len(want)+1 { // + wl2's queued copy
-		t.Errorf("states = %d, want %d", len(states), len(want)+1)
+	wl2Done := WorkloadImageServerState{State: WorkloadImageStateImporting, JobID: "sjb_wl2d", SourceServerID: x.st.ID, BytesTotal: 100, Since: at(2)}
+	if got := states[imageServerKey{IndexDigest: imageDigest("3"), ServerID: x.wl2.ID}]; got != wl2Done {
+		t.Errorf("wl2 done without a sample = %+v, want %+v", got, wl2Done)
+	}
+	if len(states) != len(want)+2 { // + wl2's two copies
+		t.Errorf("states = %d, want %d", len(states), len(want)+2)
 	}
 
 	// The detail carries the matrix: spk_img (digest 1) is ready on wl1;
@@ -476,7 +526,10 @@ func TestImageServerStates(t *testing.T) {
 	if len(detail.Versions) != 1 {
 		t.Fatalf("versions = %+v", detail.Versions)
 	}
-	wantCell := WorkloadImageServerDTO{ServerID: wl1, ServerName: x.wl1.Name, State: WorkloadImageStateReady, JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5)}
+	wantCell := WorkloadImageServerDTO{
+		ServerID: wl1, ServerName: x.wl1.Name, SourceServerID: x.st.ID, State: WorkloadImageStateReady,
+		JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5),
+	}
 	if got := detail.Versions[0].Servers; len(got) != 1 || got[0] != wantCell {
 		t.Fatalf("matrix = %+v", got)
 	}
@@ -486,6 +539,30 @@ func TestImageServerStates(t *testing.T) {
 	}
 	if got := detail.Versions[0].Servers; len(got) != 2 || got[1].ServerID != x.wl2.ID || got[1].State != WorkloadImageStateQueued {
 		t.Fatalf("system matrix = %+v", got)
+	}
+}
+
+func TestImageMatrixSourceOnlyWhenReadable(t *testing.T) {
+	x := newRolloutFixture(t)
+	// The copy came from a storage server the owner cannot read.
+	x.imageCopyJobFrom(t, "sjb_out", x.outsider.ID, x.wl1.ID, imageDigest("1"), routing.StorageJobDone, "", x.e.now)
+	x.reportImages(x.wl1.ID, nil, WorkloadImageEntry{Image: testImageRef("1"), State: "present"})
+	if _, _, err := x.e.svc.authorizeStorageCatalog(x.e.ctx, x.owner, x.outsider.ID); !errors.Is(err, ErrServerNotFound) {
+		t.Fatalf("the owner reads the outsider: %v", err)
+	}
+	for _, c := range []struct {
+		name   string
+		caller auth.Token
+		source string
+	}{{"owner", x.owner, ""}, {"system", x.system, x.outsider.ID}} {
+		detail, err := x.e.svc.WorkloadImage(x.e.ctx, c.caller, testImageName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cells := detail.Versions[0].Servers
+		if len(cells) == 0 || cells[0].ServerID != x.wl1.ID || cells[0].JobID != "sjb_out" || cells[0].State != WorkloadImageStateReady || cells[0].SourceServerID != c.source {
+			t.Fatalf("%s matrix = %+v, want source %q", c.name, cells, c.source)
+		}
 	}
 }
 
@@ -575,7 +652,7 @@ func TestImageCopyEndPushesWorkloadDocument(t *testing.T) {
 	// A copy of another kind pushes no workload document.
 	x.copies().installCaps(x.wl1.ID, InstallCaps{ModelsDir: true, BinariesDir: true, MaxConcurrentTransfers: 2})
 	x.pkg("spk_model", routing.StoragePackageReady, fileOf("a.gguf", 10))
-	x.imageCopyJobOfKind(t, "sjb_model", x.wl1.ID)
+	x.modelCopyJob(t, "sjb_model", x.wl1.ID)
 	report(x.wl1.ID, "sjb_model", transferPhaseFailed, nil)
 	if job, _ := x.e.routes.StorageJob(x.e.ctx, "sjb_model"); job.State != routing.StorageJobFailed {
 		t.Fatalf("model copy = %s", job.State)
@@ -585,8 +662,8 @@ func TestImageCopyEndPushesWorkloadDocument(t *testing.T) {
 	}
 }
 
-// imageCopyJobOfKind stores a running model copy onto target.
-func (x *rolloutFixture) imageCopyJobOfKind(t *testing.T, id, target string) {
+// modelCopyJob stores a running model copy onto target.
+func (x *rolloutFixture) modelCopyJob(t *testing.T, id, target string) {
 	t.Helper()
 	now := x.e.now
 	if err := x.e.routes.CreateStorageJob(x.e.ctx, routing.StorageJob{
