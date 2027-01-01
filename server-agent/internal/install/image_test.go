@@ -828,3 +828,66 @@ func TestValidateImageFields(t *testing.T) {
 		t.Fatalf("the ledger refused a well-formed image record: %v", err)
 	}
 }
+
+// TestImageRecopyReplacesOnlyAGoneRecord: a new copy of an installed image
+// package replaces the earlier job's record and layout only when the image
+// store no longer holds that job's image (ImageHeld false) and the document
+// does not name the earlier job; otherwise it fails install.target_exists
+// and the record stays, as without ImageHeld.
+func TestImageRecopyReplacesOnlyAGoneRecord(t *testing.T) {
+	never := func(string) bool { return false }
+	cases := []struct {
+		name     string
+		held     func(string) bool
+		keepA    bool // the document still names job-a
+		replaced bool
+	}{
+		{"without ImageHeld", nil, false, false},
+		{"image held", func(string) bool { return true }, false, false},
+		{"earlier job named by the document", never, true, false},
+		{"image gone", never, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			src, srv := newRecordingSource(t)
+			l := newImageLayout(t, "linux/amd64")
+			a, b := imageCopy(t, src, srv, "job-a", l, 0), imageCopy(t, src, srv, "job-b", l, 0)
+			e := newImageEnv(t)
+			led := e.ledger(t)
+			var hooks hookLog
+			in := e.installer(t, led, func(_ context.Context, rec Record, img transfer.ImageCopy, _ func(string)) error {
+				hooks.add(rec, img)
+				return nil
+			}, func(o *Options) { o.ImageHeld = c.held })
+			in.Apply(docOf(a))
+			waitPhase(t, in, "job-a", transfer.PhaseDone)
+
+			doc := docOf(b)
+			if c.keepA {
+				doc = docOf(a, b)
+			}
+			in.Apply(doc)
+			if !c.replaced {
+				if r := waitPhase(t, in, "job-b", transfer.PhaseFailed); r.ErrorCode != CodeTargetExists {
+					t.Fatalf("code = %q, want %q", r.ErrorCode, CodeTargetExists)
+				}
+				if rec, ok := led.Committed("job-a"); !ok || rec.Path != e.final() {
+					t.Fatalf("the earlier record was not kept: %+v, %v", rec, ok)
+				}
+				return
+			}
+			if r := waitPhase(t, in, "job-b", transfer.PhaseDone); r.Result == nil || r.Result.Path != e.final() {
+				t.Fatalf("recopy = %+v", r)
+			}
+			if _, ok := led.Committed("job-a"); ok {
+				t.Fatal("the earlier record is still committed")
+			}
+			if rec, ok := led.Committed("job-b"); !ok || rec.Path != e.final() {
+				t.Fatalf("new record = %+v, %v", rec, ok)
+			}
+			if calls := hooks.list(); len(calls) != 2 || calls[1].rec.JobID != "job-b" {
+				t.Fatalf("OnInstalled calls = %+v", calls)
+			}
+		})
+	}
+}

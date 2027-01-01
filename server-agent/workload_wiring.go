@@ -250,9 +250,11 @@ func newImageStore(ctx context.Context, cfg config.Config, wb workloadBackends, 
 
 // withImageCopies sets the image parts of the installer's options o when
 // the image store st exists: the image root, the admission check
-// (imageCheck for hostPlatform) and the hand-over to st. Without a store it
-// sets none of them, so an image copy fails copy.kind_not_configured at
-// once (no OnInstalled), never with an allowlist verdict first.
+// (imageCheck for hostPlatform), the hand-over to st and st's view of
+// which delivered images it still holds (a new copy replaces the record of
+// one it does not). Without a store it sets none of them, so an image copy
+// fails copy.kind_not_configured at once (no OnInstalled), never with an
+// allowlist verdict first.
 func withImageCopies(o install.Options, cfg config.Config, st *images.Store, hostPlatform string) install.Options {
 	if st == nil {
 		return o
@@ -260,6 +262,7 @@ func withImageCopies(o install.Options, cfg config.Config, st *images.Store, hos
 	o.ImagesDir = cfg.WorkloadImageDir
 	o.ImageCheck = imageCheck(cfg, hostPlatform)
 	o.OnInstalled = onInstalled(st)
+	o.ImageHeld = st.HoldsJob
 	return o
 }
 

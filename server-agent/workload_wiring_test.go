@@ -630,7 +630,8 @@ func validImageCopy() transfer.CopyJob {
 }
 
 // TestWithImageCopies (review minor 2): the installer gets the image root,
-// the image check and the hand-over only with an image store. Without one,
+// the image check, the hand-over and the store's held view only with an
+// image store. Without one,
 // an image copy fails copy.kind_not_configured at once, also when the
 // allowlist is empty (never image.not_allowed first).
 func TestWithImageCopies(t *testing.T) {
@@ -640,7 +641,7 @@ func TestWithImageCopies(t *testing.T) {
 		WorkloadImageDir: filepath.Join(dir, "images"), RuntimeCachePath: filepath.Join(dir, "runtime-cache.json"),
 	}
 	o := withImageCopies(install.Options{MaxConcurrent: 3}, cfg, nil, "linux/amd64")
-	if o.ImagesDir != "" || o.ImageCheck != nil || o.OnInstalled != nil || o.MaxConcurrent != 3 {
+	if o.ImagesDir != "" || o.ImageCheck != nil || o.OnInstalled != nil || o.ImageHeld != nil || o.MaxConcurrent != 3 {
 		t.Fatalf("without a store: %+v", o)
 	}
 	in, err := install.New(o)
@@ -659,8 +660,13 @@ func TestWithImageCopies(t *testing.T) {
 		t.Fatal("no store")
 	}
 	o = withImageCopies(install.Options{}, cfg, st, "linux/amd64")
-	if o.ImagesDir != cfg.WorkloadImageDir || o.ImageCheck == nil || o.OnInstalled == nil {
-		t.Fatalf("with a store: ImagesDir %q, ImageCheck %v, OnInstalled %v", o.ImagesDir, o.ImageCheck != nil, o.OnInstalled != nil)
+	if o.ImagesDir != cfg.WorkloadImageDir || o.ImageCheck == nil || o.OnInstalled == nil || o.ImageHeld == nil {
+		t.Fatalf("with a store: ImagesDir %q, ImageCheck %v, OnInstalled %v, ImageHeld %v",
+			o.ImagesDir, o.ImageCheck != nil, o.OnInstalled != nil, o.ImageHeld != nil)
+	}
+	// No store entry names the job: the store does not hold its image.
+	if o.ImageHeld("job-unknown") {
+		t.Fatal("ImageHeld holds a job no store entry names")
 	}
 }
 

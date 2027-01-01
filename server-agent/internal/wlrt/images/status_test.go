@@ -1,7 +1,9 @@
 package images
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/ociimage/ocitest"
 	"op-ai-server-agent/internal/sample"
@@ -233,5 +235,62 @@ func TestReverifyRecordsDockerRootDir(t *testing.T) {
 	}
 	if got := newTestStore(t, nil, &fakeVM{calls: c}, c).DockerRootDir(); got != "" {
 		t.Errorf("DockerRootDir without Docker = %q", got)
+	}
+}
+
+// TestHoldsJob: the store holds a delivered job's image while the entry that
+// names the job reads present, or an import in flight names it; an entry
+// found missing, a failed last import and a job no entry names do not.
+func TestHoldsJob(t *testing.T) {
+	c := &calls{}
+	d := newFakeDocker(c, false)
+	ts := newTestStore(t, d, nil, c)
+	r := ts.stage(t, ocitest.LoadableImage(t, "linux/amd64"), "job-1", "agent-codex", "1.2.0", "linux/amd64")
+	ts.mustImport(t, r)
+	if !ts.HoldsJob("job-1") || ts.HoldsJob("job-other") {
+		t.Fatalf("present: holds job-1 %v, job-other %v", ts.HoldsJob("job-1"), ts.HoldsJob("job-other"))
+	}
+
+	// The last import of the reference failed.
+	ts.mu.Lock()
+	ts.failed[refOf(r)] = CodeImportFailed
+	ts.mu.Unlock()
+	if ts.HoldsJob("job-1") {
+		t.Fatal("holds a job whose reference's last import failed")
+	}
+	ts.mu.Lock()
+	delete(ts.failed, refOf(r))
+	ts.mu.Unlock()
+
+	// Docker pruned the image.
+	d.with(func() { d.prune(r.Image.ConfigDigest) })
+	ts.Reverify(t.Context())
+	if ts.HoldsJob("job-1") {
+		t.Fatal("holds a job whose image was pruned")
+	}
+
+	// A new import of the reference is in flight: it names both jobs.
+	d.with(func() { d.block = true })
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	r2 := r
+	r2.JobID = "job-2"
+	go func() { done <- ts.Import(ctx, r2, noPhase) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for ts.Status([]string{refOf(r)})[0].State != StateImporting {
+		if time.Now().After(deadline) {
+			t.Fatal("the import never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !ts.HoldsJob("job-1") || !ts.HoldsJob("job-2") {
+		t.Fatalf("in flight: holds job-1 %v, job-2 %v", ts.HoldsJob("job-1"), ts.HoldsJob("job-2"))
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled import: %v", err)
+	}
+	if ts.HoldsJob("job-1") || ts.HoldsJob("job-2") {
+		t.Fatal("holds a job after the import was cancelled and the image is still missing")
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"op-ai-server-agent/internal/diskspace"
 	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -190,6 +192,10 @@ func (in *Installer) Apply(doc transfer.Document) {
 	}
 	first := !in.applied
 	in.applied = true
+	in.docCopies = make(map[string]struct{}, len(want))
+	for id := range want {
+		in.docCopies[id] = struct{}{}
+	}
 	for id, st := range in.jobs {
 		if _, ok := want[id]; !ok {
 			delete(in.jobs, id)
@@ -437,6 +443,9 @@ func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob)
 			return fail(err)
 		}
 	} else {
+		if err := in.replaceGoneImage(spec.JobID, abs); err != nil {
+			return fail(err)
+		}
 		if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
 			return in.finishAdmit(st, r)
 		}
@@ -447,6 +456,41 @@ func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob)
 	// No dependencies: depsOK holds from the start.
 	st.job, st.dir, st.finalRel, st.depsOK = j, dir, rel, true
 	return st
+}
+
+// replaceGoneImage removes the committed native image record at abs of a
+// job other than jobID, with its layout, when the image store no longer
+// holds that record's image (Options.ImageHeld false: Docker pruned it, its
+// import failed, or no store entry names the job), so the copy jobID
+// installs afresh as a first copy would. It removes through RemoveImage,
+// which takes installMu and re-reads the record (one removed meanwhile is
+// nil). A record whose image the store holds (present, importing,
+// preparing), the record of a job the document names (its own copy hands
+// it over again), and every record without ImageHeld are kept:
+// existingFinal then refuses the copy with install.target_exists. Called
+// at admission, without mu or installMu held; a failed removal fails the
+// copy with its code.
+func (in *Installer) replaceGoneImage(jobID, abs string) error {
+	held := in.opts.ImageHeld
+	if held == nil {
+		return nil
+	}
+	records := in.opts.Ledger.Records()
+	i := slices.IndexFunc(records, func(r Record) bool {
+		return r.Kind == pkgfmt.KindImage && r.Target == "" && r.Path == abs && r.JobID != jobID
+	})
+	if i < 0 {
+		return nil
+	}
+	old := records[i].JobID
+	in.mu.Lock()
+	_, named := in.docCopies[old]
+	in.mu.Unlock()
+	if named || held(old) {
+		return nil
+	}
+	slog.Info("install: replacing an image record whose image the store no longer holds", "job", jobID, "replaced_job", old)
+	return in.RemoveImage(old)
 }
 
 // codedError is err as an *Error with err's own code (its ErrorCode method),

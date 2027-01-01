@@ -145,3 +145,27 @@ func (s *Store) StoreKind() string {
 	defer s.mu.Unlock()
 	return s.kind
 }
+
+// HoldsJob reports whether the store holds the image copy job jobID
+// delivered (install.Options.ImageHeld), read as Status reads its
+// reference: an import in flight that names the job holds it (importing,
+// preparing); else the entry that names it holds it while it reads present
+// and its reference's last import did not fail. An entry found missing (a
+// prune), a failed import and a job no entry names do not: the installer
+// then replaces the job's record when a new copy of the package arrives.
+func (s *Store) HoldsJob(jobID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.inflight {
+		if slices.Contains(e.JobIDs, jobID) {
+			return true
+		}
+	}
+	for ref, e := range s.entries {
+		if slices.Contains(e.JobIDs, jobID) {
+			_, failed := s.failed[ref]
+			return e.State == StatePresent && !failed
+		}
+	}
+	return false
+}

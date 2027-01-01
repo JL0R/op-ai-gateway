@@ -245,6 +245,12 @@ type Options struct {
 	// copies fail copy.kind_not_configured (there is nothing to hand them
 	// to).
 	OnInstalled OnInstalledFunc
+	// ImageHeld reports whether the image store still holds the image the
+	// committed image record of jobID delivered. A new image copy whose
+	// final path holds another job's record whose image is not held
+	// replaces that record (replaceGoneImage); nil holds every image, so
+	// such a copy fails install.target_exists.
+	ImageHeld   func(jobID string) bool
 	RetryBudget time.Duration
 	Now         func() time.Time
 }
@@ -456,6 +462,9 @@ type Installer struct {
 	// whose worker has not stopped yet: a delete of their package still
 	// waits for them (verifyStopsLocked).
 	stopping map[*verifyState]struct{}
+	// docCopies are the ids of every copy the last document names, set
+	// before its new copies are admitted (replaceGoneImage).
+	docCopies map[string]struct{}
 }
 
 // New opens the configured install dirs and creates their .staging dirs.
