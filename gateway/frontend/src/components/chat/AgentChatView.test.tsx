@@ -575,8 +575,10 @@ describe('AgentChatView', () => {
     es.emit('snapshot', { state: 'ended', end_reason: 'idle', pending: [] });
     es.emit('done', { status: 'ended', end_reason: 'idle' });
     const banner = await screen.findByTestId('agent-ended-banner');
-    expect(banner).toHaveTextContent(t.agentEndReasonIdle);
-    expect(banner).toHaveTextContent(t.agentEndedResumeHint);
+    // The hint is its own sentence after the end reason.
+    expect(banner.querySelector('.MuiAlert-message')?.textContent).toBe(
+      `${t.agentEndedBanner}: ${t.agentEndReasonIdle}. ${t.agentEndedResumeHint}`,
+    );
     // No composer until the user asks for a new session.
     expect(screen.queryByLabelText(t.agentComposerLabel)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: t.agentNewSession }));
@@ -616,8 +618,7 @@ describe('AgentChatView', () => {
       },
     ]);
     renderView(makeApi(doc));
-    expect(await screen.findByTestId('agent-divider')).toHaveTextContent(text());
-    if (mode) expect(screen.getByTestId('agent-divider')).not.toHaveTextContent(/^Neue Sitzung$/);
+    expect((await screen.findByTestId('agent-divider')).textContent).toBe(text());
   });
 
   it('reattaches after the stream was closed by the server', async () => {

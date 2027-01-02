@@ -7642,7 +7642,7 @@ const de = {
   agentSessionDividerTranscript:
     'Neue Sitzung · aus dem Chatverlauf fortgesetzt, ohne eigenes Gedächtnis',
   agentSessionDividerNone: 'Neue Sitzung · ohne Gedächtnis gestartet',
-  agentEndedResumeHint: 'Wenn du weiterschreibst, setzt eine neue Sitzung das Gespräch fort.',
+  agentEndedResumeHint: 'Eine neue Sitzung setzt das Gespräch fort.',
   agentEndedBanner: 'Die Sitzung ist beendet',
   agentNewSession: 'Neue Sitzung starten',
   errorPortalAgentDocumentFull: 'Das Chat-Dokument ist voll; starten Sie einen neuen Chat.',
@@ -14773,7 +14773,7 @@ const en: PortalMessages = {
   agentSessionDividerState: 'New session · resumed with its memory',
   agentSessionDividerTranscript: 'New session · resumed from the chat text, without its own memory',
   agentSessionDividerNone: 'New session · started without memory',
-  agentEndedResumeHint: 'Write on and a new session continues the conversation.',
+  agentEndedResumeHint: 'Start a new session to continue the conversation.',
   agentEndedBanner: 'The session has ended',
   agentNewSession: 'Start a new session',
   errorPortalAgentDocumentFull: 'The chat document is full; start a new chat.',
