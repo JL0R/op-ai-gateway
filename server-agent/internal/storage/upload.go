@@ -929,6 +929,11 @@ func (s *Server) finalize(u *uploadSession) {
 	if f == errSimulatedCrash || f == errAborted {
 		return
 	}
+	if f == nil {
+		// Rebuild the inventory before the job reads done, so a sample that
+		// reports the job done also lists the package it installed.
+		s.rescan()
+	}
 	u.mu.Lock()
 	if f != nil {
 		u.failLocked(f.code, f.msg)
@@ -938,9 +943,6 @@ func (s *Server) finalize(u *uploadSession) {
 	}
 	u.mu.Unlock()
 	s.space.Release(u.jobID)
-	if f == nil {
-		s.rescan()
-	}
 }
 
 // finalizeListing inspects a binary archive for finalize (an interrupted
