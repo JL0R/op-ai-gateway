@@ -95,6 +95,17 @@ func TestPlanAgentResume(t *testing.T) {
 		"source state dir moved": func(r *resumeEnv) {
 			r.prev.StateDir = "/home/node/.claude"
 		},
+		"no state dir at all": func(r *resumeEnv) {
+			r.prev.StateDir, r.plan.Template.StateDir = "", ""
+		},
+		"storage off":       func(r *resumeEnv) { setStorageModules(t, r.svc, false, false) },
+		"container missing": func(r *resumeEnv) { r.plan.Template.ContainerID = "wc_gone" },
+		"transcript session does not pass on an older area": func(r *resumeEnv) {
+			// prev ended idle with resume_mode transcript; its resumed_from owns
+			// a live state area, prev owns none.
+			r.prev.ID = "ags_55555555555555555555555555555555"
+			r.prev.ResumeMode, r.prev.ResumedFrom = routing.AgentResumeTranscript, resumePrevID
+		},
 		"parent locked": func(r *resumeEnv) { r.prev.EndReason = routing.AgentEndParentLocked },
 		"load failed": func(r *resumeEnv) {
 			r.prev.State, r.prev.EndReason, r.prev.ResumeMode = routing.AgentStateFailed, "", routing.AgentResumeLoadFailed
@@ -168,6 +179,13 @@ func TestPlanAgentResumeWorktreeKey(t *testing.T) {
 	t.Run("own id when prev has no key", func(t *testing.T) {
 		r := newResumeEnv(t)
 		if got := r.planResume(t); got.WorktreeKey != resumePrevID {
+			t.Fatalf("key = %q", got.WorktreeKey)
+		}
+	})
+	t.Run("not for another repo url", func(t *testing.T) {
+		r := newResumeEnv(t)
+		r.plan.RepoURL = "https://git.example/other.git"
+		if got := r.planResume(t); got.WorktreeKey != "" {
 			t.Fatalf("key = %q", got.WorktreeKey)
 		}
 	})

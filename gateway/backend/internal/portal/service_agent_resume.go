@@ -66,12 +66,12 @@ func (s *Service) PlanAgentResume(ctx context.Context, owner auth.Token, chatID 
 	if out.WorktreeKey, err = s.agentResumeWorktreeKey(ctx, prev, plan); err != nil {
 		return AgentResumePlan{}, err
 	}
-	owner2, ok, err := s.agentResumeStateOwner(ctx, prev, plan)
+	stateOwner, ok, err := s.agentResumeStateOwner(ctx, prev, plan)
 	if err != nil {
 		return AgentResumePlan{}, err
 	}
 	if ok {
-		out.Mode, out.ResumedFrom, out.ACPSessionID = routing.AgentResumeState, owner2, prev.ACPSessionID
+		out.Mode, out.ResumedFrom, out.ACPSessionID = routing.AgentResumeState, stateOwner, prev.ACPSessionID
 	}
 	return out, nil
 }
