@@ -135,7 +135,22 @@ move onto the storage servers, which the deployment already has.
 - Every open problem is listed in one place, from the persisted states on every read; only the
   dismissals are stored, and a problem that recurs is a new one.
 
-**Not in scope of these stages:** changing any agent-local image policy (the allowlist `workload_docker_allowed_images` stays the
+**Anti-goals** (a failure even where everything else works): the gateway alone making a workload
+server run an image the host's operator did not permit (the allowlist stays the only gate); an
+image byte reaching a server unverified, or a loaded image whose identity differs from the
+catalogued digest; an automatic switch that ends a live session or an in-flight request; a
+silent failure, that is a stuck or failed step without a visible state and reason in the portal;
+the collector removing an image pre-copied for a switch or the version a rollback needs; and a
+gateway rebuild without an image change producing a new version.
+
+**Constraints:** the agent's local image policy decides and the portal only explains it; digest
+pinning stays; `registry_auth` stays write-only and sealed and a storage-delivered image needs no
+credential; no image is built inside the gateway process (the build runs in the `agent-builder`
+image build on the operator's host); image bytes go storage to target directly, never through the
+gateway on the copy path ([ADR-135](../09-architecture-decisions.md#adr-135--the-copy-target-pulls-under-a-per-job-secret-bound-to-package-requester-and-expiry-verifies-against-the-gateway-catalog-stages-inside-the-install-dir-and-renames-atomically)); and every new agent behaviour
+is gated by an agent feature flag, so an agent without it is sent nothing new.
+
+**Not in scope of these stages:** a build workload (building images from git inside the system), Kubernetes deployment of the build step, images for the model runtime (`server_agent` AI servers), changing any agent-local image policy (the allowlist `workload_docker_allowed_images` stays the
 only gate, [Workload Containers](workload-containers.md)), building images inside the gateway (the agent-builder builds them),
 pulling images from a registry into storage, notifications outside the portal (e-mail, webhooks),
 maintenance windows, and signatures or attestations (the trust root is the operator's own build plus the
@@ -1042,6 +1057,34 @@ root as the daemon names it (`DockerRootDir`) when a directory of that path exis
 Docker Desktop runs its daemon in a VM, so the name is a path inside that VM. When the host has a
 directory of the same name, the disk telemetry attributes `docker_root` to the host's disk, which
 is the wrong disk. The image root (`workload_images`) is not affected.
+
+**Known limitations.** These are properties of the code as it is, not faults to clear:
+
+- **A native macOS ServerAgent cannot receive workload images.** The image platforms are
+  `linux/amd64` and `linux/arm64`, and the host's platform has to be one of them
+  (`image.no_platform` otherwise, [§8](#8-rollout-to-workload-servers)); any other or
+  unknown host platform, a macOS one included, offers nothing.
+- **The containerd store's identity check proves the tag, not the content.** That store loads and
+  tags an image whose layer is no tar, whose index names a manifest blob it does not hold, or
+  whose manifest names an absent config, without any error. The agent therefore relies on
+  streaming every blob after verifying it, and a cut stream failing the request
+  ([§10](#10-the-image-store-and-the-local-import)). Both stores can answer a failed load with
+  HTTP 200 and the error only in the message stream, which the agent reads.
+- **A queued switch whose copy failed on the server stays queued.** The apply-queued pass retries
+  every minute; only a refusal to queue the copy fails the switch. Cancel it or fix the cause
+  ([§17.1](#171-switches-their-modes-and-states)).
+- **Auto-rollback judges only a clear state.** Any gateway-side state other than `unknown` keeps it
+  from judging, an instance's `backoff` does not count, a definition that was deleted or moved is
+  not looked at, and the window compares the gateway's and the agent's clocks, so clocks that
+  disagree by minutes shift it ([§17.6](#176-auto-rollback)).
+- **The gateway's 10-minute stall measure does not judge a copy in `queued`, `importing` or
+  `preparing`.** The agent's own bounds end the import (15 minutes) and the preparation (6
+  minutes) ([§18.3](#183-stalls)).
+- **The portal's switch text is stricter than the backend.** A manual switch to a target that is
+  ready applies at once, for every kind, and ends live agent sessions; only a switch the rollout
+  loop applies waits for the idle gate ([§17.3](#173-who-waits-the-idle-rules-per-kind)).
+- **Not yet run on real hosts:** see [Risks and Technical Debt](../11-risks-and-technical-debt.md)
+  (workload images on real hosts).
 
 ## 16. Error codes
 
