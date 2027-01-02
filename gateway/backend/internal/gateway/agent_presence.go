@@ -21,8 +21,12 @@ type AgentPresenceRegistry struct {
 	// offsets holds each agent's clock offset from its latest telemetry
 	// sample (ReportClockOffset).
 	offsets map[string]time.Duration
-	window  time.Duration
-	now     func() time.Time
+	// identities tracks, per server, the process identities its samples
+	// carry, to notice two agent processes on one token
+	// (ObserveAgentIdentity, agent_concurrency.go).
+	identities map[string]*agentIdentityTrack
+	window     time.Duration
+	now        func() time.Time
 }
 
 func NewAgentPresenceRegistry(window time.Duration) *AgentPresenceRegistry {
@@ -138,6 +142,11 @@ func (r *AgentPresenceRegistry) Retain(live map[string]struct{}) {
 	for id := range r.offsets {
 		if _, ok := live[id]; !ok {
 			delete(r.offsets, id)
+		}
+	}
+	for id := range r.identities {
+		if _, ok := live[id]; !ok {
+			delete(r.identities, id)
 		}
 	}
 }

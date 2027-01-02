@@ -775,6 +775,10 @@ type ServiceDeps struct {
 	// AgentClockOffsets lets serverDTO show each agent's clock offset
 	// (clock_offset_ms; see AgentClockOffsetReader). nil = always unknown.
 	AgentClockOffsets AgentClockOffsetReader
+	// AgentConcurrency lets serverDTO show two or more agent processes
+	// reporting with one server's token (concurrent_agents; see
+	// AgentConcurrencyReader). nil = never shown.
+	AgentConcurrency AgentConcurrencyReader
 	// AgentCertReports lets the certificate list + the CA-rotation propagation
 	// brakes read what each ServerAgent reports as installed/durably trusted (see
 	// AgentCertReportReader). nil = never reported: the existing server-leaf brake
@@ -1174,6 +1178,7 @@ type Service struct {
 	loadedModels      LoadedModelReader
 	agentPresence     AgentPresenceReader
 	agentClockOffsets AgentClockOffsetReader
+	agentConcurrency  AgentConcurrencyReader
 	agentCertReports  AgentCertReportReader
 	agentTransport    AgentTransportReader
 	agentFeatures     AgentFeatureReader
@@ -1480,6 +1485,7 @@ func NewService(deps ServiceDeps) *Service {
 		loadedModels:      deps.LoadedModels,
 		agentPresence:     deps.AgentPresence,
 		agentClockOffsets: deps.AgentClockOffsets,
+		agentConcurrency:  deps.AgentConcurrency,
 		agentCertReports:  deps.AgentCertReports,
 		agentTransport:    deps.AgentTransport,
 		agentFeatures:     deps.AgentFeatures,
@@ -2306,6 +2312,11 @@ type ServerDTO struct {
 	// integrates. Derived, never stored; null until the agent reports after
 	// the gateway started.
 	ClockOffsetMS *int64 `json:"clock_offset_ms"`
+	// ConcurrentAgents is set while two or more agent processes report
+	// telemetry with this server's token at once (a stray second agent,
+	// #603); null otherwise. Derived from the live samples, never stored;
+	// it clears a few minutes after only one process is left.
+	ConcurrentAgents *ConcurrentAgents `json:"concurrent_agents"`
 	// TLSProxyState says what the gateway's TLS proxy is doing on this server,
 	// so the per-application proxy opt-out can be rendered with a true reason
 	// instead of appearing out of nowhere: "out_of_scope" | "unknown" |
@@ -6218,6 +6229,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		HTTPSSwitchOverride:         server.HTTPSSwitchOverride,
 		AgentStatus:                 s.agentStatus(ctx, server, values, settingsOK),
 		ClockOffsetMS:               s.agentClockOffsetMS(server.ID),
+		ConcurrentAgents:            s.concurrentAgents(server.ID, AgentConcurrencyMode(values)),
 		TLSProxyState:               s.tlsProxyState(server, values, settingsOK),
 		AgentPresenceTimeoutSeconds: server.AgentPresenceTimeoutSeconds,
 		GPULegacyVendor:             server.GPULegacyVendor,

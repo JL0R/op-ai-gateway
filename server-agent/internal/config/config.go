@@ -765,6 +765,13 @@ type fileConfig struct {
 	RuntimeLogBufferTotalBytes int `json:"runtime_log_buffer_total_bytes"`
 }
 
+// UsageLine is the agent's short usage: the agent runs with flags only, and
+// every other mode is a subcommand main dispatches before Load. Load's flag
+// help and its unexpected-argument error print it.
+const UsageLine = "usage: op-ai-server-agent [flags]\n" +
+	"       op-ai-server-agent version | -license\n" +
+	"       op-ai-server-agent hostpower|helper|install-helper|mirror-setup [args]"
+
 // executable is os.Executable, indirected so tests can control the
 // next-to-binary default config path.
 var executable = os.Executable
@@ -774,6 +781,10 @@ var executable = os.Executable
 // default. It returns a validated Config or an error.
 func Load(args []string, getenv func(string) string) (Config, error) {
 	fs := flag.NewFlagSet("server-agent", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "%s\n\nflags:\n", UsageLine)
+		fs.PrintDefaults()
+	}
 	// All flag defaults are empty/zero: the env/file/default fallbacks are applied
 	// AFTER Parse using fs.Visit to tell an explicit flag from an untouched one.
 	// This also keeps the bearer token out of the flag DefValue (Go prints
@@ -811,6 +822,13 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	runtimeRouterBindHost := fs.String("runtime-router-bind", "", "bind host for the agent-managed model runtime's router port; empty = derive from the mesh identity, else all interfaces (env OP_AGENT_RUNTIME_ROUTER_BIND / config runtime_router_bind)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	// Parse stops at the first argument that is no flag and leaves the rest;
+	// ignoring them once let `op-ai-server-agent status` (or any typo) start
+	// a complete second agent on the same token (#603). The subcommands are
+	// dispatched before Load, so what is left here names nothing.
+	if fs.NArg() > 0 {
+		return Config{}, fmt.Errorf("unexpected argument %q\n%s", fs.Arg(0), UsageLine)
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })

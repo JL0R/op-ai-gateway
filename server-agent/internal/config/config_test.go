@@ -3680,3 +3680,40 @@ func TestDerivedWorkloadImageDirConflictDisablesImages(t *testing.T) {
 		t.Fatalf("no conflict: %q, %v, warnings %q", cfg.WorkloadImageDir, err, buf.String())
 	}
 }
+
+// A positional argument that names no subcommand is an error, not ignored: a
+// stray `op-ai-server-agent status` or a typo once started a complete second
+// agent on the same token (#603). The check runs before anything else, so it
+// fails even without a gateway URL or token, and wherever the argument
+// stands after the flags.
+func TestLoadRejectsPositionalArguments(t *testing.T) {
+	getenv := func(k string) string {
+		switch k {
+		case "OP_AGENT_TOKEN":
+			return "tok"
+		case "OP_AGENT_GATEWAY_URL":
+			return "http://gw.example.test"
+		}
+		return ""
+	}
+	for _, args := range [][]string{
+		{"status"},
+		{"-interval", "5s", "status"},
+		{"-v", "--", "status"},
+	} {
+		_, err := Load(args, getenv)
+		if err == nil {
+			t.Fatalf("Load(%q) = nil error, want the unexpected-argument error", args)
+		}
+		if !strings.Contains(err.Error(), `unexpected argument "status"`) {
+			t.Errorf("Load(%q) error = %q, want it to name the argument", args, err)
+		}
+		if !strings.Contains(err.Error(), "version") {
+			t.Errorf("Load(%q) error = %q, want the usage line listing the subcommands", args, err)
+		}
+	}
+	if _, err := Load([]string{"status"}, func(string) string { return "" }); err == nil ||
+		!strings.Contains(err.Error(), "unexpected argument") {
+		t.Errorf("Load without gateway settings = %v, want the argument error first", err)
+	}
+}

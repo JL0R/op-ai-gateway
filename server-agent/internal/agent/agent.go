@@ -755,7 +755,16 @@ import (
 // starts op-images.invalid references from that store and never pulls
 // them, collects what nothing names, and reports the image status and
 // Docker's data root (disk kind docker_root).
-const Version = "0.43.0"
+//
+// 0.43.0 -> 0.43.1 is the single bump for the stray second agent fix (#603).
+// PATCH: no new flag. Every telemetry sample carries agent_boot_id (the
+// process boot id the workload router already sends), so the gateway can tell
+// two processes on one token from a restart; a positional argument that
+// names no subcommand now fails startup with exit 2 instead of being ignored;
+// the version subcommand (also -version, --version) prints the build; every
+// gateway request carries X-OP-Agent-Boot-Id; and a refusal by the gateway
+// (X-OP-Agent-Refused, or stream close 4409) stops the agent with exit 3.
+const Version = "0.43.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -3587,6 +3596,7 @@ func (a *Agent) collectOnce(ctx context.Context) {
 	s := sample.Sample{
 		ReportedAt:   time.Now().UTC(),
 		AgentVersion: Version,
+		AgentBootID:  wlrt.BootID(),
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
 		// Feature negotiation (design spec §9): declare what this agent

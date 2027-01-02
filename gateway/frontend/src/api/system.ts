@@ -105,6 +105,11 @@ export type SystemSettings = {
   // "accept" = the upstream accepted an image without erroring is enough;
   // "verify" = additionally verify the model's answer reflects the image content.
   vision_probe_mode: string;
+  // What the gateway does while two or more agent processes report with one
+  // server's token (#603): "show" (log + server-list warning, the default) or
+  // "refuse" (also refuse every process but the kept one; an agent from
+  // 0.43.1 stops itself on the refusal). Optional so fixtures compile.
+  agent_concurrency_mode?: string;
   // Vendor accounts ("Anbieter") MASTER flag, off by default (opt-in). While off
   // the "Anbieter" nav item is hidden and every vendor-account call answers 409
   // vendor_accounts.module_disabled.
@@ -606,6 +611,7 @@ export function systemApi(fetcher: Fetcher) {
       totp_mode?: string;
       route_affinity_session_mode?: string;
       vision_probe_mode?: string;
+      agent_concurrency_mode?: string;
       // Vendor accounts master flag + routing precedence (unknown routing mode
       // is rejected with 400 system.vendor_account_routing_mode_invalid).
       vendor_accounts_enabled?: boolean;

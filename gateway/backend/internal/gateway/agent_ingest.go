@@ -31,6 +31,7 @@ import (
 // wiring changes. See agentIngestPortal() below for how a *Server exposes it.
 type agentIngestPortal interface {
 	ActiveAgentPresenceTimeoutSeconds(ctx context.Context) int
+	ActiveAgentConcurrencyMode(ctx context.Context) string
 }
 
 // agentIngestPortal returns s.Portal narrowed to the agent-ingest group's
@@ -42,9 +43,13 @@ func (s *Server) agentIngestPortal() agentIngestPortal {
 }
 
 type agentTelemetryRequest struct {
-	ServerID       string          `json:"server_id"`
-	ReportedAt     time.Time       `json:"reported_at"`
-	AgentVersion   string          `json:"agent_version"`
+	ServerID     string    `json:"server_id"`
+	ReportedAt   time.Time `json:"reported_at"`
+	AgentVersion string    `json:"agent_version"`
+	// AgentBootID is the reporting process's boot id (agent 0.43.1 and
+	// later; absent before): it tells two processes on one token from one
+	// that restarted (ObserveAgentIdentity).
+	AgentBootID    string          `json:"agent_boot_id"`
 	OS             string          `json:"os"`
 	Arch           string          `json:"arch"`
 	CPULoad        float64         `json:"cpu_load"`
@@ -2362,6 +2367,9 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ingestTelemetrySample(r.Context(), serverID, req, raw); err != nil {
+		if errors.Is(err, errAgentConcurrentProcess) {
+			w.Header().Set(agentRefusedHeader, agentRefusedConcurrentProcess)
+		}
 		writeAgentIngestError(w, err)
 		return
 	}
@@ -2420,6 +2428,13 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	if err != nil {
 		slog.Error("agent telemetry: server lookup failed", "server_id", serverID, "err", err)
 		return &storeTelemetryError{code: "agent.server_lookup_failed", message: "server lookup failed", cause: err}
+	}
+	// Two agent processes on this server's token (#603) each overwrite the
+	// feature set and reports below with every sample; notice it, once per
+	// episode, by the process identities alternating. In refuse mode a sample
+	// of any process but the kept one stops here, before any write.
+	if err := s.noteAgentConcurrency(ctx, serverID, req.AgentBootID, req.AgentVersion); err != nil {
+		return err
 	}
 	if err := s.Routes.UpsertTelemetry(ctx, telemetry); err != nil {
 		slog.Error("agent telemetry: telemetry update failed", "server_id", serverID, "err", err)
@@ -2777,6 +2792,7 @@ func (s *Server) maybeFireReactivation(ctx context.Context, server routing.AISer
 // dynamic message (err.Error(), a validation detail) via msgFn.
 var agentIngestErrRows = []errRow{
 	{err: ErrAgentServerMismatch, status: http.StatusForbidden, code: "agent.server_mismatch", msg: "token is not bound to that server"},
+	{err: errAgentConcurrentProcess, status: http.StatusConflict, code: "agent.concurrent_process", msg: agentConcurrentProcessMessage},
 	{err: errAgentTelemetryInvalid, status: http.StatusBadRequest, code: "agent.telemetry_invalid", msgFn: func(err error) string { return err.Error() }},
 }
 

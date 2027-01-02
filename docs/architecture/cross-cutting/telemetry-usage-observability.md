@@ -694,6 +694,67 @@ reports an inactive→active edge; `maybeFireReactivation` uses that edge to tri
 an immediate out-of-band health/availability probe for just that server instead of
 waiting for the fleet-wide health ticker.
 
+**Two agent processes on one token.** One server's token may be used by exactly one
+agent process, but nothing on the host enforces that: before agent 0.43.1 a stray
+positional argument (`op-ai-server-agent version`) started a complete second agent
+next to the real one ([ADR-205](../09-architecture-decisions.md#adr-205--two-agent-processes-on-one-token-are-detected-by-alternating-process-identities-a-system-setting-shows-them-or-refuses-all-but-one)).
+The gateway accepts the samples of both, and each one replaces the server's feature
+set (`AgentFeatures.Set`), clock offset and reports, so everything gated on a feature
+flickers with the other process's samples (in #603 the workload document briefly lost
+`held_images`, and the real agent collected delivered images). The registry therefore
+also tracks, per server, the **process identity** each sample carries
+(`ObserveAgentIdentity`, `agent_concurrency.go`): the sample's `agent_boot_id` (agent
+0.43.1 and later: the 32-hex-character process boot id the workload router also sends as
+`X-OP-Agent-Boot-Id`), or its `agent_version` for an older agent or a boot id that is not
+1..64 lowercase hex characters. One process's identity changes only at a restart and
+never goes back; two interleaved processes make it **return** to an identity another
+one had just replaced with nearly every sample. An **episode** starts when 4 returns fall
+within 3 minutes (the margin lets a restart whose old process still had one sample in
+flight pass: that makes two returns) and ends when 3 minutes pass without one. The start
+logs one warning (`two or more agent processes report with this server's token`, with
+the version and boot id of every process taking part in the alternation, not of one that
+merely restarted earlier, the kept one and the mode), the end one info line. While it
+lasts, the server DTO carries `concurrent_agents` (`since`, `refusing`, `processes[]` of
+`agent_version`, `boot_id` and `kept`; `null` otherwise), and the portal's server list
+shows a warning icon beside the Agent status whose tooltip names the processes, in refuse
+mode each marked kept or refused. The state is in memory only and reads as over as soon
+as the window has passed, before the next sample logs the end. Two processes of one older
+version (no boot id, same version) look like one and stay undetected.
+
+The system setting **`agent_concurrency_mode`** decides what else happens (memoized for
+30 s on the ingest path):
+
+- **`show`** (default): nothing else; the gateway takes every process's samples.
+- **`refuse`**: the gateway keeps **one** participant of the episode: of those still
+  reporting (a sample no older than three of the process's own sample gaps, at least 3 s),
+  the **highest agent version** (a stray is most often an old binary left running after an
+  update), and of equal versions the one **reporting longest** (the service rather than a
+  process started later by hand). Only processes still reporting compete, so a service
+  restarted while the episode lasts is kept once its old process has gone quiet, not
+  refused for the rest of the window; "reporting longest" is measured from the gateway's
+  own start, so after a gateway restart the process that reported first counts as the
+  oldest. A telemetry sample of any other participant is refused before any write
+  (`409 agent.concurrent_process` on POST with the header
+  `X-OP-Agent-Refused: concurrent_process`, close code 4409 on the stream), so it no longer
+  replaces the feature set or the reports. Every agent request (agent 0.43.1 and later send
+  `X-OP-Agent-Boot-Id` on all of them, the stream dial included) whose boot id is such a
+  participant is refused the same way in `authenticateAgent`, so the stray gets no
+  document either. A boot id the episode has not seen is never refused, and a request
+  without one (an agent before 0.43.1) is refused only through its telemetry. The samples
+  of a refused process still count for the detection, so the episode lasts as long as it
+  keeps reporting.
+
+An agent from 0.43.1 that reads the refusal header on any gateway response, or the close
+code 4409, stops as on `SIGTERM` and exits with code **3** (see the
+[server-agent README](../../../server-agent/README.md#build--run)). An older agent ignores the
+refusal and keeps retrying; its telemetry stays refused. If the rule keeps the wrong
+process (a stray that is a newer binary), the real service is the one refused: the tooltip
+shows which process is kept, and `show` mode or stopping the stray restores it. A
+supervisor that restarts on failure restarts a refused service with a new boot id, which
+is refused again while the kept process runs. A restarted service whose first sample
+comes within three sample gaps of its old process's last one can be refused once and is
+kept after its next restart.
+
 ### 8.3.5 Server availability history
 
 Availability is sampled by a periodic health loop (`gateway/backend/cmd/gateway`),

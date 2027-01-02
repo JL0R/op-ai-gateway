@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"op-ai-server-agent/internal/gwapi"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +118,18 @@ func (d *dynamicTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if oldWebSocket != nil {
 		oldWebSocket.CloseIdleConnections()
 	}
-	return transport.RoundTrip(req)
+	// Every gateway request names this process (#603), and every refusal
+	// the gateway answers with stops the agent: a RoundTripper must not
+	// modify the caller's request, so the header goes on a clone.
+	req = req.Clone(req.Context())
+	req.Header.Set(gwapi.HeaderBootID, gwapi.BootID())
+	resp, err := transport.RoundTrip(req)
+	if resp != nil {
+		if reason := resp.Header.Get(gwapi.HeaderRefused); reason != "" {
+			gwapi.ReportRefusal(reason)
+		}
+	}
+	return resp, err
 }
 
 func (d *dynamicTransport) CloseIdleConnections() {

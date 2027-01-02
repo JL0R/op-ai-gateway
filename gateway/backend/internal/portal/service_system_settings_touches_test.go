@@ -37,6 +37,7 @@ var nonReconcileFields = []string{
 	"WorkloadContainerIdleTimeoutSeconds",
 	"TOTPMode",
 	"VisionProbeMode",
+	"AgentConcurrencyMode",
 	"RouteAffinitySessionMode",
 	"VendorAccountsEnabled",
 	"VendorSubscriptionsEnabled",

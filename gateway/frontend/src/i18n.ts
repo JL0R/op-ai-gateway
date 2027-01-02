@@ -212,6 +212,20 @@ const de = {
   agentStatusActive: 'Aktiv',
   agentStatusInactive: 'Inaktiv',
   agentStatusUnconfigured: 'Kein Agent',
+  agentConcurrentLabel: 'Mehrere Agent-Prozesse melden mit diesem Token',
+  agentConcurrentHelp:
+    'Zwei oder mehr Agent-Prozesse senden gleichzeitig Telemetrie mit dem Token dieses Servers. Jede Meldung ersetzt die Features und Berichte des anderen Prozesses, sodass alles davon Abhängige flackert. Den überzähligen Prozess auf dem Host beenden. Gemeldet:',
+  agentConcurrentBootId: 'Boot',
+  agentConcurrentNoBootId: 'ohne Boot-ID',
+  agentConcurrentKept: 'behalten',
+  agentConcurrentRefused: 'verweigert',
+  agentConcurrentRefusingNote:
+    'Das Gateway verweigert jeden Prozess außer dem behaltenen; ein Agent ab 0.43.1 beendet sich dann selbst (Exit-Code 3).',
+  settingsAgentConcurrencyModeLabel: 'Mehrere Agent-Prozesse pro Token',
+  settingsAgentConcurrencyModeShow: 'Anzeigen',
+  settingsAgentConcurrencyModeRefuse: 'Verweigern',
+  settingsAgentConcurrencyModeNote:
+    'Melden zwei oder mehr Agent-Prozesse mit dem Token eines Servers, warnt das Gateway im Log und in der Serverliste. „Verweigern“ behält nur einen Prozess (die höchste Agent-Version, bei gleicher Version den, der am längsten meldet) und lehnt die anderen ab; ein Agent ab 0.43.1 beendet sich darauf selbst.',
   statusActive: 'Aktiv',
   statusWatch: 'Beobachten',
   statusStandby: 'Standby',
@@ -7826,6 +7840,20 @@ const en: PortalMessages = {
   agentStatusActive: 'Active',
   agentStatusInactive: 'Inactive',
   agentStatusUnconfigured: 'No agent',
+  agentConcurrentLabel: "Several agent processes report with this server's token",
+  agentConcurrentHelp:
+    "Two or more agent processes send telemetry with this server's token at once. Each sample replaces the other process's features and reports, so everything that depends on them flickers. Stop the extra process on the host. Reporting:",
+  agentConcurrentBootId: 'boot',
+  agentConcurrentNoBootId: 'no boot id',
+  agentConcurrentKept: 'kept',
+  agentConcurrentRefused: 'refused',
+  agentConcurrentRefusingNote:
+    'The gateway refuses every process but the kept one; an agent from 0.43.1 then stops itself (exit code 3).',
+  settingsAgentConcurrencyModeLabel: 'Several agent processes per token',
+  settingsAgentConcurrencyModeShow: 'Show',
+  settingsAgentConcurrencyModeRefuse: 'Refuse',
+  settingsAgentConcurrencyModeNote:
+    "When two or more agent processes report with one server's token, the gateway warns in the log and in the server list. “Refuse” keeps one process only (the highest agent version; of equal versions the one reporting longest) and refuses the others; an agent from 0.43.1 then stops itself.",
   statusActive: 'Active',
   statusWatch: 'Watch',
   statusStandby: 'Standby',

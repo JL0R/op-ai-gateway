@@ -238,7 +238,7 @@ func TestThemeOptionsBuiltinWinsOverCollidingExternal(t *testing.T) {
 func TestSystemSettingsViewDefaults(t *testing.T) {
 	svc := NewService(ServiceDeps{SystemSettings: NewMemorySystemSettings(), Clock: fixedClock()})
 	got := svc.SystemSettingsView(context.Background())
-	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, EnergyDefaultPriceUnit: "eur_cent", SMTPPort: 587, SMTPTLSMode: "starttls", SystemAdminModeRequirePassword: true, NetbirdPolicyScope: "auto", NetbirdEffectivePolicyScope: "selected", NetbirdPeerSyncIntervalSeconds: 30, NetbirdReconcileIntervalSeconds: 60, NetbirdTokenRotateBeforeDays: 14, CertIssuerMode: "acme", CertSelfSignedValidityDays: 365, CertCARenewBeforeDays: 365, ACMEDirectoryURL: DefaultACMEDirectoryURL, CertServerScope: "selected", CertRenewBeforeDays: 30, CertPublicDomains: []string{}, CertEdgeIssuerMode: "self_signed", CertEdgeNames: []string{}, CertEdgeACMEShared: true, CertPublicACMEShared: true, CertHTTPSSwitchMode: "manual", CertProxyListenPortBase: 8600}
+	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", AgentConcurrencyMode: "show", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, EnergyDefaultPriceUnit: "eur_cent", SMTPPort: 587, SMTPTLSMode: "starttls", SystemAdminModeRequirePassword: true, NetbirdPolicyScope: "auto", NetbirdEffectivePolicyScope: "selected", NetbirdPeerSyncIntervalSeconds: 30, NetbirdReconcileIntervalSeconds: 60, NetbirdTokenRotateBeforeDays: 14, CertIssuerMode: "acme", CertSelfSignedValidityDays: 365, CertCARenewBeforeDays: 365, ACMEDirectoryURL: DefaultACMEDirectoryURL, CertServerScope: "selected", CertRenewBeforeDays: 30, CertPublicDomains: []string{}, CertEdgeIssuerMode: "self_signed", CertEdgeNames: []string{}, CertEdgeACMEShared: true, CertPublicACMEShared: true, CertHTTPSSwitchMode: "manual", CertProxyListenPortBase: 8600}
 	want.PricingSnapshotCommit, want.PricingSnapshotFetchedAt = pricing.Embedded().SnapshotInfo()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SystemSettingsView() = %+v, want %+v", got, want)
@@ -252,7 +252,7 @@ func TestUpdateSystemSettingsPersistsKnownTheme(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateSystemSettings returned error: %v", err)
 	}
-	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, EnergyDefaultPriceUnit: "eur_cent", SMTPPort: 587, SMTPTLSMode: "starttls", SystemAdminModeRequirePassword: true, NetbirdPolicyScope: "auto", NetbirdEffectivePolicyScope: "selected", NetbirdPeerSyncIntervalSeconds: 30, NetbirdReconcileIntervalSeconds: 60, NetbirdTokenRotateBeforeDays: 14, CertIssuerMode: "acme", CertSelfSignedValidityDays: 365, CertCARenewBeforeDays: 365, ACMEDirectoryURL: DefaultACMEDirectoryURL, CertServerScope: "selected", CertRenewBeforeDays: 30, CertPublicDomains: []string{}, CertEdgeIssuerMode: "self_signed", CertEdgeNames: []string{}, CertEdgeACMEShared: true, CertPublicACMEShared: true, CertHTTPSSwitchMode: "manual", CertProxyListenPortBase: 8600}
+	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", AgentConcurrencyMode: "show", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, EnergyDefaultPriceUnit: "eur_cent", SMTPPort: 587, SMTPTLSMode: "starttls", SystemAdminModeRequirePassword: true, NetbirdPolicyScope: "auto", NetbirdEffectivePolicyScope: "selected", NetbirdPeerSyncIntervalSeconds: 30, NetbirdReconcileIntervalSeconds: 60, NetbirdTokenRotateBeforeDays: 14, CertIssuerMode: "acme", CertSelfSignedValidityDays: 365, CertCARenewBeforeDays: 365, ACMEDirectoryURL: DefaultACMEDirectoryURL, CertServerScope: "selected", CertRenewBeforeDays: 30, CertPublicDomains: []string{}, CertEdgeIssuerMode: "self_signed", CertEdgeNames: []string{}, CertEdgeACMEShared: true, CertPublicACMEShared: true, CertHTTPSSwitchMode: "manual", CertProxyListenPortBase: 8600}
 	want.PricingSnapshotCommit, want.PricingSnapshotFetchedAt = pricing.Embedded().SnapshotInfo()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("UpdateSystemSettings() = %+v, want %+v", got, want)
@@ -320,7 +320,7 @@ func TestSystemSettingsNilStoreDefaults(t *testing.T) {
 		t.Fatalf("PublicTheme() with nil store = %q, want %q", theme, "default")
 	}
 	got := svc.SystemSettingsView(context.Background())
-	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, SMTPPort: 587, SMTPTLSMode: "starttls"}
+	want := SystemSettingsDTO{Theme: "default", AvailableThemes: []ThemeOption{{ID: "default", Name: "Default"}, {ID: "matrix", Name: "Matrix"}, {ID: "skynet", Name: "Skynet"}}, Language: "de", AvailableLanguages: []string{"de", "en"}, CaptureRetentionDays: 30, CaptureEnabled: true, HealthCheckIntervalSeconds: 30, AgentPresenceTimeoutSeconds: 15, WorkloadContainerIdleTimeoutSeconds: 1800, McpCallRetentionDays: 90, WorkloadImagesRetention: 3, WorkloadImagesAutoImport: true, FilesUserAreaQuotaBytes: DefaultFilesUserAreaQuotaBytes, FilesProjectAreaQuotaBytes: DefaultFilesProjectAreaQuotaBytes, TOTPMode: "off", VisionProbeMode: "accept", AgentConcurrencyMode: "show", RouteAffinitySessionMode: "client_session", VendorSubscriptionsEnabled: true, VendorAccountRoutingMode: "vendor_first", VendorOpenAICodexClientVersion: DefaultVendorOpenAICodexClientVersion, SMTPPort: 587, SMTPTLSMode: "starttls"}
 	want.PricingSnapshotCommit, want.PricingSnapshotFetchedAt = pricing.Embedded().SnapshotInfo()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("SystemSettingsView() with nil store = %+v, want %+v", got, want)
@@ -2587,5 +2587,28 @@ func TestSystemSettingsMcpFields(t *testing.T) {
 	}
 	if dto := svc.SystemSettingsView(ctx); !dto.McpEnabled || dto.McpCallRetentionDays != 7 {
 		t.Fatalf("view = %v/%d, want true/7", dto.McpEnabled, dto.McpCallRetentionDays)
+	}
+}
+
+// TestUpdateSystemSettingsAgentConcurrencyMode pins agent_concurrency_mode:
+// "show" by default, "refuse" once set, back to "show", and anything else
+// refused with ErrAgentConcurrencyModeInvalid (#603).
+func TestUpdateSystemSettingsAgentConcurrencyMode(t *testing.T) {
+	svc := NewService(ServiceDeps{SystemSettings: NewMemorySystemSettings(), Clock: fixedClock()})
+	ctx := context.Background()
+	if mode := svc.ActiveAgentConcurrencyMode(ctx); mode != AgentConcurrencyShow {
+		t.Fatalf("default mode = %q, want show", mode)
+	}
+	for _, mode := range []string{AgentConcurrencyRefuse, AgentConcurrencyShow} {
+		got, err := svc.UpdateSystemSettings(ctx, systemToken(), UpdateSystemSettingsRequest{AgentConcurrencyMode: strPtr(mode)})
+		if err != nil {
+			t.Fatalf("UpdateSystemSettings(%s): %v", mode, err)
+		}
+		if got.AgentConcurrencyMode != mode || svc.ActiveAgentConcurrencyMode(ctx) != mode {
+			t.Fatalf("mode = %q / %q, want %q", got.AgentConcurrencyMode, svc.ActiveAgentConcurrencyMode(ctx), mode)
+		}
+	}
+	if _, err := svc.UpdateSystemSettings(ctx, systemToken(), UpdateSystemSettingsRequest{AgentConcurrencyMode: strPtr("kill")}); !errors.Is(err, ErrAgentConcurrencyModeInvalid) {
+		t.Fatalf("UpdateSystemSettings(kill) error = %v, want ErrAgentConcurrencyModeInvalid", err)
 	}
 }

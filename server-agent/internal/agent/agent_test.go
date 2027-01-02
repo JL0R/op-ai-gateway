@@ -19,6 +19,7 @@ import (
 	"op-ai-server-agent/internal/proxy"
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/sample"
+	"op-ai-server-agent/internal/wlrt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -151,6 +152,11 @@ func TestRunCollectsMergesPushes(t *testing.T) {
 	}
 	if got.AgentVersion != Version {
 		t.Errorf("AgentVersion = %q, want %q", got.AgentVersion, Version)
+	}
+	// The boot id tells two processes on one token apart (#603); it is the
+	// same per-process id the workload router sends as X-OP-Agent-Boot-Id.
+	if got.AgentBootID != wlrt.BootID() || got.AgentBootID == "" {
+		t.Errorf("AgentBootID = %q, want the process boot id %q", got.AgentBootID, wlrt.BootID())
 	}
 	if got.OS != runtime.GOOS {
 		t.Errorf("OS = %q, want %q", got.OS, runtime.GOOS)

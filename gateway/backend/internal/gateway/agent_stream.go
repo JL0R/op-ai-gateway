@@ -181,6 +181,12 @@ func (s *Server) handleAgentStream(w http.ResponseWriter, r *http.Request) {
 				case errors.Is(err, ErrAgentServerMismatch), errors.Is(err, errAgentUnknownServer):
 					_ = conn.Close(websocket.StatusPolicyViolation, "server mismatch")
 					return
+				case errors.Is(err, errAgentConcurrentProcess):
+					// Refuse mode: this connection belongs to a process that
+					// is not the kept one. An agent from 0.43.1 exits on this
+					// close code; an older one reconnects and is refused again.
+					_ = conn.Close(agentConcurrentProcessCloseCode, agentRefusedConcurrentProcess)
+					return
 				default: // store error
 					_ = conn.Close(websocket.StatusInternalError, "ingest failed")
 					return

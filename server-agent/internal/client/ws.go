@@ -745,6 +745,11 @@ func (s *WSSender) readLoop(conn *websocket.Conn) {
 	for {
 		_, b, err := conn.Read(context.Background())
 		if err != nil {
+			// The gateway keeps another agent process on this token and
+			// refuses this one (#603): stop instead of reconnecting.
+			if websocket.CloseStatus(err) == websocket.StatusCode(gwapi.CloseConcurrentProcess) {
+				gwapi.ReportRefusal(gwapi.RefusedConcurrentProcess)
+			}
 			s.dropConn(conn, isCleanClose(err))
 			return
 		}

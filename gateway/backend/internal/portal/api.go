@@ -23,6 +23,7 @@ import (
 
 // API is an interface generated for "op-ai-gateway/internal/portal.Service".
 type API interface {
+	ActiveAgentConcurrencyMode(context.Context) string
 	ActiveAgentPresenceTimeoutSeconds(context.Context) int
 	AddGroupMembers(context.Context, auth.Token, string, []string) error
 	AddProjectGroups(context.Context, auth.Token, string, []string) error

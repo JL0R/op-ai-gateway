@@ -8,10 +8,12 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"op-ai-server-agent/internal/agent"
 	"op-ai-server-agent/internal/collector"
 	"op-ai-server-agent/internal/config"
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"reflect"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -301,5 +303,32 @@ func TestLedgerDirsCarryWSLRoots(t *testing.T) {
 func TestLedgerDirsCarryImageRoot(t *testing.T) {
 	if d := ledgerDirs(config.Config{WorkloadImageDir: "/var/lib/op-agent/images"}); d.Images != "/var/lib/op-agent/images" {
 		t.Fatalf("dirs = %+v", d)
+	}
+}
+
+// TestRunSubcommandVersion pins the version subcommand and its flag forms:
+// they print the build and exit 0 before config.Load, so no agent starts
+// (#603: `op-ai-server-agent version` used to start a second agent).
+func TestRunSubcommandVersion(t *testing.T) {
+	for _, arg := range []string{"version", "-version", "--version"} {
+		var stdout, stderr strings.Builder
+		code, ok := runSubcommand([]string{arg}, nil, &stdout, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("runSubcommand(%q) = %d, %v; want 0, true", arg, code, ok)
+		}
+		want := fmt.Sprintf("op-ai-server-agent %s %s/%s\n", agent.Version, goruntime.GOOS, goruntime.GOARCH)
+		if stdout.String() != want {
+			t.Errorf("runSubcommand(%q) stdout = %q, want %q", arg, stdout.String(), want)
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("runSubcommand(%q) stderr = %q, want empty", arg, stderr.String())
+		}
+	}
+	var stdout, stderr strings.Builder
+	if code, ok := runSubcommand([]string{"version", "extra"}, nil, &stdout, &stderr); !ok || code != 2 {
+		t.Errorf("runSubcommand(version extra) = %d, %v; want 2, true", code, ok)
+	}
+	if stdout.Len() != 0 || !strings.Contains(stderr.String(), "version takes no arguments") {
+		t.Errorf("version extra: stdout %q, stderr %q", stdout.String(), stderr.String())
 	}
 }
