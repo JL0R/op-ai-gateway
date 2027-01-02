@@ -286,3 +286,39 @@ func TestServerDTOClockOffset(t *testing.T) {
 		}
 	}
 }
+
+// fakeAgentConcurrency is a test AgentConcurrencyReader.
+type fakeAgentConcurrency map[string]ConcurrentAgents
+
+func (f fakeAgentConcurrency) ConcurrentAgents(serverID string) (ConcurrentAgents, bool) {
+	c, ok := f[serverID]
+	return c, ok
+}
+
+// TestServerDTOConcurrentAgents pins concurrent_agents: null while one agent
+// process reports, and the episode (start and processes) while two or more
+// report with the server's token (#603).
+func TestServerDTOConcurrentAgents(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	svc, _ := newAgentStatusTestService(t, now, fakeAgentPresenceReader{reporting: map[string]bool{}})
+	episodes := fakeAgentConcurrency{}
+	svc.agentConcurrency = episodes
+
+	dto, err := svc.CreateServer(context.Background(), adminToken(), CreateServerRequest{Name: "S1", Domain: "s1.example.test", AdminGroupIDs: []string{testAdminGroupID}})
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	if dto.ConcurrentAgents != nil {
+		t.Fatalf("concurrent_agents = %+v, want null without an episode", dto.ConcurrentAgents)
+	}
+	want := ConcurrentAgents{Since: now, Processes: []AgentProcess{{AgentVersion: "0.42.3"}, {AgentVersion: "0.43.1", BootID: "ab12"}}}
+	episodes[dto.ID] = want
+	got, err := svc.GetServer(context.Background(), systemAdminToken(), dto.ID)
+	if err != nil {
+		t.Fatalf("GetServer: %v", err)
+	}
+	if got.ConcurrentAgents == nil || !got.ConcurrentAgents.Since.Equal(now) || len(got.ConcurrentAgents.Processes) != 2 ||
+		got.ConcurrentAgents.Processes[1] != want.Processes[1] {
+		t.Fatalf("concurrent_agents = %+v, want %+v", got.ConcurrentAgents, want)
+	}
+}

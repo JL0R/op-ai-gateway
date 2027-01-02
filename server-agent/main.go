@@ -787,6 +787,16 @@ func runSubcommand(args []string, stdin io.Reader, stdout, stderr io.Writer) (in
 	case "-license":
 		fmt.Fprint(stdout, licenseNotice())
 		return 0, true
+	case "version", "-version", "--version":
+		// The build an operator or a script asks about: one line, no
+		// config, no gateway. Before #603 "version" was no subcommand, and
+		// the ignored argument started a complete second agent.
+		if len(args) > 1 {
+			fmt.Fprintf(stderr, "server-agent: version takes no arguments\n%s\n", config.UsageLine)
+			return 2, true
+		}
+		fmt.Fprintf(stdout, "op-ai-server-agent %s %s/%s\n", agent.Version, goruntime.GOOS, goruntime.GOARCH)
+		return 0, true
 	case "hostpower":
 		// hostpower runs on a Proxmox host as its own systemd service.
 		return hostpower.Main(args[1:], stdout, stderr), true

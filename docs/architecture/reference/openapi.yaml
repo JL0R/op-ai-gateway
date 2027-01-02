@@ -11945,6 +11945,13 @@ components:
       additionalProperties: true
       properties:
         agent_version: { type: string }
+        agent_boot_id:
+          type: string
+          description: >
+            The reporting process's boot id (32 lowercase hex characters,
+            drawn at process start; agent 0.43.1 and later, absent before).
+            The gateway uses it to notice two agent processes reporting with
+            one server token.
         reported_at: { type: string, format: date-time }
         os: { type: string }
         arch: { type: string }

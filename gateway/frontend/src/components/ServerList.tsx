@@ -20,6 +20,7 @@ import {
   DialogContent,
   DialogTitle,
   FormControlLabel,
+  Tooltip,
   Typography,
 } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
@@ -37,11 +38,13 @@ import InventoryIcon from '@mui/icons-material/Inventory2';
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import WorkHistoryIcon from '@mui/icons-material/WorkHistory';
 import DnsIcon from '@mui/icons-material/Dns';
+import WarningAmberIcon from '@mui/icons-material/WarningAmber';
 import type {
   AdminGroupCandidate,
   AdminUser,
   AgentStatus,
   BenchmarkStatus,
+  ConcurrentAgents,
   CreateServerRequest,
   PortalServer,
   ServerHealthStatus,
@@ -271,6 +274,45 @@ const serverHealthClassByKey: Record<ServerHealthStatus, BadgeStatus> = {
   unhealthy: 'standby',
   unknown: 'standby',
 };
+
+/**
+ * The warning beside the Agent status while two or more agent processes report
+ * with the server's token (the DTO's concurrent_agents, #603). The icon is
+ * focusable, so its tooltip naming the processes opens from the keyboard too;
+ * its name is an aria-label, not an SVG <title>, so the browser does not show a
+ * second tooltip over the MUI one.
+ */
+function ConcurrentAgentsWarning({
+  agents,
+  t,
+}: Readonly<{ agents: ConcurrentAgents; t: Translation }>) {
+  return (
+    <Tooltip
+      title={
+        <Box sx={{ display: 'grid', gap: 0.5 }}>
+          <span>{t.agentConcurrentHelp}</span>
+          {agents.processes.map((p) => (
+            <span key={`${p.agent_version}/${p.boot_id}`}>
+              {p.boot_id
+                ? `${p.agent_version} (${t.agentConcurrentBootId} ${p.boot_id.slice(0, 8)})`
+                : `${p.agent_version} (${t.agentConcurrentNoBootId})`}
+            </span>
+          ))}
+        </Box>
+      }
+    >
+      <WarningAmberIcon
+        fontSize="small"
+        color="warning"
+        tabIndex={0}
+        role="img"
+        aria-hidden={false}
+        aria-label={t.agentConcurrentLabel}
+        data-testid="agent-concurrent-warning"
+      />
+    </Tooltip>
+  );
+}
 
 const agentStatusLabelByKey: Record<AgentStatus, MessageKey> = {
   active: 'agentStatusActive',
@@ -1297,10 +1339,13 @@ export function ServerList({
       searchable: false,
       enumLabel: (v) => t[agentStatusLabelByKey[v as AgentStatus] ?? 'agentStatusUnconfigured'],
       render: (s) => (
-        <StatusChip
-          status={agentStatusClassByKey[s.agent_status] ?? 'standby'}
-          label={t[agentStatusLabelByKey[s.agent_status] ?? 'agentStatusUnconfigured']}
-        />
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+          <StatusChip
+            status={agentStatusClassByKey[s.agent_status] ?? 'standby'}
+            label={t[agentStatusLabelByKey[s.agent_status] ?? 'agentStatusUnconfigured']}
+          />
+          {s.concurrent_agents && <ConcurrentAgentsWarning agents={s.concurrent_agents} t={t} />}
+        </Box>
       ),
     },
     // NetBird connection tri-state (only when the module is enabled): not

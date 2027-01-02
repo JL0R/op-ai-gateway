@@ -42,9 +42,13 @@ func (s *Server) agentIngestPortal() agentIngestPortal {
 }
 
 type agentTelemetryRequest struct {
-	ServerID       string          `json:"server_id"`
-	ReportedAt     time.Time       `json:"reported_at"`
-	AgentVersion   string          `json:"agent_version"`
+	ServerID     string    `json:"server_id"`
+	ReportedAt   time.Time `json:"reported_at"`
+	AgentVersion string    `json:"agent_version"`
+	// AgentBootID is the reporting process's boot id (agent 0.43.1 and
+	// later; absent before): it tells two processes on one token from one
+	// that restarted (ObserveAgentIdentity).
+	AgentBootID    string          `json:"agent_boot_id"`
 	OS             string          `json:"os"`
 	Arch           string          `json:"arch"`
 	CPULoad        float64         `json:"cpu_load"`
@@ -2455,6 +2459,10 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	if !req.ReportedAt.IsZero() {
 		s.AgentPresence.ReportClockOffset(serverID, req.ReportedAt.Sub(now))
 	}
+	// Two agent processes on this server's token (#603) each overwrite the
+	// feature set and reports below with every sample; notice it, once per
+	// episode, by the process identities alternating.
+	s.noteAgentConcurrency(serverID, req.AgentBootID, req.AgentVersion)
 	// A fresh agent report wins over the gateway poll for this server's apps.
 	s.LoadedModels.SetAgentReport(serverID, req.LoadedModels)
 	// Record what the agent says it has INSTALLED (Phase 2 certificate

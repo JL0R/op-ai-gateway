@@ -4576,3 +4576,62 @@ describe('workload-servers view registration', () => {
     expect(viewRegistry.workloadServers.gate({ ...gateCtx, workloadEnabled: false })).toBe(false);
   });
 });
+
+describe('ServerList concurrent agents (#603)', () => {
+  function renderOne(server: PortalServer) {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      netbirdEnabled: vi.fn(async () => ({
+        enabled: false,
+        module_enabled: false,
+        netbird_only: false,
+        manage_policies: false,
+        effective_policy_scope: 'selected',
+        deny_by_default: false,
+      })),
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          storageEnabled
+          workloadEnabled={false}
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[server]}
+          setServers={vi.fn()}
+          role="user"
+        />
+      </ToastProvider>,
+    );
+  }
+
+  it('shows no warning while one agent process reports', () => {
+    renderOne({ ...makeServer('a1', 'healthy'), agent_status: 'active', concurrent_agents: null });
+    expect(screen.queryByTestId('agent-concurrent-warning')).not.toBeInTheDocument();
+  });
+
+  it('warns beside the Agent status and names every process in the tooltip', async () => {
+    renderOne({
+      ...makeServer('a1', 'healthy'),
+      status: 'disabled',
+      agent_status: 'active',
+      concurrent_agents: {
+        since: '2027-01-02T10:00:00Z',
+        processes: [
+          { agent_version: '0.42.3', boot_id: '' },
+          { agent_version: '0.43.1', boot_id: '0123456789abcdef0123456789abcdef' },
+        ],
+      },
+    });
+    const icon = screen.getByTestId('agent-concurrent-warning');
+    expect(screen.getByRole('img', { name: t.agentConcurrentLabel })).toBe(icon);
+    fireEvent.mouseOver(icon);
+    const tip = await screen.findByRole('tooltip');
+    expect(tip).toHaveTextContent(t.agentConcurrentHelp);
+    expect(tip).toHaveTextContent(`0.42.3 (${t.agentConcurrentNoBootId})`);
+    expect(tip).toHaveTextContent(`0.43.1 (${t.agentConcurrentBootId} 01234567)`);
+  });
+});

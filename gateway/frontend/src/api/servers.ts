@@ -76,6 +76,18 @@ export type WorkloadKind = {
 // The operator's kind selection sent to PUT /servers/{id}/workload-kinds.
 export type WorkloadKindSelection = { kind: WorkloadKindName; hypervisor?: 'qemu' };
 
+/** One agent process that reported telemetry for a server. */
+export type AgentProcess = {
+  agent_version: string;
+  boot_id: string;
+};
+
+/** Two or more agent processes reporting with one server's token. */
+export type ConcurrentAgents = {
+  since: string;
+  processes: AgentProcess[];
+};
+
 export type PortalServer = {
   id: string;
   // The roles the server carries (ai, storage and/or workload); existing servers are ai.
@@ -217,6 +229,12 @@ export type PortalServer = {
   // diagnostic only; null until the agent reports after a gateway start, and
   // optional so existing fixtures compile (absent reads as unknown too).
   clock_offset_ms?: number | null;
+  // Set while two or more agent processes report telemetry with this
+  // server's token at once (a stray second agent, #603): when the gateway
+  // noticed, and every process seen (boot_id "" for an agent older than
+  // 0.43.1). Each sample replaces the other's feature set and reports.
+  // Derived, never stored; null otherwise, optional so fixtures compile.
+  concurrent_agents?: ConcurrentAgents | null;
   // RPC cluster settings. netbird_ip is the peer's mesh address as last
   // synced (read-only, "" until known). lan_address is the optional IPv4 the
   // server uses for LAN cluster traffic; lan_bind_only makes an RPC member

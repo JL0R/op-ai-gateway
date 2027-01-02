@@ -19876,3 +19876,41 @@ copied at different moments); an LLM summary of the chat as the fallback (cost, 
 path); resuming external `/acp` clients and task runs (they start fresh as before).
 → [Agent Workloads §4.9](cross-cutting/agent-workloads.md#49-resume-after-an-end),
 [File Areas §17](cross-cutting/file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart).
+
+## ADR-205 — Two agent processes on one token are detected by alternating process identities and shown, not refused
+
+**Context:** a diagnostic `op-ai-server-agent version` on a workload server started a complete second agent: the
+agent dispatched only a few subcommands, and `config.Load` ignored every argument left after the flags. The stray
+process kept running the replaced 0.42.x binary with the same config and token. The gateway took the samples of
+both; each one replaced the server's feature set, so a sample of the old process briefly removed
+`workload_images`, the workload document derived in that moment lacked `held_images`, and the real agent collected
+every delivered image no definition pinned (#603). The agent stream registry keeps a set of connections per
+server on purpose (a reconnect overlaps), and the POST transport has no connection at all, so the connection count
+says nothing.
+
+**Decision:**
+
+- **The agent refuses what it does not know.** A positional argument that names no subcommand fails startup with
+  exit 2 and a short usage line, wherever it stands after the flags; `version` (also `-version`, `--version`)
+  prints `op-ai-server-agent <version> <os>/<arch>` and exits 0 (agent 0.43.1).
+- **Every sample names its process.** The sample carries `agent_boot_id`, the process boot id the workload router
+  already sends as `X-OP-Agent-Boot-Id`. No feature flag: the gateway reads the field when present and falls back to
+  `agent_version` as the identity otherwise.
+- **The gateway detects alternation, not overlap.** A restart changes the identity once; two processes make it
+  return to an identity another one had just replaced. Four returns within three minutes start an episode, three
+  minutes without a return end it. The start logs one warning naming every process, and the server DTO carries
+  `concurrent_agents` while it lasts, shown as a warning beside the Agent status in the server list.
+
+**Consequence:** a stray agent no longer starts from a typo or a `version` call, and one that runs anyway (an older
+binary, a second service unit, a copied config) is visible within seconds at the default 1 s cadence, in the log and
+in the portal, with the versions and boot ids an operator needs to find it. The features still flicker while both
+run; the gateway only says so. Two processes of one version older than 0.43.1 send the same identity and stay
+undetected.
+
+**Rejected:** counting stream connections (a reconnect overlap holds two legitimately, and POST agents hold none);
+refusing the second process now (which one is the stray is not knowable from the gateway: the first stream may be
+the stray, and the newer version may be a stray copy of a newer binary; refusing is left open as a follow-up
+decision); a feature flag for `agent_boot_id` (the field only adds information, and an absent one has a safe
+fallback).
+→ [Telemetry §8.3.4](cross-cutting/telemetry-usage-observability.md#834-agent-presence-and-reactivation),
+[server-agent README, Build & run](../../server-agent/README.md#build--run).

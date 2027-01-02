@@ -16,8 +16,13 @@ import (
 
 // Sample is one telemetry observation the agent POSTs to the gateway.
 type Sample struct {
-	ReportedAt     time.Time       `json:"reported_at"`
-	AgentVersion   string          `json:"agent_version"`
+	ReportedAt   time.Time `json:"reported_at"`
+	AgentVersion string    `json:"agent_version"`
+	// AgentBootID is this process's boot id (wlrt.BootID): 32 hex characters
+	// drawn at process start, the same id the workload router sends as
+	// X-OP-Agent-Boot-Id. It lets the gateway tell two agent processes
+	// reporting with one token apart from one agent that restarted.
+	AgentBootID    string          `json:"agent_boot_id,omitempty"`
 	OS             string          `json:"os"`
 	Arch           string          `json:"arch"`
 	ActiveRequests int             `json:"active_requests"`

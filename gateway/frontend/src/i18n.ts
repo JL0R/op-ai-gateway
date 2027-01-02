@@ -212,6 +212,11 @@ const de = {
   agentStatusActive: 'Aktiv',
   agentStatusInactive: 'Inaktiv',
   agentStatusUnconfigured: 'Kein Agent',
+  agentConcurrentLabel: 'Mehrere Agent-Prozesse melden mit diesem Token',
+  agentConcurrentHelp:
+    'Zwei oder mehr Agent-Prozesse senden gleichzeitig Telemetrie mit dem Token dieses Servers. Jede Meldung ersetzt die Features und Berichte des anderen Prozesses, sodass alles davon Abhängige flackert. Den überzähligen Prozess auf dem Host beenden. Gemeldet:',
+  agentConcurrentBootId: 'Boot',
+  agentConcurrentNoBootId: 'ohne Boot-ID',
   statusActive: 'Aktiv',
   statusWatch: 'Beobachten',
   statusStandby: 'Standby',
@@ -7826,6 +7831,11 @@ const en: PortalMessages = {
   agentStatusActive: 'Active',
   agentStatusInactive: 'Inactive',
   agentStatusUnconfigured: 'No agent',
+  agentConcurrentLabel: "Several agent processes report with this server's token",
+  agentConcurrentHelp:
+    "Two or more agent processes send telemetry with this server's token at once. Each sample replaces the other process's features and reports, so everything that depends on them flickers. Stop the extra process on the host. Reporting:",
+  agentConcurrentBootId: 'boot',
+  agentConcurrentNoBootId: 'no boot id',
   statusActive: 'Active',
   statusWatch: 'Watch',
   statusStandby: 'Standby',

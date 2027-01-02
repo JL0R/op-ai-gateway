@@ -694,6 +694,33 @@ reports an inactive→active edge; `maybeFireReactivation` uses that edge to tri
 an immediate out-of-band health/availability probe for just that server instead of
 waiting for the fleet-wide health ticker.
 
+**Two agent processes on one token.** One server's token may be used by exactly one
+agent process, but nothing on the host enforces that: before agent 0.43.1 a stray
+positional argument (`op-ai-server-agent version`) started a complete second agent
+next to the real one ([ADR-205](../09-architecture-decisions.md#adr-205--two-agent-processes-on-one-token-are-detected-by-alternating-process-identities-and-shown-not-refused)).
+The gateway accepts the samples of both, and each one replaces the server's feature
+set (`AgentFeatures.Set`), clock offset and reports, so everything gated on a feature
+flickers with the other process's samples (in #603 the workload document briefly lost
+`held_images`, and the real agent collected delivered images). The registry therefore
+also tracks, per server, the **process identity** each sample carries
+(`ObserveAgentIdentity`, `agent_concurrency.go`): the sample's `agent_boot_id` (agent
+0.43.1 and later: the 32-hex-character process boot id the workload router also sends as
+`X-OP-Agent-Boot-Id`), or its `agent_version` for an older agent or a boot id that is not
+1..64 lowercase hex characters. One process's identity changes only at a restart and
+never goes back; two interleaved processes make it **return** to an identity another
+one had just replaced with nearly every sample. An **episode** starts when 4 returns fall
+within 3 minutes (the margin lets a restart whose old process still had one sample in
+flight pass: that makes two returns) and ends when 3 minutes pass without one. The start
+logs one warning (`two or more agent processes report with this server's token`, with
+the version and boot id of every process taking part in the alternation, not of one that
+merely restarted earlier), the end one info line. While it lasts, the server
+DTO carries `concurrent_agents` (`since`, `processes[]` of `agent_version` and `boot_id`;
+`null` otherwise), and the portal's server list shows a warning icon beside the Agent
+status whose tooltip names the processes. The state is in memory only and reads as over
+as soon as the window has passed, before the next sample logs the end. Detection only:
+the gateway refuses neither process, and two processes of one older version (no boot
+id, same version) look like one and stay undetected.
+
 ### 8.3.5 Server availability history
 
 Availability is sampled by a periodic health loop (`gateway/backend/cmd/gateway`),
