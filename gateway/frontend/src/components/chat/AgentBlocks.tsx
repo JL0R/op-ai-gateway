@@ -91,6 +91,20 @@ export function permissionOptionLabel(
 // A tool call of the agent: its title, kind and status, and its text with a download. A file
 // the gateway kept in the chat for the call (its reference line is in the text) is offered as
 // the same download chip a chat run's tool file gets.
+// The text of a session divider: how the new session picked the conversation up.
+function dividerText(t: Translation, resume: AgentDocMessage['resume']): string {
+  switch (resume) {
+    case 'state':
+      return t.agentSessionDividerState;
+    case 'transcript':
+      return t.agentSessionDividerTranscript;
+    case 'none':
+      return t.agentSessionDividerNone;
+    default:
+      return t.agentSessionDivider;
+  }
+}
+
 export function AgentToolBlock({ t, call }: Readonly<{ t: Translation; call: AgentToolCall }>) {
   const text = toolContentText(call.content);
   const diff = hasDiff(call.content);
@@ -391,7 +405,7 @@ function MessageView({
           borderTop: '1px solid var(--line)',
         }}
       >
-        {t.agentSessionDivider}
+        {dividerText(t, message.resume)}
       </Box>
     );
   }
