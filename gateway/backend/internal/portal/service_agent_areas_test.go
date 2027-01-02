@@ -1039,3 +1039,117 @@ func TestSweepReleasesStateOfNonResumableEnd(t *testing.T) {
 		t.Fatal("the state area of a non-resumable end was kept")
 	}
 }
+
+// handOverAfterList lists the areas, then runs handOver: the listing is the
+// stale snapshot a sweep decides on.
+type handOverAfterList struct {
+	FileAreaStore
+	handOver func()
+}
+
+func (f handOverAfterList) AllFileAreas(ctx context.Context) ([]store.FileArea, error) {
+	areas, err := f.FileAreaStore.AllFileAreas(ctx)
+	f.handOver()
+	return areas, err
+}
+
+// TestSweepKeepsStateHandedOverAfterItsListing: a sweep that listed the state
+// area under its ended source session does not delete it once a resuming
+// session took it over meanwhile; the delete is conditional on the owner it
+// decided on.
+func TestSweepKeepsStateHandedOverAfterItsListing(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndParentLocked, false, nil)
+	s2 := e.stateSession(t, "agt_1", "ags_00000000000000000000000000000002", "chat_a", routing.AgentStateReady, nil)
+	e.svc.fileAreas = handOverAfterList{FileAreaStore: e.svc.fileAreas, handOver: func() {
+		moved, err := e.areas.ReassignLiveFileAreaOwner(e.ctx, AreaOwnerSession, "ags_00000000000000000000000000000001", s2.ID, AreaScopeState, "")
+		if err != nil || !moved {
+			t.Fatalf("hand-over = %v, %v", moved, err)
+		}
+	}}
+	if sweepDeleted(t, e, area) {
+		t.Fatal("the sweep deleted the state area a resuming session took over after the listing")
+	}
+	if a, _ := e.areas.FileAreaByID(e.ctx, area); a.OwnerID != s2.ID {
+		t.Fatalf("state area owner = %q, want %q", a.OwnerID, s2.ID)
+	}
+}
+
+// failingChatByID fails every ChatByID read.
+type failingChatByID struct{ ChatStore }
+
+func (failingChatByID) ChatByID(context.Context, string) (store.ChatRow, error) {
+	return store.ChatRow{}, errors.New("chat read failed")
+}
+
+// TestSweepReleasesNonSourceStateWithoutReadingTheChat: a terminal session
+// that is no resume source keeps nothing for a resume, so its state area goes
+// without the chat being read (a failing chat read does not hold it back).
+func TestSweepReleasesNonSourceStateWithoutReadingTheChat(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndParentLocked, false, nil)
+	e.svc.chats = failingChatByID{ChatStore: e.svc.chats}
+	if !sweepDeleted(t, e, area) {
+		t.Fatal("the state area of a non-resumable end was kept")
+	}
+}
+
+// TestAgentSessionAreasStateResumeWithoutSourceArea: a state resume whose
+// source holds no state area (nothing to hand over) goes on with a fresh area
+// of its own instead of failing.
+func TestAgentSessionAreasStateResumeWithoutSourceArea(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	s1 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000001", "chat_a", routing.AgentStateEnded, nil)
+	s2 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000002", "chat_a", routing.AgentStateStarting, func(s *routing.AgentSession) {
+		s.ResumedFrom, s.ResumeMode = s1.ID, routing.AgentResumeState
+	})
+	areas, err := e.svc.AgentSessionAreas(e.ctx, s2)
+	if err != nil {
+		t.Fatalf("areas of a state resume without a source area: %v", err)
+	}
+	got, ok := stateAreaOf(areas)
+	if !ok {
+		t.Fatal("no state area")
+	}
+	own, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerSession, s2.ID, AreaScopeState, "")
+	if err != nil || own.ID != got.AreaID {
+		t.Fatalf("state area %s, own live area = %+v, %v", got.AreaID, own, err)
+	}
+}
+
+// TestAgentSessionAreasStateResumeConflictKeepsOwnArea: when the resuming
+// session already owns a state area, the hand-over is a conflict that is not
+// an error: the session keeps its own area and the source keeps its area.
+func TestAgentSessionAreasStateResumeConflictKeepsOwnArea(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	s1 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000001", "chat_a", routing.AgentStateEnded, nil)
+	s2 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000002", "chat_a", routing.AgentStateStarting, func(s *routing.AgentSession) {
+		s.ResumedFrom, s.ResumeMode = s1.ID, routing.AgentResumeState
+	})
+	src, _, err := e.svc.ensureAgentStateArea(e.ctx, s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, _, err := e.svc.ensureAgentStateArea(e.ctx, s2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	areas, err := e.svc.AgentSessionAreas(e.ctx, s2)
+	if err != nil {
+		t.Fatalf("areas after a conflicting hand-over: %v", err)
+	}
+	if got, ok := stateAreaOf(areas); !ok || got.AreaID != own.ID {
+		t.Fatalf("state area = %+v, want the session's own %s", got, own.ID)
+	}
+	if a, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerSession, s1.ID, AreaScopeState, ""); err != nil || a.ID != src.ID {
+		t.Fatalf("source state area = %+v, %v; want %s left with the source", a, err, src.ID)
+	}
+}

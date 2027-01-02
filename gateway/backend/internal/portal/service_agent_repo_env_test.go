@@ -74,3 +74,25 @@ func TestAgentRepoEnvInheritedKey(t *testing.T) {
 		t.Errorf("env = %v, want the worktree and branch of ags_1", got)
 	}
 }
+
+// TestAgentInstanceEnvResumedUsesSourceWorktree: the instance env of a resumed
+// session names the worktree and branch of the inherited key, not its own id.
+func TestAgentInstanceEnvResumedUsesSourceWorktree(t *testing.T) {
+	x := newVaultFixture(t)
+	resumed := x.sess
+	resumed.ID, resumed.WorktreeKey = "ags_resumed", x.sess.ID
+	resumed.RepoURL, resumed.RepoRef = "https://git.example/acme/app.git", "main"
+	env, err := x.s.AgentInstanceEnv(x.ctx, resumed, "run-token", "http://gw.example.test:8080", []InstanceAreaDTO{{Root: "/me", Access: "rw"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/workspace/me/repos/app/.worktrees/" + x.sess.ID; env[EnvWorktreeDir] != want {
+		t.Errorf("%s = %q, want %q", EnvWorktreeDir, env[EnvWorktreeDir], want)
+	}
+	if want := "op/" + x.sess.ID; env[EnvBranch] != want {
+		t.Errorf("%s = %q, want %q", EnvBranch, env[EnvBranch], want)
+	}
+	if env[EnvSessionID] != "ags_resumed" {
+		t.Errorf("%s = %q, want the resumed session's own id", EnvSessionID, env[EnvSessionID])
+	}
+}

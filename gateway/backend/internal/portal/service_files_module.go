@@ -72,6 +72,10 @@ type FileAreaStore interface {
 	// when none matched, store.ErrConflict when the new owner already holds
 	// a live area of that scope.
 	ReassignLiveFileAreaOwner(ctx context.Context, ownerKind, fromOwnerID, toOwnerID, scope, scopeRef string) (bool, error)
+	// SoftDeleteFileAreaOwnedBy soft-deletes area id only while it is live
+	// and still owned by ownerKind/ownerID: true when it deleted it, false
+	// when the area is gone, already deleted or owned by another owner now.
+	SoftDeleteFileAreaOwnedBy(ctx context.Context, id, ownerKind, ownerID string, at time.Time) (bool, error)
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]store.FileAreaSecret, error)
 	// PutFileAreaSecret adds or replaces one principal's secret of an area.

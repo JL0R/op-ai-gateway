@@ -30,6 +30,7 @@ type fileAreaStore interface {
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
 	ReassignLiveFileAreaOwner(ctx context.Context, ownerKind, fromOwnerID, toOwnerID, scope, scopeRef string) (bool, error)
+	SoftDeleteFileAreaOwnedBy(ctx context.Context, id, ownerKind, ownerID string, at time.Time) (bool, error)
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]FileAreaSecret, error)
 	PutFileAreaSecret(ctx context.Context, sec FileAreaSecret) error
@@ -413,6 +414,67 @@ func TestReassignLiveFileAreaOwner(t *testing.T) {
 			t.Fatal(err)
 		}
 		runReassignLiveFileAreaOwner(t, s)
+	})
+}
+
+func runSoftDeleteFileAreaOwnedBy(t *testing.T, s fileAreaStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	a, sec := testFileArea("far_own1", "ses_old", now)
+	a.OwnerKind, a.Scope = "session", "state"
+	if err := s.CreateFileArea(ctx, a, sec); err != nil {
+		t.Fatal(err)
+	}
+
+	// The area was handed over after a caller read it under ses_old: a delete
+	// for the stale owner leaves it live.
+	if moved, err := s.ReassignLiveFileAreaOwner(ctx, "session", "ses_old", "ses_new", "state", ""); err != nil || !moved {
+		t.Fatalf("reassign = %v, %v; want true, nil", moved, err)
+	}
+	if deleted, err := s.SoftDeleteFileAreaOwnedBy(ctx, "far_own1", "session", "ses_old", now); err != nil || deleted {
+		t.Fatalf("delete for the stale owner = %v, %v; want false, nil", deleted, err)
+	}
+	if got, err := s.FileAreaByID(ctx, "far_own1"); err != nil || got.DeletedAt != nil || got.OwnerID != "ses_new" {
+		t.Fatalf("area after the stale delete = %#v, %v; want it live under ses_new", got, err)
+	}
+	// Another owner kind with the same id does not match either.
+	if deleted, err := s.SoftDeleteFileAreaOwnedBy(ctx, "far_own1", "user", "ses_new", now); err != nil || deleted {
+		t.Fatalf("delete for another owner kind = %v, %v; want false, nil", deleted, err)
+	}
+
+	// The current owner's delete goes through and keeps the time.
+	if deleted, err := s.SoftDeleteFileAreaOwnedBy(ctx, "far_own1", "session", "ses_new", now); err != nil || !deleted {
+		t.Fatalf("delete for the owner = %v, %v; want true, nil", deleted, err)
+	}
+	got, err := s.FileAreaByID(ctx, "far_own1")
+	if err != nil || got.DeletedAt == nil || !got.DeletedAt.Equal(now) {
+		t.Fatalf("area after the delete = %#v, %v; want deleted at %v", got, err, now)
+	}
+
+	// Repeating it, or an unknown id, finds nothing and is no error.
+	if deleted, err := s.SoftDeleteFileAreaOwnedBy(ctx, "far_own1", "session", "ses_new", now.Add(time.Hour)); err != nil || deleted {
+		t.Fatalf("second delete = %v, %v; want false, nil", deleted, err)
+	}
+	if got, err := s.FileAreaByID(ctx, "far_own1"); err != nil || !got.DeletedAt.Equal(now) {
+		t.Fatalf("area after the second delete = %#v, %v; want the first deletion time kept", got, err)
+	}
+	if deleted, err := s.SoftDeleteFileAreaOwnedBy(ctx, "far_missing", "session", "ses_new", now); err != nil || deleted {
+		t.Fatalf("delete of an unknown area = %v, %v; want false, nil", deleted, err)
+	}
+}
+
+func TestSoftDeleteFileAreaOwnedBy(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { runSoftDeleteFileAreaOwnedBy(t, NewMemoryFileAreaStore()) })
+	forEachDialect(t, func(t *testing.T, s *SQLStore) {
+		now := time.Now().UTC()
+		if err := s.CreateAIServer(context.Background(), routing.AIServer{
+			ID: "srv_fa", Name: "srv_fa", Domain: "fa.example.test", Provider: routing.ProviderVLLM, Endpoint: "http://fa.example.test",
+			Status: routing.ServerStatusActive, HealthStatus: routing.HealthHealthy, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		runSoftDeleteFileAreaOwnedBy(t, s)
 	})
 }
 

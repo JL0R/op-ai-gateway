@@ -658,10 +658,12 @@ area when its container is deleted, or, for a per-user volume
 (`<container id>/<user id>`), when its user is (one container read and one user read per area; switching the
 container's type or identity mode orphans nothing). Deleting a chat group through the API soft-deletes its area at
 once. A failed read is an error,
-never "gone". The sweep runs only while files are ready (the module on, a capture key, a non-volatile store):
-without the key the chats fall back to an empty in-memory store, and every chat would look gone. A soft-deleted
-area is no longer a live area: it is invisible to its former owner, and a new area
-may take its slot.
+never "gone". A pass decides on one listing of the areas, so each soft-delete holds only while the area is still
+live and owned by the owner it was listed under (`SoftDeleteFileAreaOwnedBy`): a state area handed over to a
+resuming session after the listing stays. The sweep runs only while files are ready (the module on, a capture key, a
+non-volatile store): without the key the chats fall back to an empty in-memory store, and every chat would look
+gone. A soft-deleted area is no longer a live area: it is invisible to its former owner, and a new area may take its
+slot.
 
 The **soft-delete window is 7 days**, counted from detection, so at most one pass later than the deletion
 itself. A soft-deleted area is not restored. After the window the sweep purges: it resolves the area (a soft-deleted

@@ -315,6 +315,26 @@ func (s *SQLStore) SoftDeleteFileArea(ctx context.Context, id string, at time.Ti
 		`update file_areas set deleted_at = coalesce(deleted_at, ?), updated_at = ? where id = ?`, at, at, id)
 }
 
+// SoftDeleteFileAreaOwnedBy soft-deletes area id only while it is live and
+// still owned by ownerKind/ownerID, in one conditional update. It reports
+// whether it deleted a row: false, nil when the area is gone, already deleted
+// or was handed over to another owner meanwhile (ReassignLiveFileAreaOwner),
+// so a caller deciding on an earlier read never deletes another owner's area.
+func (s *SQLStore) SoftDeleteFileAreaOwnedBy(ctx context.Context, id, ownerKind, ownerID string, at time.Time) (bool, error) {
+	res, err := s.exec(ctx, `
+		update file_areas set deleted_at = ?, updated_at = ?
+		where id = ? and owner_kind = ? and owner_id = ? and deleted_at is null`,
+		at, at, id, ownerKind, ownerID)
+	if err != nil {
+		return false, fmt.Errorf("soft delete owned file area: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("soft delete owned file area: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ReassignLiveFileAreaOwner hands the live area of ownerKind/fromOwnerID/scope/
 // scopeRef over to toOwnerID in one conditional update. It reports whether a
 // row moved (false, nil when none matched, so repeating it is harmless); a
