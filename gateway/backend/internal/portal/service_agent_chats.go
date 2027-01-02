@@ -83,6 +83,47 @@ func (s *Service) BindAgentChat(ctx context.Context, owner auth.Token, chatID st
 	return s.saveAgentChatDoc(ctx, row, doc)
 }
 
+// MarkAgentResume records on the divider of session sessionID how that session
+// resumed the chat (mode is routing.AgentResumeState or AgentResumeTranscript),
+// as "agent_resume"; every other field of the divider stays as written. A chat
+// without that divider (the session was the chat's first) is left alone. The
+// access rules are those of BindAgentChat.
+func (s *Service) MarkAgentResume(ctx context.Context, owner auth.Token, chatID, sessionID, mode string) error {
+	row, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
+	if err != nil {
+		return err
+	}
+	if err := s.requireChatAccess(ctx, owner.UserID, chatMetaOf(row), true); err != nil {
+		return err
+	}
+	if chatCreator(chatMetaOf(row)) != owner.UserID {
+		return ErrChatAgentCreatorOnly
+	}
+	changed := false
+	for i, raw := range doc.Messages {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			continue
+		}
+		var divider string
+		if json.Unmarshal(fields["agent_session_divider"], &divider) != nil || divider != sessionID {
+			continue
+		}
+		fields["agent_resume"], err = json.Marshal(mode)
+		if err != nil {
+			return err
+		}
+		if doc.Messages[i], err = json.Marshal(fields); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveAgentChatDoc(ctx, row, doc)
+}
+
 // CreateAgentChat creates an agent chat owned by owner for a task session,
 // titled after the prompt, and returns its id.
 func (s *Service) CreateAgentChat(ctx context.Context, owner auth.Token, prompt string, settings ChatRunSettings) (string, error) {

@@ -498,6 +498,8 @@ type AgentSessionDTO struct {
 	RepoRef         string             `json:"repo_ref,omitempty"`
 	State           string             `json:"state"`
 	EndReason       string             `json:"end_reason,omitempty"`
+	ResumedFrom     string             `json:"resumed_from,omitempty"`
+	ResumeMode      string             `json:"resume_mode,omitempty"`
 	StopReason      string             `json:"stop_reason,omitempty"`
 	CreatedAt       time.Time          `json:"created_at"`
 	StartedAt       *time.Time         `json:"started_at,omitempty"`
@@ -529,7 +531,7 @@ func (n *agentSessionNames) dto(ctx context.Context, sess routing.AgentSession, 
 	d := AgentSessionDTO{
 		ID: sess.ID, UserID: sess.UserID, TemplateID: sess.TemplateID, TemplateSlug: tpl.Slug, TemplateName: tpl.Name,
 		ParentTokenID: sess.ParentTokenID, ParentTokenName: name, Origin: sess.Origin, RepoURL: sess.RepoURL, RepoRef: sess.RepoRef,
-		State: sess.State, EndReason: sess.EndReason, CreatedAt: sess.CreatedAt, StartedAt: sess.StartedAt, EndedAt: sess.EndedAt,
+		State: sess.State, EndReason: sess.EndReason, ResumedFrom: sess.ResumedFrom, ResumeMode: sess.ResumeMode, CreatedAt: sess.CreatedAt, StartedAt: sess.StartedAt, EndedAt: sess.EndedAt,
 		LastActivityAt: sess.LastActivityAt,
 	}
 	if owner {

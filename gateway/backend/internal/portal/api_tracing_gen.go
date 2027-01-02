@@ -2911,6 +2911,18 @@ func (_d *APIWithTracing) MappingBenchmarks(ctx context.Context, t1 auth.Token, 
 	return _d.API.MappingBenchmarks(ctx, t1, s1, i1)
 }
 
+func (_d *APIWithTracing) MarkAgentResume(ctx context.Context, t1 auth.Token, s1 string, s2 string, s3 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MarkAgentResume")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.MarkAgentResume(ctx, t1, s1, s2, s3)
+}
+
 func (_d *APIWithTracing) MarkFileAreaCompacted(ctx context.Context, s1 string, t1 time.Time) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.MarkFileAreaCompacted")
 	defer span.End()
