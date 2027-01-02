@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"op-ai-gateway/internal/storeerr"
@@ -884,5 +885,157 @@ func TestAgentSessionSweepsStopOnCancel(t *testing.T) {
 		if n := reads.Load(); n != 1 {
 			t.Errorf("%s: %d chat reads, want only the one that was cancelled", name, n)
 		}
+	}
+}
+
+// stateSession creates session id (chat chat) in state st and returns it.
+func (e *areaEnv) stateSession(t *testing.T, tplID, id, chat, st string, mut func(*routing.AgentSession)) routing.AgentSession {
+	t.Helper()
+	sess := routing.AgentSession{ID: id, ChatID: chat, UserID: "usr_a", TemplateID: tplID, State: st, CreatedAt: e.now, LastActivityAt: e.now}
+	if mut != nil {
+		mut(&sess)
+	}
+	if _, err := e.routes.CreateAgentSession(e.ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+// bindChat stores the agent session id a chat is bound to in its document.
+func (e *areaEnv) bindChat(t *testing.T, chat, sessionID string) {
+	t.Helper()
+	row, err := e.chats.ChatByID(e.ctx, chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upd, err := e.svc.sealedChatUpdate(row, row.Title, json.RawMessage(`{"messages":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.chats.UpdateChat(e.ctx, upd); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.BindAgentChat(e.ctx, auth.Token{UserID: "usr_a"}, chat, ChatRunSettings{AgentTemplateID: "agt_1", AgentSessionID: sessionID}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stateAreaOf is the state area id in areas.
+func stateAreaOf(areas []InstanceAreaDTO) (InstanceAreaDTO, bool) {
+	for _, a := range areas {
+		if a.Kind == AgentAreaKindState {
+			return a, true
+		}
+	}
+	return InstanceAreaDTO{}, false
+}
+
+// TestAgentSessionAreasHandsStateOver: the resuming session gets the area of
+// the session it resumes from (same id, its own lease holder), and a second
+// call is stable.
+func TestAgentSessionAreasHandsStateOver(t *testing.T) {
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	s1 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000001", "chat_a", routing.AgentStateEnded, nil)
+	s2 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000002", "chat_a", routing.AgentStateStarting, func(s *routing.AgentSession) {
+		s.ResumedFrom, s.ResumeMode = s1.ID, routing.AgentResumeState
+	})
+	first, err := e.svc.AgentSessionAreas(e.ctx, s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, ok := stateAreaOf(first)
+	if !ok {
+		t.Fatal("no state area for the source")
+	}
+	for i := 0; i < 2; i++ {
+		areas, err := e.svc.AgentSessionAreas(e.ctx, s2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := stateAreaOf(areas)
+		if !ok || got.AreaID != old.AreaID {
+			t.Fatalf("call %d: state area = %+v, want area %s", i, got, old.AreaID)
+		}
+		if want := "srv_wl/" + s2.ID; got.LeaseHolder != want {
+			t.Fatalf("call %d: lease holder = %q, want %q", i, got.LeaseHolder, want)
+		}
+	}
+	if _, err := e.areas.LiveFileAreaFor(e.ctx, AreaOwnerSession, s1.ID, AreaScopeState, ""); !errors.Is(err, storeerr.ErrNotFound) {
+		t.Fatalf("the source still owns a state area: %v", err)
+	}
+}
+
+// sweepStateEnv seeds s1 (state st1, with an agent session id) holding a state
+// area, no area keys, and s2 bound by the chat, built by mutate2.
+func sweepStateEnv(t *testing.T, st1 string, endReason string, bind2 bool, mutate2 func(*routing.AgentSession)) (*areaEnv, string) {
+	t.Helper()
+	e, tpl := agentAreaEnv(t)
+	tpl.StateDir = "/home/node/.codex"
+	if _, err := e.routes.UpdateAgentTemplate(e.ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	e.chat("chat_a", "usr_a")
+	s1 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000001", "chat_a", st1, func(s *routing.AgentSession) {
+		s.ACPSessionID, s.EndReason = "acp-1", endReason
+	})
+	area, _, err := e.svc.ensureAgentStateArea(e.ctx, s1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := s1.ID
+	if bind2 {
+		s2 := e.stateSession(t, tpl.ID, "ags_00000000000000000000000000000002", "chat_a", routing.AgentStateStarting, mutate2)
+		bound = s2.ID
+	}
+	e.bindChat(t, "chat_a", bound)
+	return e, area.ID
+}
+
+func sweepDeleted(t *testing.T, e *areaEnv, areaID string) bool {
+	t.Helper()
+	if err := e.svc.SweepFileAreas(e.ctx, e.now, nil); err != nil {
+		t.Fatal(err)
+	}
+	a, err := e.areas.FileAreaByID(e.ctx, areaID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.DeletedAt != nil
+}
+
+func TestSweepKeepsResumeSourceState(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndIdle, false, nil)
+	if sweepDeleted(t, e, area) {
+		t.Fatal("the state area of the resumable session bound by its chat was released")
+	}
+}
+
+func TestSweepKeepsStateDuringHandOverGap(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndIdle, true, func(s *routing.AgentSession) {
+		s.ResumedFrom, s.ResumeMode = "ags_00000000000000000000000000000001", routing.AgentResumeState
+	})
+	if sweepDeleted(t, e, area) {
+		t.Fatal("the state area was released before the hand-over")
+	}
+}
+
+func TestSweepReleasesStateAfterTemplateSwitch(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndIdle, true, func(s *routing.AgentSession) {
+		s.ResumedFrom, s.ResumeMode = "ags_00000000000000000000000000000001", routing.AgentResumeTranscript
+	})
+	if !sweepDeleted(t, e, area) {
+		t.Fatal("the state area of a transcript resume was kept")
+	}
+}
+
+func TestSweepReleasesStateOfNonResumableEnd(t *testing.T) {
+	e, area := sweepStateEnv(t, routing.AgentStateEnded, routing.AgentEndParentLocked, false, nil)
+	if !sweepDeleted(t, e, area) {
+		t.Fatal("the state area of a non-resumable end was kept")
 	}
 }

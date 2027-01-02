@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -254,6 +255,9 @@ func (s *Service) agentSessionGone(ctx context.Context, id string, sw *areaSweep
 		return true, nil
 	}
 	if sess.State == routing.AgentStateEnded || sess.State == routing.AgentStateFailed {
+		if keep, err := s.agentResumeKeepsState(ctx, sess); err != nil || keep {
+			return false, err
+		}
 		held, err := s.holdsAreaKeys(ctx, sw, id)
 		if err != nil || !held {
 			return !held && err == nil, err
@@ -261,6 +265,40 @@ func (s *Service) agentSessionGone(ctx context.Context, id string, sw *areaSweep
 	}
 	_, err = s.chats.ChatOwner(ctx, sess.ChatID)
 	return lookupGone(err)
+}
+
+// agentResumeKeepsState reports whether the chat of the terminal session sess
+// still needs its state area for a resume (spec 5.5): the chat binds sess
+// itself and sess is a resume source with an agent session to load, or the
+// chat already binds the session that resumes sess from its state (the gap
+// before the hand-over). A chat that is gone keeps nothing.
+func (s *Service) agentResumeKeepsState(ctx context.Context, sess routing.AgentSession) (bool, error) {
+	row, err := s.chats.ChatByID(ctx, sess.ChatID)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return false, err
+	}
+	if len(row.Blob) == 0 {
+		return false, nil // a chat row without a document binds nothing
+	}
+	doc, err := s.agentChatDoc(row)
+	if err != nil {
+		return false, err
+	}
+	var st ChatRunSettings
+	if len(doc.Settings) > 0 {
+		_ = json.Unmarshal(doc.Settings, &st) // tolerant: unreadable settings bind nothing
+	}
+	switch st.AgentSessionID {
+	case "":
+		return false, nil
+	case sess.ID:
+		return agentResumeSource(sess) && sess.ACPSessionID != "", nil
+	}
+	next, err := s.routes.AgentSessionByID(ctx, st.AgentSessionID)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return false, err
+	}
+	return next.ResumedFrom == sess.ID && next.ResumeMode == routing.AgentResumeState, nil
 }
 
 // lookupGone maps the error of an owner lookup: not found is gone, any other

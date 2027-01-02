@@ -349,7 +349,7 @@ func (s *Service) AgentInstanceEnv(ctx context.Context, sess routing.AgentSessio
 	}
 	if len(areas) > 0 {
 		env[EnvWorkspaceDir] = AgentWorkspaceDir
-		for k, v := range agentRepoEnv(sess.ID, sess.RepoURL, areas) {
+		for k, v := range agentRepoEnv(sess.EffectiveWorktreeKey(), sess.RepoURL, areas) {
 			env[k] = v
 		}
 	}
@@ -378,12 +378,12 @@ const (
 
 // agentRepoEnv places the session's repository in the shared area: one clone under
 // /workspace<owner all root>/repos/<name> (owner all root: /project/<name> for a
-// project chat, /me otherwise) and one worktree and branch per session. It answers nil
+// project chat, /me otherwise) and one worktree and branch per worktree key (the session id of a fresh session, inherited by a resumed one). It answers nil
 // (the old clone path) unless the session has a repository and the owner all root is
 // among the areas and writable for the session. A project chat is recognized by its
 // /project/<name>/chat root.
-func agentRepoEnv(sessionID, repoURL string, areas []InstanceAreaDTO) map[string]string {
-	if repoURL == "" || sessionID == "" {
+func agentRepoEnv(worktreeKey, repoURL string, areas []InstanceAreaDTO) map[string]string {
+	if repoURL == "" || worktreeKey == "" {
 		return nil
 	}
 	ownerRoot := "/me"
@@ -405,8 +405,8 @@ func agentRepoEnv(sessionID, repoURL string, areas []InstanceAreaDTO) map[string
 	repoDir := AgentWorkspaceDir + ownerRoot + "/repos/" + repoDirName(repoURL)
 	return map[string]string{
 		EnvRepoDir:     repoDir,
-		EnvWorktreeDir: repoDir + "/.worktrees/" + sessionID,
-		EnvBranch:      "op/" + sessionID,
+		EnvWorktreeDir: repoDir + "/.worktrees/" + worktreeKey,
+		EnvBranch:      "op/" + worktreeKey,
 	}
 }
 

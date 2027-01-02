@@ -363,6 +363,18 @@ func outOrNil(out []InstanceAreaDTO) []InstanceAreaDTO {
 // lease holder names the workload server and the session, so it stays the
 // same across a ServerAgent restart and the next run takes the lease over.
 func (s *Service) agentSessionStateArea(ctx context.Context, sess routing.AgentSession, tpl routing.AgentTemplate, workloadServerID string) (InstanceAreaDTO, string, bool, error) {
+	if sess.ResumeMode == routing.AgentResumeState && sess.ResumedFrom != "" {
+		// A state resume: the ended session's area becomes this one's before
+		// it is ensured. Nothing moved (already handed over, or the source
+		// has none) or a conflict (the area is ours) continue unchanged.
+		moved, err := s.fileAreas.ReassignLiveFileAreaOwner(ctx, AreaOwnerSession, sess.ResumedFrom, sess.ID, AreaScopeState, "")
+		if err != nil && !errors.Is(err, storeerr.ErrConflict) {
+			return InstanceAreaDTO{}, "", false, err
+		}
+		if moved {
+			slog.Info("agents: state area handed over", "session", sess.ID, "from", sess.ResumedFrom)
+		}
+	}
 	area, created, err := s.ensureAgentStateArea(ctx, sess.ID)
 	if err != nil {
 		return InstanceAreaDTO{}, "", false, err

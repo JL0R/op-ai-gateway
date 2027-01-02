@@ -3,7 +3,10 @@
 
 package portal
 
-import "testing"
+import (
+	"op-ai-gateway/internal/routing"
+	"testing"
+)
 
 func TestAgentEnvSetsRepoDirsWithAreas(t *testing.T) {
 	me := []InstanceAreaDTO{{Root: "/me", Access: "rw"}}
@@ -58,5 +61,16 @@ func TestRepoDirNameIsSanitized(t *testing.T) {
 		if got := repoDirName(in); got != want {
 			t.Errorf("repoDirName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestAgentRepoEnvInheritedKey: a resumed session works in the worktree and
+// on the branch of the session it resumes, named by the inherited key.
+func TestAgentRepoEnvInheritedKey(t *testing.T) {
+	me := []InstanceAreaDTO{{Root: "/me", Access: "rw"}}
+	resumed := routing.AgentSession{ID: "ags_2", WorktreeKey: "ags_1"}
+	got := agentRepoEnv(resumed.EffectiveWorktreeKey(), "https://git.example/acme/app.git", me)
+	if got[EnvWorktreeDir] != "/workspace/me/repos/app/.worktrees/ags_1" || got[EnvBranch] != "op/ags_1" {
+		t.Errorf("env = %v, want the worktree and branch of ags_1", got)
 	}
 }
