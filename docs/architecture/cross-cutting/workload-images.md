@@ -1830,7 +1830,7 @@ subcommands:
   or ctime. Owner and mode (with setuid, setgid and sticky) come from the file. A file with
   several links is one inode: its second and later paths become hard links to the first.
 - **Volatile paths** are stripped with everything below them: `var/log/*`, `var/cache/apt`,
-  `var/lib/apt/lists`, `var/cache/debconf/*-old`, `root/.npm`, `tmp/*`, `**/__pycache__` and
+  `var/lib/apt/lists`, `var/cache/debconf/*-old`, `var/cache/ldconfig/aux-cache`, `root/.npm`, `tmp/*`, `**/__pycache__` and
   `**/*.pyc`. Regular files, directories, symlinks, hard links and named pipes go into the layer; devices
   and sockets do not belong in an image and are left out.
 - The config has no created time and no history. **Neither the build time nor the git revision

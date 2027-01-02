@@ -229,6 +229,8 @@ func TestVolatilePaths(t *testing.T) {
 		"var/lib/apt/extended_states":      false,
 		"var/cache/debconf/config.dat-old": true,
 		"var/cache/debconf/config.dat":     false,
+		"var/cache/ldconfig/aux-cache":     true,
+		"var/cache/ldconfig":               false,
 		"root/.npm":                        true,
 		"root/.npm/_logs/x.log":            true,
 		"root/.npmrc":                      false,

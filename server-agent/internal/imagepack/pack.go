@@ -58,6 +58,9 @@ type Input struct{ Platform, RootfsDir, RootfsTar string }
 // to the root; a "**/" pattern matches a single name at any depth.
 var VolatilePaths = []string{
 	"var/log/*", "var/cache/apt", "var/lib/apt/lists", "var/cache/debconf/*-old",
+	// ldconfig's auxiliary cache records file times of the library dirs, so
+	// two builds of the same root filesystem write it differently.
+	"var/cache/ldconfig/aux-cache",
 	"root/.npm", "tmp/*", "**/__pycache__", "**/*.pyc",
 }
 
