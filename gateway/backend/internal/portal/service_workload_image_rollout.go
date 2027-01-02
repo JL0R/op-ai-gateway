@@ -185,25 +185,12 @@ func newestDoneCopies(jobs []routing.StorageJob, pinned map[string]bool, version
 // version it replaces. A reference in pinned is kept through its pin and
 // not held again.
 func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []routing.WorkloadContainer, pinned map[string]bool, held map[AgentHeldImageDTO]bool) error {
-	hold := func(image, reason string) {
-		if name, digest, ok := routing.ParseImageReference(image); ok {
-			if ref := routing.ImageReference(name, digest); !pinned[ref] {
-				held[AgentHeldImageDTO{Image: ref, Reason: reason}] = true
-			}
-		}
-	}
+	hold := func(image, reason string) { holdCatalogImage(held, pinned, image, reason) }
 	open, err := s.routes.OpenWorkloadImageSwitches(ctx)
 	if err != nil {
 		return err
 	}
-	for _, sw := range open {
-		if sw.ServerID == serverID {
-			hold(sw.ToImage, HeldReasonNext)
-			if sw.FromImage != sw.ToImage {
-				hold(sw.FromImage, HeldReasonRollback)
-			}
-		}
-	}
+	holdOpenSwitchImages(open, serverID, hold)
 	for _, c := range defs {
 		sw, ok, err := s.rollbackableImageSwitch(ctx, c)
 		if err != nil {
@@ -214,6 +201,33 @@ func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []
 		}
 	}
 	return nil
+}
+
+// holdCatalogImage adds image to held with reason when it is a catalog
+// reference (canonical form) that pinned does not keep already.
+func holdCatalogImage(held map[AgentHeldImageDTO]bool, pinned map[string]bool, image, reason string) {
+	name, digest, ok := routing.ParseImageReference(image)
+	if !ok {
+		return
+	}
+	if ref := routing.ImageReference(name, digest); !pinned[ref] {
+		held[AgentHeldImageDTO{Image: ref, Reason: reason}] = true
+	}
+}
+
+// holdOpenSwitchImages holds, through hold, the images of the open switches
+// of open onto serverID: next for each target, rollback for each from-image
+// (see heldSwitchImages).
+func holdOpenSwitchImages(open []routing.WorkloadImageSwitch, serverID string, hold func(image, reason string)) {
+	for _, sw := range open {
+		if sw.ServerID != serverID {
+			continue
+		}
+		hold(sw.ToImage, HeldReasonNext)
+		if sw.FromImage != sw.ToImage {
+			hold(sw.FromImage, HeldReasonRollback)
+		}
+	}
 }
 
 // imageVersionRank is the position of the version with index digest in
