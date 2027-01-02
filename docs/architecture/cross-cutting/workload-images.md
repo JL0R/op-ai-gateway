@@ -843,7 +843,10 @@ The switches ([§17](#17-switching-image-versions)) add, unless a definition on 
 reference already:
 
 - as `next`, the catalog target of every **open** (`queued` or `waiting_idle`) switch onto the
-  server;
+  server, and as `rollback` the catalog **from-image** of each such switch too, so the version a
+  definition leaves stays on the server (and, through retention, in storage) while the switch
+  waits and after it applies for as long as a rollback can go back. A queued switch's from-image
+  is still the pinned image and is not held twice;
 - as `rollback`, the catalog from-image of each definition's **latest applied switch** while it is
   still in effect (the definition runs that switch's target on that server). A registry
   from-image is not held: Docker keeps or pulls it as before.
@@ -916,8 +919,8 @@ was there):
 | failed | | `failed`, with the job's code |
 | done | `present` | `ready` |
 | done | `failed` | `failed`, with the agent's code |
-| done | `importing`, `preparing` | `importing`, `preparing` |
-| done | none, and no sample of the server arrived after the job finished (gateway receive time) | `importing` |
+| done | `importing`, `preparing` | `importing`, `preparing`, with `bytes_done` equal to `bytes_total` |
+| done | none, or `missing`, and no sample received **more than 2 minutes after the job finished** (`imageDriftGrace`, gateway receive time) judges it yet: the agent keeps and reports a version only once its workload document names it, so an early `missing` is not drift | `importing`, with `bytes_done` equal to `bytes_total` (the transfer is over) |
 | done | none in a later sample, or `missing` | `missing` while the gateway wants the version there and the sample judges the copy ([§18.2](#182-drift-and-the-self-heal)), else no state |
 | running | no progress for 10 minutes in a phase that can stall | `stalled` ([§18.3](#183-stalls)) |
 | done, or failed but not by a stall | the agent reports it `missing`, or leaves it out of a sample that has an images block | `missing`; `failed` with `image.drift_retries_exhausted` once the self-heal bound is used up |
@@ -1672,14 +1675,22 @@ portal's Logs view:
   `kept`), `actor` (a user id, or `system:image-rollout`) and `build`, each only when it has a
   value. The retention's skip lines carry **fixed codes** (`retention.referenced`,
   `retention.held`, `retention.busy`, `retention.has_dependants`, `retention.not_found`,
-  `retention.skipped`), never a sentence.
+  `retention.skipped`), never a sentence. `code` holds fixed codes only: the **reason** a copy was
+  queued (`rollout`, `switch`, `self_heal`, `pre_copy`, …) is its own attribute `reason`, on the
+  `copy queued` line. A reference import whose stream fails writes
+  `workload image: import: streaming failed` at **Warn** with `image`, `server`, `job`, `actor` and a
+  fixed `code` (the listener's `upload.*` code, `storage.agent_unreachable`,
+  `storage.agent_bad_response`, `import.layout_invalid`, `import.layout_changed`,
+  `import.chunk_refused`, else `canceled`, `deadline_exceeded` or `failed`), never the error text.
 - **ServerAgent:** the same message style with `image`, `version`, `job`, `state` and `code`; its
   codes are fixed (`docker:<reason>`, `index:<class>`, or the import's code).
 
 No attribute holds a path, a registry URL, daemon text or a request value; the error behind a failed
 step is recorded on its span, not in the line. With the opt-in tracing, each of the eight passes of
 the rollout loop runs under its own span `gateway.WorkloadImageRollout.<pass>`, the portal calls it
-makes nesting under it. The attributes and the pass names are in
+makes nesting under it. Each reference import runs under `gateway.WorkloadImageImport`, and each
+stream of an image under its child span `gateway.WorkloadImageImport.stream`, which records the
+error and an Error status with the fixed code on failure. The attributes and the pass names are in
 [Telemetry §8.5.3](telemetry-usage-observability.md#853-workload-image-log-lines-and-rollout-spans).
 
 ### 18.7 Failure and restart behaviour
@@ -1847,7 +1858,10 @@ one import runs at a time) works like this:
    The upload is a normal image upload (`CreateStorageUpload`) of one OCI archive, version
    `<version label>-<first 12 hex digits of the index digest>` (or `ref-<hex>` without a label), with
    the build's time, git revision and index digest as its **reference**. The gateway then
-   streams the layout as a deterministic tar (USTAR, mode 0644, mtime 0, files in a fixed order,
+   first **waits for the agent to know the upload session** (it probes `GET /v1/uploads/{job}` on the
+   listener while it answers `404 upload.session_unknown`, with a backoff of 100 ms doubling to 2 s,
+   for at most 30 s; a session still unknown is `upload.session_unknown`), because the one-pass tar
+   cannot retry a chunk as the browser upload does. It then streams the layout as a deterministic tar (USTAR, mode 0644, mtime 0, files in a fixed order,
    no directories) in upload chunks straight to the storage listener, each chunk feeding the
    upload's idle timeout.
 4. **Ingest**: the storage agent verifies the archive as for any upload ([§3](#3-uploads-and-their-codes)).

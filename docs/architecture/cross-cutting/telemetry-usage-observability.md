@@ -3831,6 +3831,7 @@ attributes, each left out when empty:
 | `image`, `version` | The catalog name and the catalog version only (a line that knows just the reference has no version) |
 | `digest`, `package` | The index digest; the storage package id (the retention lines) |
 | `server`, `job`, `switch`, `definition` | The gateway ids of the server, the storage job, the image switch and the definition |
+| `reason` | Why a copy was queued (`rollout`, `switch`, `self_heal`, `pre_copy`, …), on the `copy queued` line; `code` never holds it |
 | `state`, `code` | The entry, job or switch state; a fixed code or reason class (`canceled`, `deadline_exceeded` or `failed` for a failed step) |
 | `outcome` | What the step did: `retried`, `refused`, `exhausted`, `failed`, `manual`, `deleted`, `skipped` or `kept` |
 | `actor` | The user id of who started the step, or `system:image-rollout` for an automatic one |
@@ -3852,7 +3853,10 @@ span (`portal.Service.<Method>`), which nests under the pass span, so a pass is 
 reference import is no portal method and has only the pass span and the spans of the calls it
 makes. Each import it starts runs in the background under its **own root span
 `gateway.WorkloadImageImport`**, linked to the pass span, so the import's calls do not hang below a
-pass that has already ended. A failed pass records the error and an error status on its span, and writes the line
+pass that has already ended. Each stream of an image runs under the child span
+**`gateway.WorkloadImageImport.stream`**; on failure it records the error and sets the status to
+Error with a fixed code, and the gateway writes `workload image: import: streaming failed` at Warn
+with `image`, `server`, `job`, `actor` and that code, never the error text. A failed pass records the error and an error status on its span, and writes the line
 `workload image: rollout pass failed: <pass>` with a fixed `code`.
 
 ## 8.6 Audio performance benchmarks
