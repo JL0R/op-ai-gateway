@@ -493,10 +493,12 @@ plan and the chat document:
 
 **The resume source** is the bound session when it ended `idle`, `max_duration` or `user_stopped`
 (`AgentEndResumable`), or when it is a `failed` start of a state resume (`resume_mode` `state`, it never reached
-`ready`): a resume that failed for a transient reason (a clone failure, a refused handshake, `area_leased` after its
-retries, a gateway restart during its start) does not cost the memory. The live state area is looked for at the
-source and, for such a failed resume, at the session it resumed (it may have failed before the hand-over). Every
-other end (`agent_error`, `instance_crashed`, `instance_lost`, `parent_locked`, …), a session whose load failed
+`ready`): a resume that failed for a transient reason (a refused handshake, `area_leased` after its retries, a
+gateway restart during its start) does not cost the memory. A failure where the instance exited on its own (a clone
+failure, say: the ServerAgent drops the instance, and the gateway's stop then gets a `404`, `StopNotFound`) may read
+as unclean, and the next prompt falls back to the chat text. The live state area is looked for at the source and,
+for such a failed resume, at the session it resumed (it may have failed before the hand-over). Every other end
+(`agent_error`, `instance_crashed`, `instance_lost`, `parent_locked`, …), a session whose load failed
 (`load_failed`) and a fresh start's failure are no source and get the chat-text fallback. Token and model may change
 between the two sessions; a change of template or repository rules out `state`.
 
@@ -541,7 +543,7 @@ written or fanned out. The start model follows as on a fresh start ([§4.1](#41-
 |---|---|
 | The load succeeds | The session is `ready` on the loaded thread; `resume_mode` stays `state` |
 | The agent refuses it (an error answer, no load capability, no id to load) | A Warn log `agents: resume load refused; resuming from the chat text` with the agent's message, then `session/new` on the same connection; `resume_mode` becomes `transcript` (`none` without chat text) before the fallback runs, so a fallback that fails too is no state source either. The start does not fail |
-| The agent process or the relay ends during the load | `resume_mode` becomes `load_failed` and the session ends `agent_error` ("the agent could not load its earlier conversation"): a corrupt state can crash the agent, and a new session on the same state would likely crash again. No second instance is started within one start; the session is no resume source, so the next prompt resumes from the chat text in a fresh state area and the broken one goes to the sweep |
+| The agent process or the relay ends during the load, or the load times out | `resume_mode` becomes `load_failed` and the session ends `agent_error` ("the agent could not load its earlier conversation"): a corrupt state can crash the agent, and a new session on the same state would likely crash again. No second instance is started within one start; the session is no resume source, so the next prompt resumes from the chat text in a fresh state area and the broken one goes to the sweep |
 
 The outcome is stored on the row with `ready`. A resumed session is a normal session from then on: it idles,
 stops, survives a ServerAgent restart through its state area
@@ -590,6 +592,8 @@ user's area quota for as long as the chat exists, and there is no chat archiving
 - **A crash after a refused load** but before the row was rewritten recovers the row still in mode `state`, so the
   recovery tries the load once more; its refusal then ends the session as any refused recovery load does
   ([§4.6](#46-gateway-restart)).
+- **A state-resume start that a gateway restart recovers** ends `ready` without sending the prompt that started it
+  or marking the divider: both belong to the first-turn path of the gateway that went away.
 
 ## 5. The portal chat
 
@@ -621,8 +625,8 @@ state, elapsed time, repository and ref, the config option selectors, "Stop turn
 started, the active runs list; a turn without a portal run gets a notice that only stopping the session ends
 it.
 
-**An ended session.** The ended banner names the end reason and says that writing on continues the conversation
-in a new session; its button "Start a new session" opens the composer, whose prompt is sent with `new_session`
+**An ended session.** The ended banner names the end reason and says that a new session continues the
+conversation; its button "Start a new session" opens the composer, whose prompt is sent with `new_session`
 ([§4.9](#49-resume-after-an-end)). The divider between two sessions reads after its `agent_resume` mark:
 "New session · resumed with its memory" (`state`), "New session · resumed from the chat text, without its own
 memory" (`transcript`) or "New session · started without memory" (`none`); a divider without the mark (an older
@@ -985,7 +989,7 @@ bump are in [The catalog step](#the-catalog-step).
 | Template deleted | The sessions end `instance_lost` (queued after the delete, before the document push); their rows and tokens cascade away with the template |
 | A member leaves, is removed from or changes role in a file project, or the project is deleted | The member's agent sessions in that project end `member_removed` or `role_changed` (every member's, for a deleted project), so the area keys minted with the old access are revoked by the normal stop; the hub re-checks every 60 s, so a session the change missed (a failed lookup, a gateway restart) ends at the next sweep ([File Areas §14](file-areas.md#14-file-projects)) |
 | The agent state area's lease is lost | The copy shows `lease_lost`; the keeper regains a lease that only ran out, gives up when the epoch moved; the final push then fails and the copy is kept for the grace period ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)) |
-| A state resume's agent cannot load the handed-over thread | A refused load falls back to `session/new` with the chat text; an agent or relay that ends during the load ends the session `agent_error` with `resume_mode` `load_failed`, and the next prompt resumes from the chat text ([§4.9](#49-resume-after-an-end)) |
+| A state resume's agent cannot load the handed-over thread | A refused load falls back to `session/new` with the chat text; an agent or relay that ends during the load, or a load that times out, ends the session `agent_error` with `resume_mode` `load_failed`, and the next prompt resumes from the chat text ([§4.9](#49-resume-after-an-end)) |
 | Module turned off | Run tokens stop within the 5 s cache; sessions end `module_disabled` at the next parent check, at most 60 s later |
 
 Egress from an agent container is **unrestricted** until the planned internet gateway (#528): a released
