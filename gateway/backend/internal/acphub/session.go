@@ -85,8 +85,8 @@ type session struct {
 	startModelName string
 	// pendingContext is the chat text of a resume (ResumeSpec.Transcript). When the start
 	// ends in resume_mode transcript it goes, as one text block, before the user's blocks
-	// of the first prompt sent to the agent, and is cleared then; any other outcome
-	// clears it at ready.
+	// of each prompt sent to the agent until one turn succeeded (a turn the agent refused
+	// keeps it); any other outcome clears it at ready.
 	pendingContext string
 	// resumeLoading: a state resume's session/load is in flight, so a connection end is
 	// a load the agent could not do (loadFailed).
@@ -637,6 +637,9 @@ func (s *session) setup(row routing.AgentSession) {
 		return
 	}
 	rwc, boot, err := s.dialStart(ctx, row, spec)
+	if errors.Is(err, ErrSessionEnded) {
+		return
+	}
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		if errors.Is(err, ErrStateAreaLeased) {
@@ -655,7 +658,7 @@ func (s *session) setup(row routing.AgentSession) {
 		s.setupFailed(conn, err, step)
 		return
 	}
-	acpID, cfg, mode, ok := s.openAgentSession(ctx, conn, row, s.mcpServers(ctx, row, init, tok), recoverMethod(init.AgentCapabilities))
+	acpID, cfg, ok := s.openAgentSession(ctx, conn, row, s.mcpServers(ctx, row, init, tok), recoverMethod(init.AgentCapabilities))
 	if !ok {
 		return
 	}
@@ -677,17 +680,18 @@ func (s *session) setup(row routing.AgentSession) {
 		}
 	}
 	s.post(func() {
-		s.row.ResumeMode = mode
-		if mode != routing.AgentResumeTranscript {
+		if s.row.ResumeMode != routing.AgentResumeTranscript {
 			s.pendingContext = ""
 		}
 		s.becomeReady(acpID, cfg)
 	})
 }
 
-// dialStart opens the start's relay. Each attempt marks the session dialed before it
-// starts (the router may create the instance, and its entrypoint write into the state
-// area, even when the dial then fails). A refusal as leased comes before the instance
+// dialStart opens the start's relay. Each attempt marks the session dialed on the session
+// goroutine before it starts (the router may create the instance, and its entrypoint
+// write into the state area, even when the dial then fails), so an end that runs first
+// sees no dial and one that runs later sees it; once the session is ending no dial starts
+// (ErrSessionEnded). A refusal as leased comes before the instance
 // exists, so it clears the mark again; every earlier attempt was such a refusal too, as
 // any other answer ends the loop. A state resume refused as leased (the previous run's
 // final push not done, or its lease not run out yet) is retried with the recovery backoff
@@ -697,7 +701,15 @@ func (s *session) dialStart(ctx context.Context, row routing.AgentSession, spec 
 	var deadline time.Time
 	backoff := recoverBackoffFirst
 	for {
-		s.post(func() { s.dialed = true })
+		if err := s.call(ctx, func() error {
+			if s.ending {
+				return ErrSessionEnded
+			}
+			s.dialed = true
+			return nil
+		}); err != nil {
+			return nil, "", ErrSessionEnded
+		}
 		rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
 		if !errors.Is(err, ErrStateAreaLeased) {
 			return rwc, boot, err
@@ -724,40 +736,37 @@ func (s *session) dialStart(ctx context.Context, row routing.AgentSession, spec 
 
 // openAgentSession opens the start's agent session. A state resume loads the ended
 // session's thread (resumeLoad); a fresh start, any other resume and a refused load
-// create one with session/new, a refused load turning the resume into transcript (none
-// without chat text). It returns the agent session id, its config options and the
-// start's resume_mode; ok false when the start ended or is ending.
-func (s *session) openAgentSession(ctx context.Context, conn *acp.Conn, row routing.AgentSession, mcp []acp.McpServerHTTP, method string) (acpID string, cfg json.RawMessage, mode string, ok bool) {
-	mode = row.ResumeMode
-	if mode == routing.AgentResumeState {
+// (whose resume_mode resumeLoad already changed) create one with session/new. It returns
+// the agent session id and its config options; ok false when the start ended or is
+// ending.
+func (s *session) openAgentSession(ctx context.Context, conn *acp.Conn, row routing.AgentSession, mcp []acp.McpServerHTTP, method string) (acpID string, cfg json.RawMessage, ok bool) {
+	if row.ResumeMode == routing.AgentResumeState {
 		loadCfg, loaded, alive := s.resumeLoad(ctx, conn, row, mcp, method)
 		switch {
 		case !alive:
-			return "", nil, "", false
+			return "", nil, false
 		case loaded:
-			return row.ACPSessionID, loadCfg, mode, true
-		case s.pendingContext == "":
-			mode = routing.AgentResumeNone
-		default:
-			mode = routing.AgentResumeTranscript
+			return row.ACPSessionID, loadCfg, true
 		}
 	}
 	var res acp.NewSessionResponse
 	if err := conn.Call(ctx, acp.MethodSessionNew, acp.NewSessionRequest{CWD: workspaceCWD, MCPServers: mcp}, &res); err != nil {
 		s.setupFailed(conn, err, acp.MethodSessionNew)
-		return "", nil, "", false
+		return "", nil, false
 	}
 	if res.SessionID == "" {
 		s.postEnd(routing.AgentEndAgentError, "session/new returned no session id")
-		return "", nil, "", false
+		return "", nil, false
 	}
-	return res.SessionID, res.ConfigOptions, mode, true
+	return res.SessionID, res.ConfigOptions, true
 }
 
 // resumeLoad loads a state resume's thread: method (session/load or session/resume, as
 // recoverMethod picked) with the ended session's agent session id, the replay suppressed
 // as in a recovery. A refusal (an error answer, no load capability, no id to load) is
-// logged and returns loaded false: the caller falls back to session/new. Any other
+// logged, turns the row's resume_mode into transcript (none without chat text) before
+// the fallback runs, so a fallback that fails too is no state resume source either, and
+// returns loaded false: the caller falls back to session/new. Any other
 // failure (the agent process or the relay ending during the load, no valid answer) ends
 // the start through loadFailed, since a state the agent cannot read would likely break a
 // new session on it too. ok false when the start ended or is ending.
@@ -786,7 +795,13 @@ func (s *session) resumeLoad(ctx context.Context, conn *acp.Conn, row routing.Ag
 	}
 	s.h.log.Warn("agents: resume load refused; resuming from the chat text",
 		"session_id", s.id, "template_id", s.templateID, "error", refusal)
-	return nil, false, s.post(func() { s.replaying, s.resumeLoading = false, false })
+	return nil, false, s.post(func() {
+		s.replaying, s.resumeLoading = false, false
+		s.row.ResumeMode = routing.AgentResumeTranscript
+		if s.pendingContext == "" {
+			s.row.ResumeMode = routing.AgentResumeNone
+		}
+	})
 }
 
 // loadFailed ends a state resume whose agent could not load the handed-over thread:
@@ -1297,11 +1312,11 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	s.lastActivity, s.row.LastActivityAt = now, now
 	s.setState(routing.AgentStatePrompting)
 
-	// A transcript resume's chat text goes to the agent only, before the first prompt.
+	// A transcript resume's chat text goes to the agent only, before the user's blocks,
+	// until a turn carrying it succeeded (onPromptDone).
 	sent := blocks
 	if s.pendingContext != "" {
 		sent = append([]acp.ContentBlock{{Type: "text", Text: s.pendingContext}}, blocks...)
-		s.pendingContext = ""
 	}
 	conn, req := s.conn, acp.PromptRequest{SessionID: s.row.ACPSessionID, Prompt: sent}
 	go func() {
@@ -1327,6 +1342,7 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 		final.Error = fmt.Sprintf("the agent refused the turn (%d)", re.Code)
 		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"code": re.Code, "message": "the agent refused the turn"}})
 	} else {
+		s.pendingContext = "" // the agent took the turn, the chat text with it
 		var pr acp.PromptResponse
 		_ = json.Unmarshal(raw, &pr)
 		final.StopReason = pr.StopReason

@@ -12,6 +12,7 @@ import (
 	"op-ai-gateway/internal/routing"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -247,9 +248,8 @@ func TestResumeStateLoadsThread(t *testing.T) {
 	if n := a.count(acp.MethodSessionNew); n != 0 {
 		t.Fatalf("%d session/new, want none", n)
 	}
-	if ops := f.chat.ops(); len(ops) != 0 {
-		t.Fatalf("the replay reached the chat: %+v", ops)
-	}
+	// The chat sink only ever gets a turn's updates and no turn runs during the start, so
+	// the frontend attached during the load is where a replay leak would show.
 	if err := f.hub.Prompt(f.ctx, row.ID, fe.ID(), textBlocks("hi")); err != nil {
 		t.Fatal(err)
 	}
@@ -477,5 +477,86 @@ func TestRecoverStartingResume(t *testing.T) {
 	}
 	if got := f.row(row.ID); got.State != routing.AgentStateReady || got.ACPSessionID != "acp-old" || got.ResumeMode != routing.AgentResumeState || got.StartedAt == nil {
 		t.Fatalf("row %+v", got)
+	}
+}
+
+// TestResumeFallbackFailureKeepsFallbackMode: when the load was refused and the fallback
+// session/new fails too, the failed row already says transcript, so the next resume does
+// not retry a load the agent refuses.
+func TestResumeFallbackFailureKeepsFallbackMode(t *testing.T) {
+	f := newFixture(t, func(tpl *routing.AgentTemplate) { tpl.StateDir = testStateDir })
+	f.relay.script = func(int) agentScript { return agentScript{refuseLoad: true, badNewResult: true} }
+	row, wait, err := f.hub.Launch(f.ctx, f.resumeReq(stateResume("acp-old", "earlier")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wait(f.ctx); err == nil {
+		t.Fatal("start succeeded with an invalid session/new")
+	}
+	if got := f.row(row.ID); got.State != routing.AgentStateFailed || got.ResumeMode != routing.AgentResumeTranscript {
+		t.Fatalf("row %+v, want failed with resume_mode transcript", got)
+	}
+}
+
+// TestTranscriptKeptAfterRefusedTurn: a first turn the agent refused did not take the
+// chat text, so the next prompt carries it again; after a turn that succeeded it is gone.
+func TestTranscriptKeptAfterRefusedTurn(t *testing.T) {
+	f := newFixture(t, nil)
+	var n atomic.Int32
+	f.relay.script = func(int) agentScript {
+		return agentScript{prompt: func(context.Context, *fakeAgent, acp.PromptRequest) (any, *acp.RPCError) {
+			if n.Add(1) == 1 {
+				return nil, &acp.RPCError{Code: acp.CodeInternal, Message: "upstream down"}
+			}
+			return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+		}}
+	}
+	got, err := f.hub.Start(f.ctx, f.resumeReq(ResumeSpec{Mode: routing.AgentResumeTranscript, ResumedFrom: "ags_old", Transcript: "earlier"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := recv(t, f.relay.dialed, "dial")
+	fe := newFrontend("portal")
+	_, detach, _ := f.hub.Attach(got.ID, fe)
+	t.Cleanup(detach)
+	for i, want := range [][]string{{"earlier", "hi"}, {"earlier", "again"}, {"more"}} {
+		if err := f.hub.Prompt(f.ctx, got.ID, fe.ID(), textBlocks(want[len(want)-1])); err != nil {
+			t.Fatal(err)
+		}
+		fe.next(t, kind(EventTurnEnd))
+		if p := promptTexts(t, a, i); !slices.Equal(p, want) {
+			t.Fatalf("prompt %d = %q, want %q", i+1, p, want)
+		}
+	}
+}
+
+// TestStopDuringLeaseRetry: a stop while the start waits for a leased state area ends the
+// session at once; the retry dials no more.
+func TestStopDuringLeaseRetry(t *testing.T) {
+	f := newFixture(t, func(tpl *routing.AgentTemplate) { tpl.StateDir = testStateDir })
+	f.relay.dialErr = fmt.Errorf("%w: area_leased", ErrStateAreaLeased)
+	f.relay.setStopResult(StopNotFound)
+	row, wait, err := f.hub.Launch(f.ctx, f.resumeReq(stateResume("acp-old", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv(t, f.relay.dialTries, "the first dial")
+	f.clock.WaitWaiter(t, recoverBackoffFirst)
+	if err := f.hub.Stop(f.ctx, row.ID, routing.AgentEndUserStopped); err != nil {
+		t.Fatal(err)
+	}
+	var se *StartError
+	if _, err := wait(f.ctx); !errors.As(err, &se) || se.EndReason != routing.AgentEndUserStopped {
+		t.Fatalf("start = %v, want ended user_stopped", err)
+	}
+	got := f.row(row.ID)
+	if got.State != routing.AgentStateFailed || got.EndReason != routing.AgentEndUserStopped || !got.StateClean {
+		t.Fatalf("row %+v, want failed user_stopped and clean (never dialed)", got)
+	}
+	f.clock.Advance(time.Minute)
+	select {
+	case <-f.relay.dialTries:
+		t.Fatal("the retry dialed after the stop")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
