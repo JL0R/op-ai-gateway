@@ -14,7 +14,6 @@ Like drive.py it requires stdout to be JSON-RPC only and the run tokens to stay 
 Usage: resume.py <image> <container-name> <port> <bodydir> <stderr-file> <token> <stub-log>
 Container B is named <container-name>-b, its stderr goes to <stderr-file>.b and its token is
 <token>-b."""
-import glob
 import json
 import os
 import shutil

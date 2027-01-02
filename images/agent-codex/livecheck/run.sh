@@ -36,9 +36,9 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# run_case <case> <features-json>: one stub, one container, one drive.py run (the resume case:
-# two containers, one resume.py run). The timeout covers
-# each case, so a hang fails the run instead of stalling CI.
+# run_case <case> <features-json>: one stub, one container, one drive.py run (the resume
+# case: two containers, one resume.py run). The timeout covers each case, so a hang fails
+# the run instead of stalling CI.
 run_case() {
 	case_name=$1 features=$2
 	name="op-agent-live-$$-$case_name"
