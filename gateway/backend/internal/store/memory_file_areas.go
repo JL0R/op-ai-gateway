@@ -195,6 +195,36 @@ func (m *MemoryFileAreaStore) SoftDeleteFileArea(_ context.Context, id string, a
 	})
 }
 
+// ReassignLiveFileAreaOwner mirrors SQLStore.ReassignLiveFileAreaOwner.
+func (m *MemoryFileAreaStore) ReassignLiveFileAreaOwner(_ context.Context, ownerKind, fromOwnerID, toOwnerID, scope, scopeRef string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	matches := func(a FileArea, owner string) bool {
+		return a.DeletedAt == nil && a.OwnerKind == ownerKind && a.OwnerID == owner && a.Scope == scope && a.ScopeRef == scopeRef
+	}
+	var moving string
+	for id, a := range m.areas {
+		if matches(a, fromOwnerID) {
+			moving = id
+		}
+	}
+	if moving == "" {
+		return false, nil
+	}
+	if fromOwnerID == toOwnerID {
+		return true, nil
+	}
+	for _, a := range m.areas {
+		if matches(a, toOwnerID) {
+			return false, ErrConflict
+		}
+	}
+	a := m.areas[moving]
+	a.OwnerID = toOwnerID
+	m.areas[moving] = a
+	return true, nil
+}
+
 func (m *MemoryFileAreaStore) DeleteFileArea(_ context.Context, id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
