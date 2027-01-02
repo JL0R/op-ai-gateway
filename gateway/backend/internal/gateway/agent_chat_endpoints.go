@@ -122,6 +122,9 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 		writeAgentSessionError(w, err)
 		return
 	}
+	// prev is the ended session a new_session run resumes; zero for a first run
+	// and for a binding that is not the caller's own session on this chat.
+	var prev routing.AgentSession
 	if stored.AgentSessionID != "" {
 		// Only the caller's own session bound to this very chat is prompted;
 		// any other binding counts as no live session.
@@ -136,6 +139,8 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 		case !req.NewSession:
 			writeAgentSessionError(w, acphub.ErrSessionEnded)
 			return
+		case bound:
+			prev = sess
 		}
 	}
 	if req.Settings.AgentTemplateID == "" {
@@ -176,17 +181,32 @@ func (s *Server) startAgentChatRun(w http.ResponseWriter, r *http.Request, token
 	if droppedModel != "" {
 		bindModel = droppedModel
 	}
-	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginPortal, bindModel)
+	var resume acphub.ResumeSpec
+	if prev.ID != "" {
+		rp, err := s.Portal.PlanAgentResume(ctx, token, chatID, prev, plan)
+		if err != nil {
+			writeAgentSessionError(w, err)
+			return
+		}
+		resume = acphub.ResumeSpec{
+			Mode: rp.Mode, ResumedFrom: rp.ResumedFrom, ACPSessionID: rp.ACPSessionID,
+			WorktreeKey: rp.WorktreeKey, Transcript: rp.Transcript,
+		}
+	}
+	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, routing.AgentOriginPortal, bindModel, resume)
 	if err != nil {
 		writeAgentSessionError(w, err)
 		return
+	}
+	if resume.Mode != "" {
+		slog.Info("agents: session resumes", "session_id", row.ID, "from", resume.ResumedFrom, "mode", resume.Mode)
 	}
 	if droppedModel != "" {
 		slog.Info("agents: stored model no longer reachable; using the agent default",
 			"template_id", plan.Template.ID, "session_id", row.ID, "model", droppedModel)
 	}
 	run := s.agentRuns.add(token.UserID, chatID, row.ID)
-	go s.agentFirstTurn(run, wait, blocks)
+	go s.agentFirstTurn(run, token, wait, blocks)
 	writeJSON(w, http.StatusCreated, startRunResponse{RunID: run.ID, ChatID: chatID, Status: agentRunRunning, Kind: "agent"})
 }
 
@@ -238,10 +258,11 @@ func isStoreNotFound(err error) bool {
 
 // launchAgentSession launches the session of plan for chatID and stores its
 // settings in the chat. A chat that cannot take them stops the session again.
-func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, chatID, origin, bindModel string) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
+func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan portal.AgentStartPlan, chatID, origin, bindModel string, resume acphub.ResumeSpec) (routing.AgentSession, func(context.Context) (routing.AgentSession, error), error) {
 	row, wait, err := s.AgentHub.Launch(ctx, acphub.StartRequest{
 		UserID: plan.UserID, TemplateID: plan.Template.ID, ParentTokenID: plan.ParentTokenID, Origin: origin, ChatID: chatID,
 		Repo: acphub.RepoSpec{URL: plan.RepoURL, Ref: plan.RepoRef}, VaultEntryIDs: plan.VaultEntryIDs, Model: plan.Model, Template: plan.Template,
+		Resume: resume,
 	})
 	if err != nil {
 		return routing.AgentSession{}, nil, err
@@ -262,11 +283,18 @@ func (s *Server) launchAgentSession(ctx context.Context, token auth.Token, plan 
 
 // agentFirstTurn waits for a launched session and sends the run's prompt. A
 // start that fails, or a prompt the session does not take, is written into
-// the chat as the prompt and an error answer, which also ends the run.
-func (s *Server) agentFirstTurn(run *agentRun, wait func(context.Context) (routing.AgentSession, error), blocks []acp.ContentBlock) {
+// the chat as the prompt and an error answer, which also ends the run. A
+// resumed session records how it resumed on the chat's divider first (the hub
+// may have corrected the mode), so no later write races the mark.
+func (s *Server) agentFirstTurn(run *agentRun, owner auth.Token, wait func(context.Context) (routing.AgentSession, error), blocks []acp.ContentBlock) {
 	ctx, cancel := context.WithTimeout(context.Background(), agentChatBackgroundTimeout)
 	defer cancel()
 	row, err := wait(ctx)
+	if err == nil && row.ResumeMode != "" {
+		if merr := s.Portal.MarkAgentResume(ctx, owner, run.ChatID, row.ID, row.ResumeMode); merr != nil {
+			slog.Warn("agents: mark the resume divider", "session_id", row.ID, "chat", run.ChatID, "error", merr)
+		}
+	}
 	if err == nil {
 		err = s.AgentHub.Prompt(ctx, row.ID, run.frontendID(), blocks)
 	}
