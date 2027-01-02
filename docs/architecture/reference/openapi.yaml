@@ -7609,7 +7609,7 @@ paths:
       tags: [portal]
       summary: Read an agent session
       description: >
-        The session DTO. usage {requests, prompt_tokens, completion_tokens, cost_eur, mcp_calls, vault_accesses, energy_wh} is set only for the owner. 404 agents.session_not_found.
+        The session DTO. usage {requests, prompt_tokens, completion_tokens, cost_eur, mcp_calls, vault_accesses, energy_wh} is set only for the owner. resumed_from and resume_mode (state, transcript, none or load_failed) are set on a session that resumed an ended chat. 404 agents.session_not_found.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
@@ -7672,8 +7672,12 @@ paths:
         omitted model reuses the chat's stored one while the token still
         reaches it.
         After the session ended, a run needs new_session true, which starts a
-        fresh session in the same chat (a divider marks it); without it the
-        answer is 409 portal.agent_session_ended. Answers 201 {run_id, chat_id,
+        new session in the same chat that resumes the conversation: from the
+        ended session's handed-over state (ACP session/load) when it can be
+        used, else from the chat text sent to the agent with the first prompt.
+        A divider marks it, and its agent_resume (state, transcript or none)
+        says which; without new_session the answer is 409
+        portal.agent_session_ended. Answers 201 {run_id, chat_id,
         status, kind: "agent"}; the run id cancels the turn through
         /runs/{run}/cancel.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
@@ -7686,7 +7690,7 @@ paths:
               additionalProperties: true
               properties:
                 user_message: { description: The prompt (text or content parts). }
-                new_session: { type: boolean, description: 'Agent chats: start a new session after the previous one ended. Absent means false.' }
+                new_session: { type: boolean, description: 'Agent chats: start a new session after the previous one ended; it resumes the conversation. Absent means false.' }
                 settings: { type: object, additionalProperties: true }
       responses:
         '201': { $ref: '#/components/responses/OpaqueJSON' }

@@ -69,6 +69,8 @@ func (a *chatFakeAgent) HandleRequest(ctx context.Context, method string, params
 		}, nil
 	case acp.MethodAuthenticate:
 		return struct{}{}, nil
+	case acp.MethodSessionLoad:
+		return struct{}{}, nil
 	case acp.MethodSessionSetMode:
 		var req acp.SetModeRequest
 		_ = json.Unmarshal(params, &req)
@@ -185,14 +187,14 @@ func (r *chatFakeRelay) LastStderr(context.Context, string, string) (acphub.Tail
 	return acphub.Tail{}, acphub.ErrRelayUnsupported
 }
 
-func (r *chatFakeRelay) StopInstance(context.Context, string, string) error {
+func (r *chatFakeRelay) StopInstance(context.Context, string, string) (acphub.StopResult, error) {
 	r.mu.Lock()
 	agents := append([]*chatFakeAgent(nil), r.agents...)
 	r.mu.Unlock()
 	for _, a := range agents {
 		_ = a.conn.Close()
 	}
-	return nil
+	return acphub.StopRemoved, nil
 }
 
 func (r *chatFakeRelay) setPrompt(f func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)) {
@@ -1218,7 +1220,12 @@ func TestAgentChatStartModel(t *testing.T) {
 	if strings.Contains(gwLogs.String(), "stored model no longer reachable") {
 		t.Fatalf("a reachable stored model was dropped: %s", gwLogs.String())
 	}
-	x.waitTurnDone(t, chatID, "done: again")
+	// The resumed session's first prompt carries the chat text before "again",
+	// so the answer is recognized by its being the second finished turn.
+	waitAgent(t, "the second finished turn", func() bool {
+		c := x.chatContent(t, chatID)
+		return strings.Count(c, `"end_turn"`) == 2 && !strings.Contains(c, `"status":"pending"`)
+	})
 
 	// The token loses the model: the stored one is dropped for the next start (no 400),
 	// logged, and kept in the chat settings.
@@ -1240,5 +1247,132 @@ func TestAgentChatStartModel(t *testing.T) {
 	}
 	if got := x.chatSettings(t, chatID).Model; got != "gw-chat" {
 		t.Fatalf("stored model %q, want the dropped choice kept", got)
+	}
+}
+
+// resumePlanPortal answers PlanAgentResume with a fixed plan and records what
+// it was asked; every other call goes to the real portal service.
+type resumePlanPortal struct {
+	portal.API
+	plan portal.AgentResumePlan
+	mu   sync.Mutex
+	prev []routing.AgentSession
+}
+
+func (p *resumePlanPortal) PlanAgentResume(_ context.Context, _ auth.Token, _ string, prev routing.AgentSession, _ portal.AgentStartPlan) (portal.AgentResumePlan, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prev = append(p.prev, prev)
+	return p.plan, nil
+}
+
+// endFirstSession runs a first turn in a new chat, stops its session and
+// returns the chat and the ended session's id.
+func (x *agentChatEnv) endFirstSession(t *testing.T, chatID string) string {
+	t.Helper()
+	x.startRun(t, chatID, "first", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	sessID := x.chatSettings(t, chatID).AgentSessionID
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/agents/sessions/"+sessID+"/stop", ""); rec.Code != http.StatusOK {
+		t.Fatalf("stop = %d %s", rec.Code, rec.Body.String())
+	}
+	return sessID
+}
+
+// resumeRun starts the new_session run of an ended chat.
+func (x *agentChatEnv) resumeRun(t *testing.T, chatID, text string) {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"user_message": text, "settings": map[string]any{}, "new_session": true})
+	if rec := doJSON(t, x.srv, x.owner, http.MethodPost, "/api/portal/chats/"+chatID+"/runs", string(raw)); rec.Code != http.StatusCreated {
+		t.Fatalf("new session run = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// dividerResume is the agent_resume of the divider of session id in the chat
+// ("" while the divider is missing or unmarked).
+func (x *agentChatEnv) dividerResume(t *testing.T, chatID, id string) string {
+	t.Helper()
+	var doc struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(x.chatContent(t, chatID)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range doc.Messages {
+		if m["agent_session_divider"] == id {
+			got, _ := m["agent_resume"].(string)
+			return got
+		}
+	}
+	return ""
+}
+
+func TestNewSessionRunResumesState(t *testing.T) {
+	x := newAgentChatEnv(t)
+	planner := &resumePlanPortal{API: x.srv.Portal}
+	x.srv.Portal = planner
+	chatID := x.newChat(t, x.owner)
+	prevID := x.endFirstSession(t, chatID)
+	planner.plan = portal.AgentResumePlan{
+		Mode: routing.AgentResumeState, ResumedFrom: prevID, ACPSessionID: "acp-1",
+		WorktreeKey: "wt-key", Transcript: "earlier chat text",
+	}
+
+	x.resumeRun(t, chatID, "again")
+	p := recvPrompt(t, x.relay.prompts)
+	if !strings.Contains(promptText(p), "again") {
+		t.Fatalf("prompt %q lacks the run's text", promptText(p))
+	}
+	newID := x.chatSettings(t, chatID).AgentSessionID
+	if newID == prevID {
+		t.Fatal("no new session")
+	}
+	got := x.session(t, newID)
+	if got.ResumeMode != routing.AgentResumeState || got.ResumedFrom != prevID || got.ACPSessionID != "acp-1" || got.WorktreeKey != "wt-key" {
+		t.Fatalf("new session %+v", got)
+	}
+	if len(planner.prev) != 1 || planner.prev[0].ID != prevID {
+		t.Fatalf("PlanAgentResume saw %+v, want the ended session %s", planner.prev, prevID)
+	}
+	waitAgent(t, "the divider's agent_resume", func() bool { return x.dividerResume(t, chatID, newID) == routing.AgentResumeState })
+}
+
+func TestNewSessionRunResumesFromTranscript(t *testing.T) {
+	x := newAgentChatEnv(t)
+	chatID := x.newChat(t, x.owner)
+	prevID := x.endFirstSession(t, chatID)
+
+	x.resumeRun(t, chatID, "again")
+	p := recvPrompt(t, x.relay.prompts)
+	text := promptText(p)
+	if !strings.Contains(text, "first") || !strings.Contains(text, "again") {
+		t.Fatalf("prompt %q carries neither the chat text nor the new text", text)
+	}
+	newID := x.chatSettings(t, chatID).AgentSessionID
+	got := x.session(t, newID)
+	if got.ResumeMode != routing.AgentResumeTranscript || got.ResumedFrom != prevID {
+		t.Fatalf("new session %+v", got)
+	}
+	waitAgent(t, "the divider's agent_resume", func() bool { return x.dividerResume(t, chatID, newID) == routing.AgentResumeTranscript })
+}
+
+func TestFirstRunHasNoResume(t *testing.T) {
+	x := newAgentChatEnv(t)
+	planner := &resumePlanPortal{API: x.srv.Portal}
+	x.srv.Portal = planner
+	chatID := x.newChat(t, x.owner)
+	x.startRun(t, chatID, "first", x.firstSettings())
+	recvPrompt(t, x.relay.prompts)
+	x.waitTurnDone(t, chatID, `"end_turn"`)
+	got := x.session(t, x.chatSettings(t, chatID).AgentSessionID)
+	if got.ResumeMode != "" || got.ResumedFrom != "" {
+		t.Fatalf("first session %+v resumed", got)
+	}
+	if len(planner.prev) != 0 {
+		t.Fatalf("PlanAgentResume ran for a first run: %+v", planner.prev)
+	}
+	if strings.Contains(x.chatContent(t, chatID), `"agent_resume"`) {
+		t.Fatal("first run marked a resume")
 	}
 }

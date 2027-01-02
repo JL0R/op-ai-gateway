@@ -404,6 +404,7 @@ type API interface {
 	RevokeAgentSessionAreas(context.Context, string) error
 	AgentSessionsWithAreaKeys(context.Context) ([]string, error)
 	AgentSessionHasStateArea(context.Context, string, string) (bool, error)
+	PlanAgentResume(context.Context, auth.Token, string, routing.AgentSession, AgentStartPlan) (AgentResumePlan, error)
 	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
 	ProjectAccessLostAgentSessions(context.Context) (map[string]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
@@ -415,6 +416,7 @@ type API interface {
 	AuthorizeAgentSessionStop(context.Context, auth.Token, string) (routing.AgentSession, error)
 	AgentChatSettings(context.Context, auth.Token, string) (ChatRunSettings, error)
 	BindAgentChat(context.Context, auth.Token, string, ChatRunSettings) error
+	MarkAgentResume(context.Context, auth.Token, string, string, string) error
 	CreateAgentChat(context.Context, auth.Token, string, ChatRunSettings) (string, error)
 	AgentChatAppendTurn(context.Context, string, acphub.ChatMessage) error
 	AgentChatCheckpoint(context.Context, string, acphub.ChatMessage) error

@@ -64,6 +64,21 @@ describe('agentMessagesOf', () => {
       plan: [{ content: 'a' }],
     });
     expect(list[2].divider).toBe('ags_2');
+    expect(list[2].resume).toBeUndefined();
+  });
+
+  it('parses how a new session resumed, ignoring an unknown value', () => {
+    const div = (agent_resume?: string) =>
+      agentMessagesOf({
+        messages: [
+          { id: 'd', role: 'assistant', content: '', agent_session_divider: 'ags_2', agent_resume },
+        ],
+      })[0];
+    expect(div('state').resume).toBe('state');
+    expect(div('transcript').resume).toBe('transcript');
+    expect(div('none').resume).toBe('none');
+    expect(div('bogus').resume).toBeUndefined();
+    expect(div().resume).toBeUndefined();
   });
 });
 

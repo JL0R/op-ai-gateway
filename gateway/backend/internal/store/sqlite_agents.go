@@ -21,7 +21,8 @@ const agentTemplateColumns = `id, slug, name, description, container_id, owner_u
 	created_at, updated_at`
 
 const agentSessionColumns = `id, chat_id, user_id, template_id, parent_token_id, origin, repo_url, repo_ref,
-	acp_session_id, instance_key, state, end_reason, created_at, started_at, ended_at, last_activity_at, vault_entry_ids`
+	acp_session_id, instance_key, state, end_reason, created_at, started_at, ended_at, last_activity_at, vault_entry_ids,
+	resumed_from, resume_mode, worktree_key, state_dir, state_clean`
 
 const agentRunTokenColumns = `token_hash, session_id, parent_token_id, token_sealed, created_at, expires_at, revoked`
 
@@ -294,7 +295,7 @@ func agentSessionArgs(a routing.AgentSession) []any {
 	return []any{
 		a.ID, a.ChatID, a.UserID, a.TemplateID, a.ParentTokenID, a.Origin, a.RepoURL, a.RepoRef,
 		a.ACPSessionID, a.InstanceKey, a.State, a.EndReason, a.CreatedAt, a.StartedAt, a.EndedAt, a.LastActivityAt,
-		encodeStringList(a.VaultEntryIDs),
+		encodeStringList(a.VaultEntryIDs), a.ResumedFrom, a.ResumeMode, a.WorktreeKey, a.StateDir, a.StateClean,
 	}
 }
 
@@ -302,7 +303,7 @@ func agentSessionArgs(a routing.AgentSession) []any {
 // id is ErrConflict; an unknown chat, user, template or token is ErrNotFound.
 func (s *SQLStore) CreateAgentSession(ctx context.Context, a routing.AgentSession) (routing.AgentSession, error) {
 	_, err := s.exec(ctx, `insert into agent_sessions (`+agentSessionColumns+`)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, agentSessionArgs(a)...)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, agentSessionArgs(a)...)
 	if err != nil {
 		if s.dl.isForeignKeyViolation(err) {
 			return routing.AgentSession{}, ErrNotFound
@@ -317,12 +318,15 @@ func (s *SQLStore) CreateAgentSession(ctx context.Context, a routing.AgentSessio
 
 // UpdateAgentSession writes the mutable columns: repo_url, repo_ref,
 // acp_session_id, instance_key, state, end_reason, started_at, ended_at,
-// last_activity_at and vault_entry_ids.
+// last_activity_at, vault_entry_ids, resumed_from, resume_mode, worktree_key,
+// state_dir and state_clean.
 func (s *SQLStore) UpdateAgentSession(ctx context.Context, a routing.AgentSession) error {
 	res, err := s.exec(ctx, `update agent_sessions set repo_url = ?, repo_ref = ?, acp_session_id = ?, instance_key = ?,
-		state = ?, end_reason = ?, started_at = ?, ended_at = ?, last_activity_at = ?, vault_entry_ids = ? where id = ?`,
+		state = ?, end_reason = ?, started_at = ?, ended_at = ?, last_activity_at = ?, vault_entry_ids = ?,
+		resumed_from = ?, resume_mode = ?, worktree_key = ?, state_dir = ?, state_clean = ? where id = ?`,
 		a.RepoURL, a.RepoRef, a.ACPSessionID, a.InstanceKey, a.State, a.EndReason, a.StartedAt, a.EndedAt,
-		a.LastActivityAt, encodeStringList(a.VaultEntryIDs), a.ID)
+		a.LastActivityAt, encodeStringList(a.VaultEntryIDs),
+		a.ResumedFrom, a.ResumeMode, a.WorktreeKey, a.StateDir, a.StateClean, a.ID)
 	if err != nil {
 		return fmt.Errorf("update agent session: %w", err)
 	}
@@ -391,14 +395,17 @@ func scanAgentSession(row rowScanner) (routing.AgentSession, error) {
 	var a routing.AgentSession
 	var started, ended sql.NullTime
 	var vault string
+	var stateClean int
 	err := row.Scan(&a.ID, &a.ChatID, &a.UserID, &a.TemplateID, &a.ParentTokenID, &a.Origin, &a.RepoURL, &a.RepoRef,
-		&a.ACPSessionID, &a.InstanceKey, &a.State, &a.EndReason, &a.CreatedAt, &started, &ended, &a.LastActivityAt, &vault)
+		&a.ACPSessionID, &a.InstanceKey, &a.State, &a.EndReason, &a.CreatedAt, &started, &ended, &a.LastActivityAt, &vault,
+		&a.ResumedFrom, &a.ResumeMode, &a.WorktreeKey, &a.StateDir, &stateClean)
 	if errors.Is(err, sql.ErrNoRows) {
 		return routing.AgentSession{}, ErrNotFound
 	}
 	if err != nil {
 		return routing.AgentSession{}, fmt.Errorf("scan agent session: %w", err)
 	}
+	a.StateClean = stateClean != 0
 	if started.Valid {
 		t := started.Time.UTC()
 		a.StartedAt = &t

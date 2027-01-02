@@ -316,11 +316,24 @@ STUB
 	[ "$code" = 0 ] || fail "restart with a foreign registration exit = $code: $(cat "$err")"
 	[ -f "$shared_repo/.git/worktrees/foreign/gitdir" ] || fail "a foreign worktree registration was pruned"
 	[ -d "$shared_repo/.worktrees/s4" ] || fail "own worktree not replaced"
+	# An ended session's branch survives its worktree directory: a restart checks the branch
+	# out again instead of resetting it to the start point.
+	run_shared s6 OP_BRANCH_TAG=s6
+	[ "$code" = 0 ] || fail "s6 exit = $code: $(cat "$err")"
+	"$realgit" -C "$shared_repo/.worktrees/s6" -c user.name=t -c user.email=t@t commit -q --allow-empty -m "session work" \
+		|| fail "cannot commit in the s6 worktree"
+	kept=$("$realgit" -C "$shared_repo/.worktrees/s6" rev-parse HEAD)
+	rm -rf "$shared_repo/.worktrees/s6"
+	run_shared s6 OP_BRANCH_TAG=s6
+	[ "$code" = 0 ] || fail "restart of s6 exit = $code: $(cat "$err")"
+	[ "$("$realgit" -C "$shared_repo/.worktrees/s6" rev-parse HEAD)" = "$kept" ] \
+		|| fail "existing branch, missing worktree dir lost the branch's commits"
+	[ "$("$realgit" -C "$shared_repo/.worktrees/s6" branch --show-current)" = op/s6 ] || fail "s6 branch wrong after restart"
 	# A ref beginning with "-" is refused, not taken as an option.
 	run_shared s5 OP_GIT_REF="--detach"
 	[ "$code" = 3 ] || fail "dash ref exit = $code, want 3"
 	[ ! -e "$shared_repo/.worktrees/s5" ] || fail "worktree created for a dash ref"
-	pass "a kept shared repository is fetched, stale worktrees are pruned, a dash ref is refused"
+	pass "a kept shared repository is fetched, stale worktrees are pruned, an existing branch is kept, a dash ref is refused"
 
 	# Race: another session finishes its clone between this clone and the move.
 	new_case sharedrace

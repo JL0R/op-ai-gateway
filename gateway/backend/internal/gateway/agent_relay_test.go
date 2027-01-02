@@ -219,22 +219,22 @@ func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	s, _, stub := newAgentRelayEnv(t)
 	relay := agentRelay{s: s}
 	ctx := context.Background()
-	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); err != nil {
-		t.Fatalf("204: %v", err)
+	if res, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); err != nil || res != acphub.StopRemoved {
+		t.Fatalf("204: %v, %v", res, err)
 	}
 	stub.mu.Lock()
 	stub.deleteStatus, stub.deleteReason = http.StatusNotFound, "instance_not_found"
 	stub.mu.Unlock()
-	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); err != nil {
-		t.Fatalf("404: %v", err)
+	if res, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); err != nil || res != acphub.StopNotFound {
+		t.Fatalf("404: %v, %v", res, err)
 	}
 	stub.mu.Lock()
 	stub.deleteStatus, stub.deleteReason = http.StatusServiceUnavailable, "start_timeout"
 	deletes := stub.deletes
 	stub.mu.Unlock()
 	var un *ErrAgentUnavailable
-	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "start_timeout" {
-		t.Fatalf("503 = %v", err)
+	if res, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "start_timeout" || res != acphub.StopUnknown {
+		t.Fatalf("503 = %v, %v", res, err)
 	}
 	if len(deletes) < 2 || deletes[0] != "/c/ctr_agent/u/abc123" {
 		t.Fatalf("deletes = %v", deletes)
@@ -242,13 +242,13 @@ func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	stub.mu.Lock()
 	stub.deleteStatus, stub.deleteReason = http.StatusServiceUnavailable, "final_push_failed"
 	stub.mu.Unlock()
-	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "final_push_failed" {
+	if _, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "final_push_failed" {
 		t.Fatalf("503 final_push_failed = %v", err)
 	}
 	stub.mu.Lock()
 	stub.deleteStatus, stub.deleteReason = http.StatusNotFound, ""
 	stub.mu.Unlock()
-	if err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.Is(err, mcpgw.ErrContainerNotFound) {
+	if _, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.Is(err, mcpgw.ErrContainerNotFound) {
 		t.Fatalf("404 for an unknown container = %v, want ErrContainerNotFound", err)
 	}
 }

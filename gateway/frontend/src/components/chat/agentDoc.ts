@@ -156,6 +156,8 @@ export type AgentDocMessage = {
   error?: string;
   // Set on the divider message a new session leaves in the chat: the new session's id.
   divider?: string;
+  // On a divider: how the new session picked the conversation up (absent = not stated).
+  resume?: 'state' | 'transcript' | 'none';
 };
 
 function str(v: unknown): string {
@@ -185,6 +187,13 @@ export function agentMessagesOf(content: unknown): AgentDocMessage[] {
     if (str(m.stop_reason)) msg.stopReason = str(m.stop_reason);
     if (str(m.error)) msg.error = str(m.error);
     if (str(m.agent_session_divider)) msg.divider = str(m.agent_session_divider);
+    if (
+      m.agent_resume === 'state' ||
+      m.agent_resume === 'transcript' ||
+      m.agent_resume === 'none'
+    ) {
+      msg.resume = m.agent_resume;
+    }
     out.push(msg);
   });
   return out;

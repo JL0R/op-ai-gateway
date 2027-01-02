@@ -88,6 +88,20 @@ export function permissionOptionLabel(
   return key ? t[key] : option.name;
 }
 
+// The text of a session divider: how the new session picked the conversation up.
+function dividerText(t: Translation, resume: AgentDocMessage['resume']): string {
+  switch (resume) {
+    case 'state':
+      return t.agentSessionDividerState;
+    case 'transcript':
+      return t.agentSessionDividerTranscript;
+    case 'none':
+      return t.agentSessionDividerNone;
+    default:
+      return t.agentSessionDivider;
+  }
+}
+
 // A tool call of the agent: its title, kind and status, and its text with a download. A file
 // the gateway kept in the chat for the call (its reference line is in the text) is offered as
 // the same download chip a chat run's tool file gets.
@@ -391,7 +405,7 @@ function MessageView({
           borderTop: '1px solid var(--line)',
         }}
       >
-        {t.agentSessionDivider}
+        {dividerText(t, message.resume)}
       </Box>
     );
   }

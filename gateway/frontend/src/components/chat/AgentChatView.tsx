@@ -165,6 +165,7 @@ export function AgentChatView({
           {t.agentEndedBanner}
           {chat.session.endReason && `: ${agentEndReasonLabel(t, chat.session.endReason)}`}
           {chat.session.detail && ` (${chat.session.detail})`}
+          {`. ${t.agentEndedResumeHint}`}
         </Alert>
       )}
       {composerOpen && (

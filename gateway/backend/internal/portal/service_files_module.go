@@ -67,6 +67,15 @@ type FileAreaStore interface {
 	RecordFileAreaUsage(ctx context.Context, id string, used int64, headSeq uint64, sinceCheckpoint int64, at time.Time) error
 	MarkFileAreaCompacted(ctx context.Context, id string, at time.Time) error
 	SoftDeleteFileArea(ctx context.Context, id string, at time.Time) error
+	// ReassignLiveFileAreaOwner hands the live area of an owner/scope/ref
+	// over to another owner of the same kind: true when one moved, false
+	// when none matched, store.ErrConflict when the new owner already holds
+	// a live area of that scope.
+	ReassignLiveFileAreaOwner(ctx context.Context, ownerKind, fromOwnerID, toOwnerID, scope, scopeRef string) (bool, error)
+	// SoftDeleteFileAreaOwnedBy soft-deletes area id only while it is live
+	// and still owned by ownerKind/ownerID: true when it deleted it, false
+	// when the area is gone, already deleted or owned by another owner now.
+	SoftDeleteFileAreaOwnedBy(ctx context.Context, id, ownerKind, ownerID string, at time.Time) (bool, error)
 	DeleteFileArea(ctx context.Context, id string) error
 	FileAreaSecrets(ctx context.Context, areaID string) ([]store.FileAreaSecret, error)
 	// PutFileAreaSecret adds or replaces one principal's secret of an area.

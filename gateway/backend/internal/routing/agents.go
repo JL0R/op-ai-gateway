@@ -58,6 +58,18 @@ const (
 	AgentEndRoleChanged = "role_changed"
 )
 
+// How a resumed session got its context (AgentSession.ResumeMode).
+const (
+	// AgentResumeState: the agent's state was handed over and ACP session/load worked.
+	AgentResumeState = "state"
+	// AgentResumeTranscript: the context was rebuilt from the chat text.
+	AgentResumeTranscript = "transcript"
+	// AgentResumeNone: nothing could be carried over.
+	AgentResumeNone = "none"
+	// AgentResumeLoadFailed: the state was handed over but session/load failed.
+	AgentResumeLoadFailed = "load_failed"
+)
+
 // Template approval modes: agent passes the agent's permission requests and
 // the gateway's MCP approvals to the user, auto_reject refuses both.
 const (
@@ -167,6 +179,40 @@ type AgentSession struct {
 	EndedAt        *time.Time
 	LastActivityAt time.Time
 	VaultEntryIDs  []string
+	// ResumedFrom is the id of the ended session this one resumes ("" for a
+	// fresh session). ResumeMode says how: AgentResumeState, AgentResumeTranscript,
+	// AgentResumeNone or AgentResumeLoadFailed ("" for a fresh session).
+	ResumedFrom string
+	ResumeMode  string
+	// WorktreeKey names the worktree area the session works in; "" means its
+	// own id (see EffectiveWorktreeKey). A resumed session inherits the key of
+	// the session it resumes.
+	WorktreeKey string
+	// StateDir is the agent state directory of the template at session start
+	// (the hand-over source); StateClean marks that the state was saved clean
+	// at the end of the session.
+	StateDir   string
+	StateClean bool
+}
+
+// EffectiveWorktreeKey is the key of the session's worktree area: WorktreeKey,
+// or the session's own id when it has none.
+func (s AgentSession) EffectiveWorktreeKey() string {
+	if s.WorktreeKey != "" {
+		return s.WorktreeKey
+	}
+	return s.ID
+}
+
+// AgentEndResumable reports whether a session that ended for reason can be
+// resumed in a new session: only the ends a user could simply continue from
+// (idle, max duration, stopped by the user).
+func AgentEndResumable(reason string) bool {
+	switch reason {
+	case AgentEndIdle, AgentEndMaxDuration, AgentEndUserStopped:
+		return true
+	}
+	return false
 }
 
 // AgentRunToken is the stored form of a session's run token. TokenHash is the

@@ -337,7 +337,8 @@ func TestMcpSchemaColumnsAllCovered(t *testing.T) {
 // TestAgentSchemaColumnsAllCovered is the #84 guard applied to the agent and
 // vault tables (migrations 154-156, agent_templates' sync columns of 166). agent_templates, agent_sessions,
 // agent_run_tokens, vault_entries and vault_access_log round-trip every column
-// through TestAgentStoreConformance and TestVaultStoreConformance (distinct
+// through TestAgentStoreConformance (agent_sessions' resume columns of 178 through
+// TestAgentSessionResumeColumns) and TestVaultStoreConformance (distinct
 // non-zero values, DeepEqual on the read-back, on all three backends); the link
 // tables through the same tests' Set/read pairs. api_tokens.agent_access is a
 // column of a shared table: its default is pinned by TestMigration154To157 and
@@ -360,9 +361,13 @@ func TestAgentSchemaColumnsAllCovered(t *testing.T) {
 			seeded: []string{"created_at", "resource_group_id", "template_id"},
 		},
 		"agent_sessions": {
+			// migration 178 (TestAgentSessionResumeColumns): state_clean is an integer-boolean
+			bools: []string{"state_clean"},
 			seeded: []string{
 				"acp_session_id", "chat_id", "created_at", "end_reason", "ended_at", "id", "instance_key", "last_activity_at",
 				"origin", "parent_token_id", "repo_ref", "repo_url", "started_at", "state", "template_id", "user_id", "vault_entry_ids",
+				// migration 178
+				"resume_mode", "resumed_from", "state_dir", "worktree_key",
 			},
 		},
 		"agent_run_tokens": {

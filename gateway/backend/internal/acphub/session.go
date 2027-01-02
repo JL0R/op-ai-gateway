@@ -83,7 +83,18 @@ type session struct {
 	// startModelName is the model the start named (StartRequest.Model); only a
 	// fresh start applies it, recovery re-applies no model.
 	startModelName string
-	lastActivity   time.Time
+	// pendingContext is the chat text of a resume (ResumeSpec.Transcript). When the start
+	// ends in resume_mode transcript it goes, as one text block, before the user's blocks
+	// of each prompt sent to the agent until the agent took a turn carrying it
+	// (turnEnded); any other outcome clears it at ready.
+	pendingContext string
+	// resumeLoading: a state resume's session/load is in flight, so a connection end is
+	// a load the agent could not do (loadFailed).
+	resumeLoading bool
+	// dialed: a dial was attempted for this session (setup or recovery) that the router
+	// did not refuse as leased, so the agent instance may have touched its state area.
+	dialed       bool
+	lastActivity time.Time
 
 	// relayGone: the relay ended on its own and the end reason is being decided
 	// (instanceLossSettle); no new turn starts meanwhile (ErrNotReady).
@@ -268,7 +279,7 @@ func (s *session) openConn(rwc io.ReadWriteCloser, bootID string) *acp.Conn {
 			_ = conn.Close()
 			return
 		}
-		s.conn, s.relayBootID = conn, bootID
+		s.conn, s.relayBootID, s.dialed = conn, bootID, true
 	}) {
 		_ = conn.Close()
 		return nil
@@ -288,6 +299,8 @@ func (s *session) onConnDone(conn *acp.Conn) {
 	}
 	err := conn.Err()
 	switch {
+	case s.resumeLoading:
+		s.loadFailed()
 	case errors.Is(err, acp.ErrLineTooLong), errors.Is(err, acp.ErrQueueOverflow):
 		s.end(routing.AgentEndAgentError, "the agent broke the protocol")
 	case s.recovering && !s.liveRecovery:
@@ -593,6 +606,7 @@ func (s *session) interruptTurn() {
 	s.turn, s.cpArmed, s.cpDirty = nil, false, false
 	s.cancelPending()
 	final.StopReason = StopInterrupted
+	s.turnEnded(final, true)
 	if !s.chat(s.ctx, "commit", final) {
 		return
 	}
@@ -604,8 +618,9 @@ func (s *session) interruptTurn() {
 
 // ---- start ----
 
-// setup runs the start: run token, instance env, relay, ACP handshake. It runs on its own
-// goroutine and reports to the session goroutine.
+// setup runs the start: run token, instance env, relay, ACP handshake, then the agent
+// session (openAgentSession) and the start model. It runs on its own goroutine and
+// reports to the session goroutine.
 func (s *session) setup(row routing.AgentSession) {
 	ctx, cancel := context.WithTimeout(s.ctx, startTimeout)
 	defer cancel()
@@ -622,7 +637,10 @@ func (s *session) setup(row routing.AgentSession) {
 		s.postEnd(routing.AgentEndAgentError, "the instance environment could not be built")
 		return
 	}
-	rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
+	rwc, boot, err := s.dialStart(ctx, row, spec)
+	if errors.Is(err, ErrSessionEnded) {
+		return
+	}
 	if err != nil {
 		s.h.log.Warn("acphub: open agent relay", "session", s.id, "err", err)
 		if errors.Is(err, ErrStateAreaLeased) {
@@ -641,17 +659,10 @@ func (s *session) setup(row routing.AgentSession) {
 		s.setupFailed(conn, err, step)
 		return
 	}
-	var res acp.NewSessionResponse
-	newReq := acp.NewSessionRequest{CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
-	if err := conn.Call(ctx, acp.MethodSessionNew, newReq, &res); err != nil {
-		s.setupFailed(conn, err, acp.MethodSessionNew)
+	acpID, cfg, ok := s.openAgentSession(ctx, conn, row, s.mcpServers(ctx, row, init, tok), recoverMethod(init.AgentCapabilities))
+	if !ok {
 		return
 	}
-	if res.SessionID == "" {
-		s.postEnd(routing.AgentEndAgentError, "session/new returned no session id")
-		return
-	}
-	cfg := res.ConfigOptions
 	if want := s.startModel(cfg); want != "" && !hasConfigOption(cfg, configOptModel) {
 		s.h.log.Info("agents: model choice ignored; the agent has no model option",
 			"template_id", s.templateID, "session_id", s.id, "model", want)
@@ -660,7 +671,7 @@ func (s *session) setup(row routing.AgentSession) {
 		var setRes struct {
 			ConfigOptions json.RawMessage `json:"configOptions"`
 		}
-		err := conn.Call(ctx, acp.MethodSessionSetConfig, acp.SetConfigOptionRequest{SessionID: res.SessionID, ConfigID: configOptModel, Value: val}, &setRes)
+		err := conn.Call(ctx, acp.MethodSessionSetConfig, acp.SetConfigOptionRequest{SessionID: acpID, ConfigID: configOptModel, Value: val}, &setRes)
 		if err != nil {
 			s.setupFailed(conn, err, acp.MethodSessionSetConfig)
 			return
@@ -669,8 +680,159 @@ func (s *session) setup(row routing.AgentSession) {
 			cfg = setRes.ConfigOptions
 		}
 	}
-	acpID := res.SessionID
-	s.post(func() { s.becomeReady(acpID, cfg) })
+	s.post(func() {
+		if s.row.ResumeMode != routing.AgentResumeTranscript {
+			s.pendingContext = ""
+		}
+		s.becomeReady(acpID, cfg)
+	})
+}
+
+// dialStart opens the start's relay. Each attempt marks the session dialed on the session
+// goroutine before it starts (the router may create the instance, and its entrypoint
+// write into the state area, even when the dial then fails), so an end that runs first
+// sees no dial and one that runs later sees it; once the session is ending no dial starts
+// (ErrSessionEnded). A refusal as leased comes before the instance
+// exists, so it clears the mark again; every earlier attempt was such a refusal too, as
+// any other answer ends the loop. A state resume refused as leased (the previous run's
+// final push not done, or its lease not run out yet) is retried with the recovery backoff
+// until stateLeaseWindow after the first refusal; the last refusal is then the answer.
+func (s *session) dialStart(ctx context.Context, row routing.AgentSession, spec InstanceSpec) (io.ReadWriteCloser, string, error) {
+	var deadline time.Time
+	backoff := recoverBackoffFirst
+	for {
+		if err := s.markDialed(ctx); err != nil {
+			return nil, "", err
+		}
+		rwc, boot, err := s.h.d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
+		if !errors.Is(err, ErrStateAreaLeased) {
+			return rwc, boot, err
+		}
+		s.post(func() { s.dialed = false })
+		if !s.waitLeaseRetry(ctx, row, err, &deadline, &backoff) {
+			return nil, "", err
+		}
+	}
+}
+
+// markDialed marks the session dialed on the session goroutine, or returns
+// ErrSessionEnded when it is already ending.
+func (s *session) markDialed(ctx context.Context) error {
+	return s.call(ctx, func() error {
+		if s.ending {
+			return ErrSessionEnded
+		}
+		s.dialed = true
+		return nil
+	})
+}
+
+// waitLeaseRetry decides whether a dial refused as leased is retried and, when
+// it is, waits out the backoff. Only a state resume retries, until
+// stateLeaseWindow after the first refusal (deadline, set on that refusal);
+// the backoff doubles up to recoverBackoffCap. False when the refusal is the
+// answer: another resume mode, the window spent, or the start ending during
+// the wait.
+func (s *session) waitLeaseRetry(ctx context.Context, row routing.AgentSession, err error, deadline *time.Time, backoff *time.Duration) bool {
+	if row.ResumeMode != routing.AgentResumeState {
+		return false
+	}
+	d := s.h.d
+	now := d.Now()
+	if deadline.IsZero() {
+		*deadline = now.Add(stateLeaseWindow)
+	}
+	left := deadline.Sub(now)
+	if left <= 0 {
+		return false
+	}
+	s.h.log.Info("acphub: state area still leased; retrying", "session", s.id, "err", err)
+	if !s.backoffWait(ctx, min(*backoff, left)) {
+		return false
+	}
+	*backoff = min(*backoff*2, recoverBackoffCap)
+	return true
+}
+
+// openAgentSession opens the start's agent session. A state resume loads the ended
+// session's thread (resumeLoad); a fresh start, any other resume and a refused load
+// (whose resume_mode resumeLoad already changed) create one with session/new. It returns
+// the agent session id and its config options; ok false when the start ended or is
+// ending.
+func (s *session) openAgentSession(ctx context.Context, conn *acp.Conn, row routing.AgentSession, mcp []acp.McpServerHTTP, method string) (acpID string, cfg json.RawMessage, ok bool) {
+	if row.ResumeMode == routing.AgentResumeState {
+		loadCfg, loaded, alive := s.resumeLoad(ctx, conn, row, mcp, method)
+		switch {
+		case !alive:
+			return "", nil, false
+		case loaded:
+			return row.ACPSessionID, loadCfg, true
+		}
+	}
+	var res acp.NewSessionResponse
+	if err := conn.Call(ctx, acp.MethodSessionNew, acp.NewSessionRequest{CWD: workspaceCWD, MCPServers: mcp}, &res); err != nil {
+		s.setupFailed(conn, err, acp.MethodSessionNew)
+		return "", nil, false
+	}
+	if res.SessionID == "" {
+		s.postEnd(routing.AgentEndAgentError, "session/new returned no session id")
+		return "", nil, false
+	}
+	return res.SessionID, res.ConfigOptions, true
+}
+
+// resumeLoad loads a state resume's thread: method (session/load or session/resume, as
+// recoverMethod picked) with the ended session's agent session id, the replay suppressed
+// as in a recovery. A refusal (an error answer, no load capability, no id to load) is
+// logged, turns the row's resume_mode into transcript (none without chat text) before
+// the fallback runs, so a fallback that fails too is no state resume source either, and
+// returns loaded false: the caller falls back to session/new. Any other
+// failure (the agent process or the relay ending during the load, no valid answer) ends
+// the start through loadFailed, since a state the agent cannot read would likely break a
+// new session on it too. ok false when the start ended or is ending.
+func (s *session) resumeLoad(ctx context.Context, conn *acp.Conn, row routing.AgentSession, mcp []acp.McpServerHTTP, method string) (cfg json.RawMessage, loaded, ok bool) {
+	var refusal error
+	switch {
+	case row.ACPSessionID == "":
+		refusal = errors.New("no agent session to load")
+	case method == "":
+		refusal = errors.New("the agent can neither load nor resume a session")
+	default:
+		req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: mcp}
+		got, err := s.loadSession(ctx, conn, method, req, true)
+		var re *acp.RPCError
+		switch {
+		case err == nil:
+			return got, true, s.post(func() { s.resumeLoading = false })
+		case errors.Is(err, ErrSessionEnded), s.ctx.Err() != nil:
+			return nil, false, false
+		case errors.As(err, &re):
+			refusal = err
+		default:
+			s.post(s.loadFailed)
+			return nil, false, false
+		}
+	}
+	s.h.log.Warn("agents: resume load refused; resuming from the chat text",
+		"session_id", s.id, "template_id", s.templateID, "error", refusal)
+	return nil, false, s.post(func() {
+		s.replaying, s.resumeLoading = false, false
+		s.row.ResumeMode = routing.AgentResumeTranscript
+		if s.pendingContext == "" {
+			s.row.ResumeMode = routing.AgentResumeNone
+		}
+	})
+}
+
+// loadFailed ends a state resume whose agent could not load the handed-over thread:
+// resume_mode load_failed (no resume source, so the next resume starts from the chat
+// text) and agent_error. Session goroutine only.
+func (s *session) loadFailed() {
+	if s.ending {
+		return
+	}
+	s.row.ResumeMode = routing.AgentResumeLoadFailed
+	s.end(routing.AgentEndAgentError, detailLoadFailed)
 }
 
 // handshake runs initialize and authenticate (method gateway with the run token). On
@@ -768,7 +930,7 @@ func (s *session) becomeReady(acpID string, cfg json.RawMessage) {
 		s.lastActivity = now
 		s.row.LastActivityAt = now
 	}
-	s.ready, s.recovering, s.replaying = true, false, false
+	s.ready, s.recovering, s.replaying, s.resumeLoading = true, false, false, false
 	s.liveRecovery, s.relayGone, s.recoverUntil = false, false, time.Time{}
 	if len(cfg) > 0 {
 		s.configOptions = cfg
@@ -1170,7 +1332,13 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	s.lastActivity, s.row.LastActivityAt = now, now
 	s.setState(routing.AgentStatePrompting)
 
-	conn, req := s.conn, acp.PromptRequest{SessionID: s.row.ACPSessionID, Prompt: blocks}
+	// A transcript resume's chat text goes to the agent only, before the user's blocks,
+	// until the agent took a turn carrying it (turnEnded).
+	sent := blocks
+	if s.pendingContext != "" {
+		sent = append([]acp.ContentBlock{{Type: "text", Text: s.pendingContext}}, blocks...)
+	}
+	conn, req := s.conn, acp.PromptRequest{SessionID: s.row.ACPSessionID, Prompt: sent}
 	go func() {
 		var raw json.RawMessage
 		err := conn.Call(s.ctx, acp.MethodSessionPrompt, req, &raw)
@@ -1190,6 +1358,7 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 	final := *s.turn
 	s.turn, s.cpArmed, s.cpDirty = nil, false, false
 	s.cancelPending()
+	s.turnEnded(final, re != nil)
 	if re != nil {
 		final.Error = fmt.Sprintf("the agent refused the turn (%d)", re.Code)
 		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"code": re.Code, "message": "the agent refused the turn"}})
@@ -1210,6 +1379,18 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 		return
 	}
 	s.setState(routing.AgentStateReady)
+}
+
+// turnEnded forgets a transcript resume's chat text once the agent took a turn that
+// carried it into its thread: a turn that succeeded (a cancelled one included), or one
+// that ended with an error or was interrupted after the agent sent an update for it. Only
+// a turn that failed before any update (a refusal before the agent took the prompt)
+// keeps it for the next prompt, so the thread never holds it twice. Session goroutine
+// only.
+func (s *session) turnEnded(turn ChatMessage, failed bool) {
+	if !failed || len(turn.Updates) > 0 {
+		s.pendingContext = ""
+	}
 }
 
 func (s *session) cancelTurn() error {
@@ -1387,7 +1568,11 @@ func (s *session) end(reason, detail string) {
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}
-	s.stopInstanceAndRevoke()
+	removed := s.stopInstanceAndRevoke()
+	// The state is clean (resumable by hand-over) when the router saved and removed the
+	// instance, or when a state resume never opened a relay: the state it was handed
+	// stayed untouched.
+	s.row.StateClean = removed || (s.row.ResumeMode == routing.AgentResumeState && !s.dialed)
 	now := s.h.d.Now()
 	s.row.State = routing.AgentStateEnded
 	if s.row.StartedAt == nil {
@@ -1432,17 +1617,21 @@ func (s *session) commitLiveTurn() {
 // instanceStopTimeout) and revokes the run token. The session's area keys are revoked only
 // after a confirmed stop -- the router answered once the instance's working copies made
 // their final push -- each step with its own context. An unconfirmed stop keeps the keys
-// for the area-key sweep (sweepAreaKeys). It runs on the session goroutine, from end.
-func (s *session) stopInstanceAndRevoke() {
+// for the area-key sweep (sweepAreaKeys). It reports whether the router stopped and removed
+// the instance (StopRemoved), i.e. saved the agent's state. It runs on the session
+// goroutine, from end.
+func (s *session) stopInstanceAndRevoke() (removed bool) {
 	d := s.h.d
 	hold := areaHold{containerID: s.containerID, instanceKey: s.row.InstanceKey, since: d.Now(), stopped: true}
 	if s.row.InstanceKey != "" && s.containerID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), instanceStopTimeout)
-		err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey)
+		res, err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey)
 		cancel()
 		if err != nil {
 			hold.stopped = false
 			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
+		} else {
+			removed = res == StopRemoved
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
@@ -1451,12 +1640,12 @@ func (s *session) stopInstanceAndRevoke() {
 		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
 	}
 	if d.RevokeAreas == nil {
-		return
+		return removed
 	}
 	if !hold.stopped {
 		s.h.log.Warn("acphub: area keys kept until the instance stop is confirmed", "session", s.id)
 		s.h.setAreaHold(s.id, hold)
-		return
+		return removed
 	}
 	rctx, rcancel := context.WithTimeout(context.Background(), teardownTimeout)
 	defer rcancel()
@@ -1464,6 +1653,7 @@ func (s *session) stopInstanceAndRevoke() {
 		s.h.log.Error("acphub: revoke area keys", "session", s.id, "err", err)
 		s.h.setAreaHold(s.id, hold)
 	}
+	return removed
 }
 
 // snapshot is the session's state for an attaching frontend.

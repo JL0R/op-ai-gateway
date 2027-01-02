@@ -3,7 +3,10 @@
 
 package portal
 
-import "testing"
+import (
+	"op-ai-gateway/internal/routing"
+	"testing"
+)
 
 func TestAgentEnvSetsRepoDirsWithAreas(t *testing.T) {
 	me := []InstanceAreaDTO{{Root: "/me", Access: "rw"}}
@@ -58,5 +61,38 @@ func TestRepoDirNameIsSanitized(t *testing.T) {
 		if got := repoDirName(in); got != want {
 			t.Errorf("repoDirName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestAgentRepoEnvInheritedKey: a resumed session works in the worktree and
+// on the branch of the session it resumes, named by the inherited key.
+func TestAgentRepoEnvInheritedKey(t *testing.T) {
+	me := []InstanceAreaDTO{{Root: "/me", Access: "rw"}}
+	resumed := routing.AgentSession{ID: "ags_2", WorktreeKey: "ags_1"}
+	got := agentRepoEnv(resumed.EffectiveWorktreeKey(), "https://git.example/acme/app.git", me)
+	if got[EnvWorktreeDir] != "/workspace/me/repos/app/.worktrees/ags_1" || got[EnvBranch] != "op/ags_1" {
+		t.Errorf("env = %v, want the worktree and branch of ags_1", got)
+	}
+}
+
+// TestAgentInstanceEnvResumedUsesSourceWorktree: the instance env of a resumed
+// session names the worktree and branch of the inherited key, not its own id.
+func TestAgentInstanceEnvResumedUsesSourceWorktree(t *testing.T) {
+	x := newVaultFixture(t)
+	resumed := x.sess
+	resumed.ID, resumed.WorktreeKey = "ags_resumed", x.sess.ID
+	resumed.RepoURL, resumed.RepoRef = "https://git.example/acme/app.git", "main"
+	env, err := x.s.AgentInstanceEnv(x.ctx, resumed, "run-token", "http://gw.example.test:8080", []InstanceAreaDTO{{Root: "/me", Access: "rw"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/workspace/me/repos/app/.worktrees/" + x.sess.ID; env[EnvWorktreeDir] != want {
+		t.Errorf("%s = %q, want %q", EnvWorktreeDir, env[EnvWorktreeDir], want)
+	}
+	if want := "op/" + x.sess.ID; env[EnvBranch] != want {
+		t.Errorf("%s = %q, want %q", EnvBranch, env[EnvBranch], want)
+	}
+	if env[EnvSessionID] != "ags_resumed" {
+		t.Errorf("%s = %q, want the resumed session's own id", EnvSessionID, env[EnvSessionID])
 	}
 }

@@ -211,7 +211,7 @@ func (s *Server) startAgentWithChat(ctx context.Context, token auth.Token, plan 
 	if err != nil {
 		return routing.AgentSession{}, "", nil, err
 	}
-	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, origin, plan.Model)
+	row, wait, err := s.launchAgentSession(ctx, token, plan, chatID, origin, plan.Model, acphub.ResumeSpec{})
 	if err != nil {
 		if derr := s.Portal.DeleteChat(context.WithoutCancel(ctx), token, chatID); derr != nil {
 			slog.Warn("agents: drop the chat of a session that did not start", "chat", chatID, "origin", origin, "error", derr)

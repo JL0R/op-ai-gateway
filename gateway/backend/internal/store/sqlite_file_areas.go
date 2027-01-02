@@ -315,6 +315,46 @@ func (s *SQLStore) SoftDeleteFileArea(ctx context.Context, id string, at time.Ti
 		`update file_areas set deleted_at = coalesce(deleted_at, ?), updated_at = ? where id = ?`, at, at, id)
 }
 
+// SoftDeleteFileAreaOwnedBy soft-deletes area id only while it is live and
+// still owned by ownerKind/ownerID, in one conditional update. It reports
+// whether it deleted a row: false, nil when the area is gone, already deleted
+// or was handed over to another owner meanwhile (ReassignLiveFileAreaOwner),
+// so a caller deciding on an earlier read never deletes another owner's area.
+func (s *SQLStore) SoftDeleteFileAreaOwnedBy(ctx context.Context, id, ownerKind, ownerID string, at time.Time) (bool, error) {
+	res, err := s.exec(ctx, `
+		update file_areas set deleted_at = ?, updated_at = ?
+		where id = ? and owner_kind = ? and owner_id = ? and deleted_at is null`,
+		at, at, id, ownerKind, ownerID)
+	if err != nil {
+		return false, fmt.Errorf("soft delete owned file area: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("soft delete owned file area: %w", err)
+	}
+	return n > 0, nil
+}
+
+// ReassignLiveFileAreaOwner hands the live area of ownerKind/fromOwnerID/scope/
+// scopeRef over to toOwnerID in one conditional update. It reports whether a
+// row moved (false, nil when none matched, so repeating it is harmless); a
+// toOwnerID that already owns a live area of that kind and scope is
+// ErrConflict.
+func (s *SQLStore) ReassignLiveFileAreaOwner(ctx context.Context, ownerKind, fromOwnerID, toOwnerID, scope, scopeRef string) (bool, error) {
+	res, err := s.exec(ctx, `
+		update file_areas set owner_id = ?
+		where owner_kind = ? and owner_id = ? and scope = ? and scope_ref = ? and deleted_at is null`,
+		toOwnerID, ownerKind, fromOwnerID, scope, scopeRef)
+	if err != nil {
+		return false, s.mapFileAreaWriteError(err, "reassign file area owner")
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("reassign file area owner: %w", err)
+	}
+	return n > 0, nil
+}
+
 // DeleteFileArea removes an area row for good; its secrets cascade.
 func (s *SQLStore) DeleteFileArea(ctx context.Context, id string) error {
 	return s.updateFileArea(ctx, "delete file area", `delete from file_areas where id = ?`, id)

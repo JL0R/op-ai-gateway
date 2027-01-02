@@ -255,10 +255,13 @@ reports success on a broken corpus is worse than no checker.
     real-git case runs only on the host, and a missing `git` or `python3` there fails instead of skipping), a smoke
     check that `codex-acp` answers an ACP `initialize` on stdin with `agentInfo.version` `2.16.1` (bounded by `timeout
     60`; a missing or different answer fails), and the **live check** (`images/agent-codex/livecheck/run.sh`, `make
-    test-agent-image-live`): the real image against a loopback stub gateway, in two cases (image generation and web
-    search both on, and search only). It asserts that the agent's `model` option lists exactly the stub's models, that
-    a session on a local model reaches the stub, that a code-mode bundled model's request carries `image_gen` and
-    `web.run` as granted, and that the run token appears nowhere in stderr or files.
+    test-agent-image-live`): the real image against a loopback stub gateway, in three cases (image generation and web
+    search both on, search only, and `resume`). It asserts that the agent's `model` option lists exactly the stub's
+    models, that a session on a local model reaches the stub, that a code-mode bundled model's request carries
+    `image_gen` and `web.run` as granted, and that the run token appears nowhere in stderr or files. The `resume`
+    case (`livecheck/resume.py`) runs two containers on one bind-mounted `CODEX_HOME` with different run tokens: the
+    second must advertise `loadSession`, load the first one's session, replay its marker, send the marker in its next
+    `/v1/responses` input and use only its own token ([Agent Workloads §4.9](agent-workloads.md#49-resume-after-an-end)).
   - **`agent-image-repro`** builds the `agent-codex` stage twice with `--no-cache`, packs each and compares the index
     digests. Equal digests pass. When they differ, `repro_diff.sh` lists every path of the two packed layers whose
     type, mode, owner, link target or content differs and **passes only when the differences are tolerated**:

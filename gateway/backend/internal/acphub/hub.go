@@ -78,12 +78,29 @@ type InstanceSpec struct {
 	Build func(ctx context.Context) (InstanceSpec, error)
 }
 
+// StopResult says what a confirmed StopInstance did.
+type StopResult int
+
+const (
+	// StopUnknown: no confirmed stop says what happened (the zero value, answered with
+	// an error); it counts as not clean, like StopNotFound.
+	StopUnknown StopResult = iota
+	// StopRemoved: the router stopped the instance, its final push is done and the
+	// instance is removed; the agent's state area is saved.
+	StopRemoved
+	// StopNotFound: the router had no such instance (stopped already); whether its state
+	// area was saved is unknown.
+	StopNotFound
+)
+
 // Relay opens and stops the per-session agent instance (the gateway's agent relay).
 type Relay interface {
 	// Dial opens the relay and returns the agent process's boot id with it ("" when the
 	// router sent none). spec is sent only when the router has to create the instance.
 	Dial(ctx context.Context, containerID, instanceKey string, spec InstanceSpec) (io.ReadWriteCloser, string, error)
-	StopInstance(ctx context.Context, containerID, instanceKey string) error
+	// StopInstance stops the instance; a nil error is a confirmed stop, and the result
+	// says whether the router removed the instance (StopRemoved) or no longer knew it.
+	StopInstance(ctx context.Context, containerID, instanceKey string) (StopResult, error)
 	// LastStderr is the masked stderr tail of the instance and the boot id of the
 	// answering agent process. Errors: ErrInstanceGone (the router does not know the
 	// instance; the Tail still carries the boot id of the 404), ErrRouterUnreachable and
@@ -261,6 +278,9 @@ const (
 	recoverBackoffFirst = 2 * time.Second
 	recoverBackoffCap   = 60 * time.Second
 	recoverConcurrency  = 4
+	// stateLeaseWindow is how long a state resume's start retries a dial refused as
+	// leased: the previous run's lease TTL (30 s) plus margin.
+	stateLeaseWindow = 45 * time.Second
 )
 
 // instanceStopTimeout bounds the wait for an instance stop: the router answers once the
@@ -462,6 +482,21 @@ type StartRequest struct {
 	Model       string
 	Template    routing.AgentTemplate
 	ContainerID string
+	// Resume, when its Mode is set, starts the session as the resume of an ended one.
+	Resume ResumeSpec
+}
+
+// ResumeSpec is how a start resumes an ended session. Mode is one of
+// routing.AgentResumeState, AgentResumeTranscript and AgentResumeNone; "" means a fresh
+// start. ResumedFrom is the ended session, ACPSessionID its agent session id (used by a
+// state resume), WorktreeKey the worktree area the new session inherits, and Transcript
+// the chat text rebuilt for a transcript resume.
+type ResumeSpec struct {
+	Mode         string
+	ResumedFrom  string
+	ACPSessionID string
+	WorktreeKey  string
+	Transcript   string
 }
 
 // Start creates the session row, mints the run token, opens the instance and runs the ACP
@@ -497,11 +532,17 @@ func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSessio
 		ParentTokenID: req.ParentTokenID, Origin: req.Origin, RepoURL: req.Repo.URL, RepoRef: req.Repo.Ref,
 		State: routing.AgentStateStarting, CreatedAt: now, LastActivityAt: now,
 		VaultEntryIDs: append([]string(nil), req.VaultEntryIDs...),
+		ResumedFrom:   req.Resume.ResumedFrom, ResumeMode: req.Resume.Mode, WorktreeKey: req.Resume.WorktreeKey,
+		StateDir: tpl.StateDir,
+	}
+	if req.Resume.Mode == routing.AgentResumeState {
+		row.ACPSessionID = req.Resume.ACPSessionID
 	}
 	row.InstanceKey = h.d.InstanceKey(req.ContainerID, req.UserID, row.ID)
 
 	s := newSession(h, tpl, req.ContainerID, row)
 	s.startModelName = req.Model
+	s.pendingContext = req.Resume.Transcript
 	if err := h.reserve(ctx, s); err != nil {
 		return routing.AgentSession{}, nil, err
 	}

@@ -5,6 +5,7 @@ package portal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
@@ -128,13 +129,18 @@ func (s *Service) holdsAreaKeys(ctx context.Context, sw *areaSweep, id string) (
 }
 
 // softDeleteIfOrphaned soft-deletes a live area at now when its user, project, chat
-// or group is gone. An area deleted meanwhile is not an error.
+// or group is gone. The delete holds only while the area is still live and
+// owned by the owner the decision read from the sweep's listing: a state area
+// handed over to a resuming session meanwhile (ReassignLiveFileAreaOwner)
+// stays, and so does nothing for an area deleted meanwhile; neither is an
+// error.
 func (s *Service) softDeleteIfOrphaned(ctx context.Context, a *store.FileArea, now time.Time, sw *areaSweep) error {
 	orphan, err := s.areaOrphaned(ctx, a.OwnerKind, a.OwnerID, a.Scope, a.ScopeRef, sw)
 	if err != nil || !orphan {
 		return err
 	}
-	if err := s.fileAreas.SoftDeleteFileArea(ctx, a.ID, now); err != nil && !errors.Is(err, storeerr.ErrNotFound) {
+	deleted, err := s.fileAreas.SoftDeleteFileAreaOwnedBy(ctx, a.ID, a.OwnerKind, a.OwnerID, now)
+	if err != nil || !deleted {
 		return err
 	}
 	s.workloadVolumeGone(ctx, a)
@@ -254,6 +260,9 @@ func (s *Service) agentSessionGone(ctx context.Context, id string, sw *areaSweep
 		return true, nil
 	}
 	if sess.State == routing.AgentStateEnded || sess.State == routing.AgentStateFailed {
+		if keep, err := s.agentResumeKeepsState(ctx, sess); err != nil || keep {
+			return false, err
+		}
 		held, err := s.holdsAreaKeys(ctx, sw, id)
 		if err != nil || !held {
 			return !held && err == nil, err
@@ -261,6 +270,45 @@ func (s *Service) agentSessionGone(ctx context.Context, id string, sw *areaSweep
 	}
 	_, err = s.chats.ChatOwner(ctx, sess.ChatID)
 	return lookupGone(err)
+}
+
+// agentResumeKeepsState reports whether the chat of the terminal session sess
+// still needs its state area for a resume (agent-workloads.md §4.9): the chat binds sess
+// itself and sess is a resume source with an agent session to load, or the
+// chat already binds the session that resumes sess from its state (the gap
+// before the hand-over). A session that is no resume source, or has no agent
+// session to load, keeps nothing and its chat is not read; neither does a chat
+// that is gone.
+func (s *Service) agentResumeKeepsState(ctx context.Context, sess routing.AgentSession) (bool, error) {
+	if !agentResumeSource(sess) || sess.ACPSessionID == "" {
+		return false, nil
+	}
+	row, err := s.chats.ChatByID(ctx, sess.ChatID)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return false, err
+	}
+	if len(row.Blob) == 0 {
+		return false, nil // a chat row without a document binds nothing
+	}
+	doc, err := s.agentChatDoc(row)
+	if err != nil {
+		return false, err
+	}
+	var st ChatRunSettings
+	if len(doc.Settings) > 0 {
+		_ = json.Unmarshal(doc.Settings, &st) // tolerant: unreadable settings bind nothing
+	}
+	switch st.AgentSessionID {
+	case "":
+		return false, nil
+	case sess.ID:
+		return true, nil
+	}
+	next, err := s.routes.AgentSessionByID(ctx, st.AgentSessionID)
+	if gone, err := lookupGone(err); gone || err != nil {
+		return false, err
+	}
+	return next.ResumedFrom == sess.ID && next.ResumeMode == routing.AgentResumeState, nil
 }
 
 // lookupGone maps the error of an owner lookup: not found is gone, any other

@@ -105,7 +105,7 @@ func (h *Hub) settleAreaHold(ctx context.Context, id string, hold areaHold) {
 	d := h.d
 	if !hold.stopped && hold.containerID != "" && hold.instanceKey != "" {
 		sctx, cancel := context.WithTimeout(ctx, instanceStopTimeout)
-		err := d.Relay.StopInstance(sctx, hold.containerID, hold.instanceKey)
+		_, err := d.Relay.StopInstance(sctx, hold.containerID, hold.instanceKey)
 		cancel()
 		hold.stopped = err == nil
 	}
