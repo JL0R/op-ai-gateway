@@ -319,7 +319,8 @@ func TestMaskInstance(t *testing.T) {
 }
 
 // TestStopInstanceResult: a 204 is StopRemoved, the router's 404 instance_not_found is
-// StopNotFound without an error, a 404 for an unknown container and a 503 are errors.
+// StopNotFound without an error, a 404 for an unknown container and a 503 are errors
+// with StopUnknown.
 func TestStopInstanceResult(t *testing.T) {
 	status, reason := http.StatusNoContent, ""
 	var gotMethod, gotPath string
@@ -349,12 +350,12 @@ func TestStopInstanceResult(t *testing.T) {
 		t.Fatalf("404 instance_not_found = %v, %v", res, err)
 	}
 	status, reason = http.StatusNotFound, ""
-	if _, err := StopInstance(ctx, target, "k1"); !errors.Is(err, ErrContainerNotFound) {
-		t.Fatalf("404 unknown container = %v", err)
+	if res, err := StopInstance(ctx, target, "k1"); !errors.Is(err, ErrContainerNotFound) || res != StopUnknown {
+		t.Fatalf("404 unknown container = %v, %v", res, err)
 	}
 	status, reason = http.StatusServiceUnavailable, "final_push_failed"
 	var un *UnavailableError
-	if _, err := StopInstance(ctx, target, "k1"); !errors.As(err, &un) {
-		t.Fatalf("503 = %v", err)
+	if res, err := StopInstance(ctx, target, "k1"); !errors.As(err, &un) || res != StopUnknown {
+		t.Fatalf("503 = %v, %v", res, err)
 	}
 }

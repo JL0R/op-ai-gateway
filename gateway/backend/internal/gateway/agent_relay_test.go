@@ -233,8 +233,8 @@ func TestAgentRelayStopInstance404IsSuccess(t *testing.T) {
 	deletes := stub.deletes
 	stub.mu.Unlock()
 	var un *ErrAgentUnavailable
-	if _, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "start_timeout" {
-		t.Fatalf("503 = %v", err)
+	if res, err := relay.StopInstance(ctx, "ctr_agent", "abc123"); !errors.As(err, &un) || un.Reason != "start_timeout" || res != acphub.StopUnknown {
+		t.Fatalf("503 = %v, %v", res, err)
 	}
 	if len(deletes) < 2 || deletes[0] != "/c/ctr_agent/u/abc123" {
 		t.Fatalf("deletes = %v", deletes)

@@ -397,6 +397,7 @@ func newFakeRelay(t *testing.T) *fakeRelay {
 	return &fakeRelay{
 		t: t, script: func(int) agentScript { return agentScript{} }, byKey: map[string][]*fakeAgent{},
 		dialed: make(chan *fakeAgent, 16), dialTries: make(chan struct{}, 64), tailProbes: make(chan struct{}, 64),
+		stopResult: StopRemoved,
 	}
 }
 
@@ -504,7 +505,7 @@ func (r *fakeRelay) StopInstance(ctx context.Context, containerID, instanceKey s
 	}
 	if hang {
 		<-ctx.Done()
-		return StopNotFound, ctx.Err()
+		return StopUnknown, ctx.Err()
 	}
 	return result, stopErr
 }

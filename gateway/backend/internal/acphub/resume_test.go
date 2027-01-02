@@ -31,16 +31,26 @@ func TestEndSetsStateCleanOnRemovedStop(t *testing.T) {
 }
 
 // TestEndNotCleanOnNotFoundStop: a router that no longer knew the instance says nothing
-// about its saved state.
+// about its saved state, and neither does a result left at its zero value (StopUnknown).
 func TestEndNotCleanOnNotFoundStop(t *testing.T) {
-	f := newFixture(t, nil)
-	f.relay.setStopResult(StopNotFound)
-	s, _ := f.start()
-	if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
-		t.Fatal(err)
+	for _, res := range []StopResult{StopNotFound, StopUnknown} {
+		f := newFixture(t, nil)
+		f.relay.setStopResult(res)
+		s, _ := f.start()
+		if err := f.hub.Stop(f.ctx, s.ID, routing.AgentEndUserStopped); err != nil {
+			t.Fatal(err)
+		}
+		if f.row(s.ID).StateClean {
+			t.Fatalf("StateClean = true after a stop with result %d", res)
+		}
 	}
-	if f.row(s.ID).StateClean {
-		t.Fatal("StateClean = true after a not-found stop")
+}
+
+// TestStopResultZeroIsUnknown: an unset StopResult is StopUnknown, never a removal.
+func TestStopResultZeroIsUnknown(t *testing.T) {
+	var res StopResult
+	if res != StopUnknown || res == StopRemoved {
+		t.Fatalf("zero StopResult = %d, want StopUnknown", res)
 	}
 }
 

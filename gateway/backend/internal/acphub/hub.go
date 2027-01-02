@@ -82,9 +82,12 @@ type InstanceSpec struct {
 type StopResult int
 
 const (
+	// StopUnknown: no confirmed stop says what happened (the zero value, answered with
+	// an error); it counts as not clean, like StopNotFound.
+	StopUnknown StopResult = iota
 	// StopRemoved: the router stopped the instance, its final push is done and the
 	// instance is removed; the agent's state area is saved.
-	StopRemoved StopResult = iota
+	StopRemoved
 	// StopNotFound: the router had no such instance (stopped already); whether its state
 	// area was saved is unknown.
 	StopNotFound

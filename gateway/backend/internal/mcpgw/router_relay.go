@@ -268,9 +268,12 @@ const reasonInstanceNotFound = "instance_not_found"
 type StopResult int
 
 const (
+	// StopUnknown: the stop is not confirmed (the zero value, answered with an
+	// error); nothing is known about the instance or its state.
+	StopUnknown StopResult = iota
 	// StopRemoved: the router stopped the instance, its final push is done and
 	// the instance is removed (204 or 200).
-	StopRemoved StopResult = iota
+	StopRemoved
 	// StopNotFound: the router had no such instance (404 instance_not_found);
 	// it was stopped already, and whether its state was saved is unknown.
 	StopNotFound
@@ -282,11 +285,12 @@ const (
 // instance_not_found (stopped already). A 404 for an unknown container is
 // ErrContainerNotFound; a 503 (final_push_failed included: the instance is
 // gone but its area working copies have not pushed yet) an *UnavailableError.
+// Every error comes with StopUnknown.
 func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) (StopResult, error) {
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return StopNotFound, err
+		return StopUnknown, err
 	}
 	client := &http.Client{Transport: agentRouterTransport(target), CheckRedirect: noRedirects}
 	res, err := client.Do(req)
@@ -296,16 +300,16 @@ func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) 
 			if re.reason == reasonInstanceNotFound {
 				return StopNotFound, nil
 			}
-			return StopNotFound, ErrContainerNotFound
+			return StopUnknown, ErrContainerNotFound
 		}
-		return StopNotFound, routerFailure(err)
+		return StopUnknown, routerFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
 	case http.StatusNoContent, http.StatusOK:
 		return StopRemoved, nil
 	}
-	return StopNotFound, &routerError{status: res.StatusCode}
+	return StopUnknown, &routerError{status: res.StatusCode}
 }
 
 // routerFailure maps a router answer: 503 becomes an *UnavailableError with
