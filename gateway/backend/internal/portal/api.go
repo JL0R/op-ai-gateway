@@ -404,6 +404,7 @@ type API interface {
 	RevokeAgentSessionAreas(context.Context, string) error
 	AgentSessionsWithAreaKeys(context.Context) ([]string, error)
 	AgentSessionHasStateArea(context.Context, string, string) (bool, error)
+	PlanAgentResume(context.Context, auth.Token, string, routing.AgentSession, AgentStartPlan) (AgentResumePlan, error)
 	ProjectMemberAgentSessions(context.Context, string, string) ([]string, error)
 	ProjectAccessLostAgentSessions(context.Context) (map[string]string, error)
 	MintRunToken(context.Context, routing.AgentSession, time.Duration) (string, error)
