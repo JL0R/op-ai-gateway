@@ -140,10 +140,14 @@ type agentScript struct {
 	badNewResult    bool // session/new answers a result that does not decode
 	badLoadResult   bool // session/load answers a result that does not decode
 	replay          int  // session/update notifications sent before answering session/load
-	hangInit        bool // initialize is never answered
-	configOptions   string
-	startupFail     string
-	prompt          func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
+	// crashLoad makes the agent process end when session/load arrives (a state it cannot read).
+	crashLoad bool
+	// loadGate, when set, is waited on before session/load replays and answers.
+	loadGate      chan struct{}
+	hangInit      bool // initialize is never answered
+	configOptions string
+	startupFail   string
+	prompt        func(ctx context.Context, a *fakeAgent, req acp.PromptRequest) (any, *acp.RPCError)
 }
 
 // teeConn records every line the hub writes to the agent.
@@ -230,6 +234,19 @@ func (a *fakeAgent) count(method string) int {
 	return n
 }
 
+// callsOf returns the params of every recorded message with that method, in arrival order.
+func (a *fakeAgent) callsOf(method string) []json.RawMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []json.RawMessage
+	for _, c := range a.calls {
+		if c.method == method {
+			out = append(out, c.params)
+		}
+	}
+	return out
+}
+
 // waitFor blocks until a message with that method arrived.
 func (a *fakeAgent) waitFor(t *testing.T, method string) json.RawMessage {
 	t.Helper()
@@ -300,6 +317,13 @@ func (a *fakeAgent) HandleRequest(ctx context.Context, method string, params jso
 		if a.script.badLoadResult {
 			return []int{1, 2}, nil
 		}
+		if a.script.crashLoad {
+			a.kill()
+			return nil, &acp.RPCError{Code: acp.CodeInternal, Message: "gone"}
+		}
+		if a.script.loadGate != nil {
+			<-a.script.loadGate
+		}
 		for i := range a.script.replay {
 			a.update(ctx, fmt.Sprintf(`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old %d"}}`, i))
 		}
@@ -330,14 +354,16 @@ type fakeRelay struct {
 	mu        sync.Mutex
 	script    func(n int) agentScript
 	failDials int
-	dials     int
-	envs      []map[string]string
-	keys      []string
-	stops     []string
-	agents    []*fakeAgent
-	byKey     map[string][]*fakeAgent
-	dialed    chan *fakeAgent
-	dialTries chan struct{}
+	// leasedDials is how many dials (after failDials) are refused with ErrStateAreaLeased.
+	leasedDials int
+	dials       int
+	envs        []map[string]string
+	keys        []string
+	stops       []string
+	agents      []*fakeAgent
+	byKey       map[string][]*fakeAgent
+	dialed      chan *fakeAgent
+	dialTries   chan struct{}
 
 	// dialErr, when set, is every Dial's answer.
 	dialErr error
@@ -381,6 +407,11 @@ func (r *fakeRelay) Dial(ctx context.Context, containerID, instanceKey string, s
 		r.failDials--
 		r.mu.Unlock()
 		return nil, "", errDialRefused
+	}
+	if r.leasedDials > 0 {
+		r.leasedDials--
+		r.mu.Unlock()
+		return nil, "", fmt.Errorf("%w: area_leased", ErrStateAreaLeased)
 	}
 	if r.dialErr != nil {
 		err := r.dialErr

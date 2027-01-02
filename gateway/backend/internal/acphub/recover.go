@@ -6,6 +6,7 @@ package acphub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"op-ai-gateway/internal/acp"
 	"op-ai-gateway/internal/routing"
@@ -34,7 +35,8 @@ func (h *Hub) recoverAll(ctx context.Context) {
 			tpl = routing.AgentTemplate{ID: row.TemplateID}
 		}
 		s := newSession(h, tpl, tpl.ContainerID, row)
-		s.recovering = true
+		// The previous process may have dialed the instance: its state is not untouched.
+		s.recovering, s.dialed = true, true
 		h.mu.Lock()
 		h.sessions[row.ID] = s
 		h.mu.Unlock()
@@ -115,21 +117,36 @@ func (s *session) reattach(parent context.Context, rwc io.ReadWriteCloser, boot 
 		giveUp("the agent can neither load nor resume a session")
 		return
 	}
-	if !s.post(func() { s.replaying = true }) {
+	req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
+	cfg, err := s.loadSession(ctx, conn, method, req, false)
+	if errors.Is(err, ErrSessionEnded) {
 		return
 	}
-	var res struct {
-		ConfigOptions json.RawMessage `json:"configOptions"`
-	}
-	req := acp.LoadSessionRequest{SessionID: row.ACPSessionID, CWD: workspaceCWD, MCPServers: s.mcpServers(ctx, row, init, tok)}
-	if err := conn.Call(ctx, method, req, &res); err != nil {
+	if err != nil {
 		failed(err, method)
 		return
 	}
 	if parent.Err() != nil {
 		return
 	}
-	ready(row.ACPSessionID, res.ConfigOptions)
+	ready(row.ACPSessionID, cfg)
+}
+
+// loadSession sends method (session/load or session/resume) with req and returns the
+// config options of the answer. The updates the agent replays meanwhile are history, not
+// news: replaying is set on the session goroutine first, so onUpdate drops them (config
+// option updates are still taken) until the session is ready or the caller clears it.
+// resuming marks the load a state resume's (resumeLoading). ErrSessionEnded when the
+// session ended before the call.
+func (s *session) loadSession(ctx context.Context, conn *acp.Conn, method string, req acp.LoadSessionRequest, resuming bool) (json.RawMessage, error) {
+	if !s.post(func() { s.replaying, s.resumeLoading = true, resuming }) {
+		return nil, ErrSessionEnded
+	}
+	var res struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	err := conn.Call(ctx, method, req, &res)
+	return res.ConfigOptions, err
 }
 
 // recoverWindow is how long a recovery retries: min(idle timeout, 10 min).
@@ -192,6 +209,8 @@ const (
 	// detailStateAreaLeased: the instance could not start because another live run of
 	// the session holds its state area's lease.
 	detailStateAreaLeased = "the agent state is held by another run of this session"
+	// detailLoadFailed: a state resume's agent ended while loading the handed-over thread.
+	detailLoadFailed = "the agent could not load its earlier conversation"
 )
 
 // recoverLive recovers a live session whose relay to the agent process boot ended while

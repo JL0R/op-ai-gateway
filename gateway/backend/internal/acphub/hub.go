@@ -275,6 +275,9 @@ const (
 	recoverBackoffFirst = 2 * time.Second
 	recoverBackoffCap   = 60 * time.Second
 	recoverConcurrency  = 4
+	// stateLeaseWindow is how long a state resume's start retries a dial refused as
+	// leased: the previous run's lease TTL (30 s) plus margin.
+	stateLeaseWindow = 45 * time.Second
 )
 
 // instanceStopTimeout bounds the wait for an instance stop: the router answers once the
@@ -536,7 +539,7 @@ func (h *Hub) Launch(ctx context.Context, req StartRequest) (routing.AgentSessio
 
 	s := newSession(h, tpl, req.ContainerID, row)
 	s.startModelName = req.Model
-	s.resumeTranscript = req.Resume.Transcript
+	s.pendingContext = req.Resume.Transcript
 	if err := h.reserve(ctx, s); err != nil {
 		return routing.AgentSession{}, nil, err
 	}
