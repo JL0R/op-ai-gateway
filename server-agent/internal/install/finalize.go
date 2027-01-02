@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -24,12 +25,18 @@ const treeName = "tree"
 // appears outside .staging before every file matched the gateway manifest.
 // A binary whose op-package.json names an install script is checked against
 // this agent's script settings before anything moves, then runs its script
-// at the final path (installScripted).
+// at the final path (installScripted). An image copy pulls only its
+// platform's files (pullImage), is installed like a model and then handed
+// over (handOver); one whose record was already committed before a restart
+// is only handed over again.
 func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobReport, error) {
 	if st.wsl != nil {
 		return in.runWSLJob(ctx, st)
 	}
 	j := st.job
+	if j.imageRec != nil {
+		return in.handOver(ctx, st, *j.imageRec)
+	}
 	tree := path.Join(stagingDir, st.id, treeName)
 	if err := j.recoverTree(tree); err != nil {
 		return transfer.JobReport{}, err
@@ -58,7 +65,13 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 		}
 	}
 	if in.reservations != nil && st.resKey != "" {
-		in.reservations.Update(st.resKey, 0) // everything is written; the rename needs no space
+		// Everything is written; the rename needs no space. An image copy
+		// keeps Docker's unpacked estimate through its import.
+		var held int64
+		if st.kind == pkgfmt.KindImage {
+			held = padded(2 * j.spec.Image.Bytes)
+		}
+		in.reservations.Update(st.resKey, held)
 	}
 	j.setPhase(transfer.PhaseInstalling)
 	var abs, digest string
@@ -69,6 +82,13 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 	}
 	if err != nil {
 		return transfer.JobReport{}, err
+	}
+	if st.kind == pkgfmt.KindImage {
+		rec, ok := in.opts.Ledger.Committed(st.id)
+		if !ok {
+			return transfer.JobReport{}, &Error{Code: CodeRecordFailed, Err: errors.New("the image record is not committed")}
+		}
+		return in.handOver(ctx, st, rec)
 	}
 	specs := make([]transfer.FileSpec, len(files))
 	for i, f := range files {
@@ -82,6 +102,59 @@ func (in *Installer) runJob(ctx context.Context, st *jobState) (transfer.JobRepo
 		BytesTotal: p.BytesTotal,
 		Result:     &transfer.JobResult{Path: abs, Files: specs, SnapshotDigest: digest},
 	}, nil
+}
+
+// handOver gives the committed image record rec to Options.OnInstalled, with
+// phase importing (the hook may report preparing), and reports done once it
+// returned nil: the done report lists the record's files, the pulled ones.
+// An error removes the image again (RemoveImage) and fails the job with the
+// error's code (image.import_failed without one). A cancel keeps the record
+// when the installer closes, so the next start hands it over again
+// (admitImage), and removes it when the job left the document: nothing would
+// ever hand it over, and no image store knows it.
+func (in *Installer) handOver(ctx context.Context, st *jobState, rec Record) (transfer.JobReport, error) {
+	j := st.job
+	j.setPhase(transfer.PhaseImporting)
+	err := in.opts.OnInstalled(ctx, rec, *j.spec.Image, func(phase string) {
+		if phase == transfer.PhaseImporting || phase == transfer.PhasePreparing {
+			j.setPhase(phase)
+		}
+	})
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
+		if !in.isClosed() {
+			in.removeImageLogged(st.id)
+		}
+		return transfer.JobReport{}, ctx.Err()
+	default:
+		in.removeImageLogged(st.id)
+		return transfer.JobReport{}, codedError(err, CodeImageImportFailed)
+	}
+	files := make([]transfer.FileSpec, len(rec.Files))
+	for i, f := range rec.Files {
+		files[i] = transfer.FileSpec{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256}
+	}
+	n := recordBytes(rec)
+	return transfer.JobReport{
+		JobID: st.id, Phase: transfer.PhaseDone, BytesDone: n, BytesTotal: n,
+		Result: &transfer.JobResult{Path: rec.Path, Files: files},
+	}, nil
+}
+
+// isClosed reports whether Close was called.
+func (in *Installer) isClosed() bool {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	return in.closed
+}
+
+// removeImageLogged removes jobID's image record and files (RemoveImage) and
+// logs a failure (never a path): the record then stays, removable again.
+func (in *Installer) removeImageLogged(jobID string) {
+	if err := in.RemoveImage(jobID); err != nil {
+		slog.Warn("install: an image that was not handed over could not be removed", "job", jobID, "code", codedError(err, CodeIOFailed).Code)
+	}
 }
 
 // stagedDescriptor reads a binary's op-package.json from the extracted tree
@@ -143,8 +216,8 @@ func (in *Installer) checkScriptAllowed(d pkgfmt.Descriptor) error {
 }
 
 // buildTree fills tree with the verified staged package -- a binary's
-// archive extracted (phase extracting), a model's files assembled -- and
-// returns the files the install records.
+// archive extracted (phase extracting), a model's or an image's files
+// assembled -- and returns the files the install records.
 func (in *Installer) buildTree(ctx context.Context, st *jobState, tree string) ([]RecordFile, error) {
 	j := st.job
 	var files []RecordFile
@@ -158,7 +231,9 @@ func (in *Installer) buildTree(ctx context.Context, st *jobState, tree string) (
 	if err := j.assembleTree(tree); err != nil {
 		return nil, err
 	}
-	for _, f := range j.spec.Package.Files {
+	// A model records every manifest file, an image copy the files it pulled.
+	for _, i := range j.stagedIndexes() {
+		f := j.spec.Package.Files[i]
 		files = append(files, RecordFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256})
 	}
 	return files, nil
@@ -200,7 +275,8 @@ func (j *copyJob) setPhase(phase string) {
 // phase): it dials the source no more.
 func (j *copyJob) pastPull() bool {
 	switch j.Report().Phase {
-	case transfer.PhaseVerifying, transfer.PhaseExtracting, transfer.PhaseInstalling, transfer.PhaseScripting:
+	case transfer.PhaseVerifying, transfer.PhaseExtracting, transfer.PhaseInstalling, transfer.PhaseScripting,
+		transfer.PhaseImporting, transfer.PhasePreparing:
 		return true
 	}
 	return false
@@ -225,10 +301,10 @@ func (j *copyJob) scriptLog() string {
 	return log.String()
 }
 
-// recoverTree undoes a tree left by an interrupted earlier run: a model's
-// files that were already moved into it go back to their index names (so
-// their checkpoints still apply), then the tree is removed. A binary's tree
-// is simply removed; it is extracted again.
+// recoverTree undoes a tree left by an interrupted earlier run: a model's or
+// an image's files that were already moved into it go back to their index
+// names (so their checkpoints still apply), then the tree is removed. A
+// binary's tree is simply removed; it is extracted again.
 func (j *copyJob) recoverTree(tree string) error {
 	exists, err := pathExists(j.root, tree)
 	if err != nil {
@@ -237,7 +313,7 @@ func (j *copyJob) recoverTree(tree string) error {
 	if !exists {
 		return nil
 	}
-	if j.spec.Package.Kind == pkgfmt.KindModel {
+	if k := j.spec.Package.Kind; k == pkgfmt.KindModel || k == pkgfmt.KindImage {
 		if err := j.restoreMovedFiles(tree); err != nil {
 			return err
 		}
@@ -275,8 +351,8 @@ func (j *copyJob) restoreMovedFiles(tree string) error {
 // gateway manifest as it completed; this guards the step between pull and
 // the tree.
 func (j *copyJob) checkStaged() error {
-	for i, sf := range j.stagedFiles() {
-		fi, err := j.root.Lstat(sf.Staged)
+	for _, i := range j.stagedIndexes() {
+		fi, err := j.root.Lstat(j.stagedRel(i))
 		if err != nil || !fi.Mode().IsRegular() {
 			return &Error{Code: CodeIOFailed, Err: errors.New("a staged file is missing")}
 		}

@@ -23,6 +23,7 @@ const (
 // module guard and portal.ErrServerNotFound live in sharedErrorMap.
 var workloadContainerErrRows = []errRow{
 	{err: portal.ErrContainerImageDigestRequired, status: http.StatusBadRequest, code: "container.image_digest_required", msg: "the image must be pinned by a sha256 digest (name@sha256:<64 hex digits>)"},
+	{err: portal.ErrContainerImageReferenceInvalid, status: http.StatusBadRequest, code: "container.image_reference_invalid", msg: "a catalog image must be op-images.invalid/<name>@sha256:<64 hex digits>, without a tag"},
 	{err: portal.ErrContainerSlugInvalid, status: http.StatusBadRequest, code: "container.slug_invalid", msg: "the slug must be 2 to 63 lowercase letters, digits or hyphens and start with a letter or digit"},
 	{err: portal.ErrContainerSlugTaken, status: http.StatusBadRequest, code: "container.slug_taken", msg: "a container with this slug already exists"},
 	{err: portal.ErrContainerPortRequiredForOnDemand, status: http.StatusBadRequest, code: "container.port_required_for_on_demand", msg: "an on-demand container needs a port"},

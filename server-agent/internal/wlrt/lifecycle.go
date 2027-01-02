@@ -59,6 +59,10 @@ type ctr struct {
 	admitDue  time.Time // when that wait times out
 	restart   bool      // start again after the current stop (spec hash change)
 	removed   bool      // no longer in the document: stop, clean up, forget
+	// pending is the document's spec under a new spec hash, applied
+	// when_idle: it waits for c's first quiet moment (switchWhenQuiet)
+	// while c keeps the spec its container runs. nil when none.
+	pending *ContainerSpec
 
 	// attemptStarted: the latest attempt got as far as a started Docker
 	// container (a retry after it counts as a restart; a container that
@@ -216,6 +220,12 @@ func (r *Runtime) block(c *ctr) *blocked {
 	if ok, reason := ImagePermitted(c.spec.Image, r.o.AllowedImages, r.o.AllowGatewayImages); !ok {
 		return &blocked{StateNotPermitted, reason, ReasonNotPermitted}
 	}
+	if onReservedHost(c.spec.Image) && !canonicalDelivered(c.spec.Image) {
+		// The reserved host in another spelling (case, a port) or without
+		// a valid name and digest: no copy can ever deliver it, and it is
+		// never pulled.
+		return &blocked{StateNotPermitted, ReasonImageRefInvalid, ReasonNotPermitted}
+	}
 	if b := r.blockIsolation(c.spec.isolation()); b != nil {
 		return b
 	}
@@ -265,6 +275,7 @@ func (r *Runtime) reconcile(c *ctr) {
 	if c.busy {
 		return // re-run when the pipeline reports back
 	}
+	r.switchWhenQuiet(c)
 	b := r.block(c)
 	if c.dockerID != "" {
 		r.reconcileRunning(c, b)
@@ -467,6 +478,9 @@ func (r *Runtime) beginStart(c *ctr) {
 	if be.Kind() == IsolationVM && r.vmGC != nil {
 		job.imageGC = r.vmGC
 	}
+	if onReservedHost(spec.Image) {
+		job.images = r.o.Images
+	}
 	areas, wait := c.areaSpecs, c.areaWait
 	if c.parent == "" && len(spec.Volumes) > 0 && r.o.AreasDir != "" {
 		// A single-instance container's volumes, from the document.
@@ -528,10 +542,11 @@ func (res *startResult) closeStderr() {
 // policy, mounts (tests only) replacing the areas' mounts, leftoverOn, the
 // other backend holding a leftover of this id (nil when none) with
 // leftoverStrict (a failed sweep there fails the start: the entry has
-// volumes), and the waits before anything else: imageRemoval, a removal
-// of the image on this backend, and foreignSweep, a background sweep of
-// this id's leftover on another backend, each still in flight (nil when
-// none).
+// volumes), images, the image store a storage-delivered image is created
+// from (set only for one), and the waits before anything else:
+// imageRemoval, a removal of the image on this backend, and foreignSweep,
+// a background sweep of this id's leftover on another backend, each still
+// in flight (nil when none).
 type startJob struct {
 	id, network    string
 	image, auth    string
@@ -548,6 +563,7 @@ type startJob struct {
 	// imageGC is the vm backend's image collection in flight (gcVMImages).
 	imageGC      <-chan struct{}
 	foreignSweep <-chan struct{}
+	images       ImageStore
 }
 
 // startPipeline (off the owner): sweep leftovers of this id (first on the
@@ -676,17 +692,31 @@ func openMounts(ctx context.Context, job startJob) (*instanceAreas, []docker.Mou
 }
 
 // createOrPull creates the container; on a missing image it pulls the image
-// (reporting the pulling state through job.progress) and creates again.
+// (reporting the pulling state through job.progress) and creates again. A
+// Docker container of a storage-delivered image is created from the image
+// store instead and never pulled (createDelivered); the vm backend resolves
+// such an image from its local disk source (its Pull), in state starting.
 func createOrPull(ctx context.Context, d backend, job startJob, cfg docker.CreateConfig) (string, error) {
+	if d.Kind() == IsolationContainer && onReservedHost(job.image) {
+		return createDelivered(ctx, d, job, cfg)
+	}
 	dockerID, err := d.Create(ctx, job.network, cfg)
 	if docker.ReasonOf(err) != docker.ReasonNotFound {
 		return dockerID, err
 	}
-	job.progress(true)
+	// A delivered image on the vm backend resolves from its local disk
+	// source: no pulling state, and it is not recorded as pulled, so
+	// maybeRemoveImage leaves it to the image store.
+	pulling := !onReservedHost(job.image)
+	if pulling {
+		job.progress(true)
+	}
 	if err := d.Pull(ctx, job.image, job.auth); err != nil {
 		return "", err
 	}
-	job.progress(false)
+	if pulling {
+		job.progress(false)
+	}
 	return d.Create(ctx, job.network, cfg)
 }
 
@@ -880,6 +910,7 @@ func (r *Runtime) markRunning(c *ctr) {
 	r.cancel(&c.stableT)
 	c.stableT = r.after(stableRunThreshold, func() { c.stableT = nil; c.failures = 0 })
 	r.serveWaiters(c)
+	r.settleWhenQuiet(c) // up with nobody to serve: a pending spec takes over
 }
 
 func (r *Runtime) readinessTimedOut(c *ctr, gen uint64) {
@@ -1005,6 +1036,7 @@ func (r *Runtime) stopDone(c *ctr, gen uint64, err error) {
 		r.setState(c, StateStopped, why.reason)
 	}
 	r.maybeRemoveImage(r.backendOf(c), image)
+	r.collectImages() // the image it ran may be the store's and no longer wanted
 	if c.leftover {
 		// Docker refused part of the cleanup: a later sweep (this timer, or
 		// the next start's own) collects it, never a tight retry loop.
@@ -1121,12 +1153,16 @@ func (c *ctr) exitCodeIf(code int) *int {
 	return &code
 }
 
-// scanIdle stops on_demand containers idle for their idle timeout with no
-// pin (in-flight request or open connection) and no waiter.
+// scanIdle applies what waits for a quiet container (switchWhenQuiet) and
+// stops on_demand containers idle for their idle timeout with no pin
+// (in-flight request or open connection) and no waiter.
 func (r *Runtime) scanIdle() {
 	now := r.clk.Now()
 	for _, id := range r.sortedIDs() {
 		c := r.ctrs[id]
+		if c == nil || r.settleWhenQuiet(c) {
+			continue // (forgotten meanwhile, or switched)
+		}
 		if c.state != StateRunning || c.busy || c.protected() || c.spec.Mode != modeOnDemand {
 			continue
 		}
@@ -1159,6 +1195,9 @@ func (r *Runtime) maybeRemoveImage(be backend, image string) {
 	for _, c := range r.ctrs {
 		if !c.removed && c.spec.Image == image && c.spec.isolation() == key.kind {
 			return
+		}
+		if n := c.pending; n != nil && n.Image == image && n.isolation() == key.kind {
+			return // the image a pending switch starts
 		}
 		if held := r.backendOf(c); c.runningImage == image && held != nil && held.Kind() == key.kind {
 			return
@@ -1211,6 +1250,7 @@ func (r *Runtime) forget(c *ctr) {
 	for _, be := range []backend{r.dockerBE, r.vmBackend()} {
 		r.maybeRemoveImage(be, c.spec.Image)
 	}
+	r.collectImages()
 	if c.parent == "" && c.removed && c.spec.isolation() == IsolationVM {
 		// Its image may have been prepared by an earlier agent process,
 		// which maybeRemoveImage never touches.
@@ -1218,12 +1258,14 @@ func (r *Runtime) forget(c *ctr) {
 	}
 }
 
-// gcVMImages collects the vm backend's images that no current vm entry and
-// no instance held on the vm backend names, including those an earlier agent
-// process prepared (vm.Backend.GCImages; it never removes an image a created
-// VM uses or one being prepared). A vm start that begins meanwhile waits for
-// it (startJob.imageGC). One runs at a time; asked again meanwhile, it runs
-// once more afterwards with the then current entries.
+// gcVMImages collects the vm backend's images that no current vm entry, no
+// instance held on the vm backend and no held image of the document
+// (Document.HeldImages: a next or rollback image prepared ahead) names,
+// including those an earlier agent process prepared (vm.Backend.GCImages;
+// it never removes an image a created VM uses or one being prepared). A vm
+// start that begins meanwhile waits for it (startJob.imageGC). One runs at
+// a time; asked again meanwhile, it runs once more afterwards with the then
+// current entries.
 func (r *Runtime) gcVMImages() {
 	gc, ok := r.vmBackend().(imageCollector)
 	if !ok || !r.vmSwept {
@@ -1238,8 +1280,16 @@ func (r *Runtime) gcVMImages() {
 		if !c.removed && c.spec.isolation() == IsolationVM && c.spec.Image != "" {
 			keep = append(keep, c.spec.Image)
 		}
+		if n := c.pending; n != nil && n.isolation() == IsolationVM && n.Image != "" {
+			keep = append(keep, n.Image)
+		}
 		if held := r.backendOf(c); held != nil && held.Kind() == IsolationVM && c.runningImage != "" {
 			keep = append(keep, c.runningImage)
+		}
+	}
+	for _, h := range r.heldImages {
+		if h.Image != "" {
+			keep = append(keep, h.Image)
 		}
 	}
 	slices.Sort(keep)

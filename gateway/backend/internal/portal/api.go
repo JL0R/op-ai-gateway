@@ -346,6 +346,32 @@ type API interface {
 	SetVendorAccountAdminGroups(context.Context, auth.Token, string, []string) (VendorAccountDTO, error)
 	SetWorkloadKinds(context.Context, auth.Token, string, []routing.WorkloadKind) (ServerDTO, error)
 	ListWorkloadContainers(context.Context, auth.Token) ([]WorkloadContainerDTO, error)
+	WorkloadImages(context.Context, auth.Token) ([]WorkloadImageDTO, error)
+	WorkloadImage(context.Context, auth.Token, string) (WorkloadImageDetailDTO, error)
+	WorkloadImageRollout(context.Context, auth.Token, string, string, ImageRolloutRequest, bool) ([]ImageRolloutTargetDTO, error)
+	WorkloadImageChoices(context.Context, auth.Token) ([]WorkloadImageChoiceDTO, error)
+	PreviewWorkloadImageSwitch(context.Context, auth.Token, ImageSwitchRequest) ([]ImageSwitchPreviewDTO, error)
+	ApplyWorkloadImageSwitch(context.Context, auth.Token, ImageSwitchRequest) ([]WorkloadImageSwitchDTO, error)
+	RollbackWorkloadImageSwitch(context.Context, auth.Token, string) (WorkloadImageSwitchDTO, error)
+	ForceWorkloadImageSwitch(context.Context, auth.Token, string) (WorkloadImageSwitchDTO, error)
+	ApplyQueuedImageSwitches(context.Context, time.Time) error
+	AutoSwitchWorkloadImages(context.Context, time.Time) error
+	ConfirmIdleImageSwitches(context.Context, time.Time) error
+	RollBackFailedImageSwitches(context.Context, time.Time) error
+	PreCopyWorkloadImages(context.Context, time.Time) error
+	DetectWorkloadImageStalls(context.Context, time.Time) error
+	HealWorkloadImageDrift(context.Context, time.Time) error
+	PlanReferenceImageImports(context.Context, ReferenceImageManifest, time.Time) ([]ReferenceImageImport, error)
+	SettleReferenceImageImports(context.Context, time.Time) ([]ReferenceImageImport, error)
+	NoteReferenceImageImport(context.Context, string, error, time.Time)
+	NoteReferenceManifestInvalid(time.Time)
+	ReferenceImportUploadTarget(context.Context, string, string) (StorageListenerTarget, error)
+	WorkloadImageImports(context.Context, auth.Token) (WorkloadImageImportsDTO, error)
+	RequestReferenceImageImport(context.Context, auth.Token) error
+	SetStorageServerWorkloadImages(context.Context, auth.Token, string, bool) error
+	WorkloadImageProblems(context.Context, auth.Token) ([]WorkloadImageProblemDTO, error)
+	RetryWorkloadImageProblem(context.Context, auth.Token, string) error
+	DismissWorkloadImageProblem(context.Context, auth.Token, string) error
 	CreateAgentTemplate(context.Context, auth.Token, AgentTemplateInput) (AgentTemplateDTO, error)
 	GetAgentTemplate(context.Context, auth.Token, string) (AgentTemplateDTO, error)
 	AgentTemplatesForManager(context.Context, auth.Token) ([]AgentTemplateDTO, error)

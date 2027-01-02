@@ -77,6 +77,13 @@ type AgentWorkloadContainerDTO struct {
 	// isolation: its own setting or the server's policy) and omitted for a
 	// container. Part of SpecHash only when set, so a container keeps its hash.
 	Isolation string `json:"isolation,omitempty"`
+	// Apply is "when_idle" while an image switch of a generic or MCP
+	// definition waits for the container's first quiet moment
+	// (waitingIdleImageSwitches): the agent keeps the running container on
+	// the old spec until then. It is set only for an agent declaring
+	// AgentFeatureWorkloadImageApplyWhenIdle and omitted otherwise, so any
+	// other agent's document is unchanged. Not part of SpecHash.
+	Apply string `json:"apply,omitempty"`
 	// credentialEnvs is a per_user server's credential declarations as sorted
 	// "name=env" pairs. It is not sent (the agent learns the values from the
 	// request that creates an instance) but is part of SpecHash: a field
@@ -98,6 +105,14 @@ type AgentWorkloadDocumentDTO struct {
 	// IsolationPolicy is "vm" while the server's policy is vm only (the agent
 	// refuses any entry that is not vm), omitted for the default container.
 	IsolationPolicy string `json:"isolation_policy,omitempty"`
+	// HeldImages are the storage-delivered images the agent keeps beyond
+	// the containers' own (heldImagesFor), ImageNames the catalogued image
+	// names it reports an allowlist verdict for (catalogImageNames). Both
+	// are set only for an agent declaring AgentFeatureWorkloadImages and
+	// omitted when empty, so any other agent's document is unchanged; they
+	// enter the ETag, never a spec_hash.
+	HeldImages []AgentHeldImageDTO `json:"held_images,omitempty"`
+	ImageNames []string            `json:"image_names,omitempty"`
 	// AwaitsAgentFeatures marks a document derived while the agent's feature
 	// declaration is unknown (after a gateway start): it is held (503), never
 	// served, and never part of the wire form.
@@ -602,10 +617,17 @@ func workloadContainerEntry(c routing.WorkloadContainer, secrets map[string]stri
 }
 
 // budgetContainerEntry is c's document entry for the budget: the entry with
-// its volumes at their largest (budgetVolumes), run as a vm (the longer form,
-// whatever the server's policy turns into).
+// its volumes at their largest (budgetVolumes), run as a vm and, when it can
+// ever carry it, waiting for an idle moment (the longer forms, whatever the
+// server's policy and the image switches turn into).
 func (s *Service) budgetContainerEntry(ctx context.Context, c routing.WorkloadContainer, secrets map[string]string, registry string, areas volumeAreaIndex) (AgentWorkloadContainerDTO, error) {
 	e := workloadContainerEntry(c, secrets, registry, routing.WorkloadIsolationVM)
+	// Only a generic or MCP entry carries apply, and only for an agent
+	// declaring the feature (addApplyWhenIdle); one whose declaration is not
+	// known yet may turn out to.
+	if !isAgentDefinition(c) && !s.agentLacks(c.ServerID, AgentFeatureWorkloadImageApplyWhenIdle) {
+		e.Apply = workloadApplyWhenIdle
+	}
 	perUser := false
 	if len(c.Volumes) > 0 {
 		var err error
@@ -723,6 +745,11 @@ func (s *Service) checkWorkloadDocumentBudget(ctx context.Context, serverID stri
 		return err
 	}
 	doc.Containers = append(doc.Containers, e)
+	// The image keys of a feature agent, for the definitions after the write.
+	after := slices.DeleteFunc(slices.Clone(defs), func(c routing.WorkloadContainer) bool { return c.ID == next.ID })
+	if err := s.addWorkloadImageKeys(ctx, serverID, append(after, next), &doc); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -776,6 +803,11 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 		return AgentWorkloadDocumentDTO{}, err
 	}
 	if !docker && !vm {
+		// No containers run, but a feature agent still keeps what is
+		// delivered and pinned (addWorkloadImageKeys).
+		if err := s.addWorkloadImageKeys(ctx, serverID, nil, &doc); err != nil {
+			return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
+		}
 		doc.ETag = agentWorkloadDocumentETag(doc)
 		return doc, nil
 	}
@@ -802,6 +834,12 @@ func (s *Service) AgentWorkloadDocument(ctx context.Context, serverID string) (A
 			return AgentWorkloadDocumentDTO{}, err
 		}
 		doc.Containers = append(doc.Containers, entry)
+	}
+	if err := s.addWorkloadImageKeys(ctx, serverID, defs, &doc); err != nil {
+		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload images: %w", err)
+	}
+	if err := s.addApplyWhenIdle(ctx, serverID, &doc); err != nil {
+		return AgentWorkloadDocumentDTO{}, fmt.Errorf("workload image switches: %w", err)
 	}
 	doc.ETag = agentWorkloadDocumentETag(doc)
 	return doc, nil

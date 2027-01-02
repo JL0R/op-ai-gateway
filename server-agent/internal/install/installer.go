@@ -11,8 +11,12 @@
 // .staging. Every install is recorded two-phase in the agent's install ledger
 // (Begin before the rename, Commit after it); the ledger's committed records
 // are the installed-package inventory, and a delete entry of the document
-// removes exactly the files (and then empty directories) a record lists. The
-// Installer is a transfer.Consumer.
+// removes exactly the files (and then empty directories) a record lists. A
+// workload server's agent takes image copies the same way into its image
+// root, pulling only its own platform's blobs, records each as a ledger
+// record of kind image (never listed as an installed package) and hands it
+// to the image store (Options.OnInstalled). The Installer is a
+// transfer.Consumer.
 package install
 
 import (
@@ -22,6 +26,7 @@ import (
 	"fmt"
 	"log/slog"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/transfer"
 	"os"
@@ -217,9 +222,47 @@ type Options struct {
 	// (<dir>/.blobs, blobs.go), so identical files of different packages
 	// are stored once. WSL targets and scripted packages are never linked.
 	DedupHardlinks bool
-	RetryBudget    time.Duration
-	Now            func() time.Time
+	// ImagesDir is the image root of a workload server (workload_image_dir):
+	// an image copy (package kind image) pulls its platform's blobs into
+	// <ImagesDir>/.staging/<job> and installs them at
+	// <ImagesDir>/<name>/<version> as a ledger record of kind image, which
+	// is then handed to OnInstalled. Empty: image copies fail
+	// copy.kind_not_configured. Image records are no installed packages:
+	// the inventory leaves them out and a document delete refuses them
+	// (install.image_not_deletable); their lifetime belongs to the image
+	// store (RemoveImage). Never linked (DedupHardlinks does not apply).
+	ImagesDir string
+	// ImageCheck admits an image copy before any byte moves (the agent's
+	// allowlist, the host platform, a workload backend); nil admits. Its
+	// error's code (ErrorCode) is the job's: image.not_allowed,
+	// image.no_platform or copy.kind_not_configured.
+	ImageCheck ImageCheck
+	// OnInstalled hands an installed image record to the workload runtime's
+	// image store (the Docker or VM import). It runs in the job's flow after
+	// the commit, with phase importing; the job reports done only once it
+	// returned nil. An error removes the image again (RemoveImage) and fails
+	// the job with its code (image.import_failed without one). nil: image
+	// copies fail copy.kind_not_configured (there is nothing to hand them
+	// to).
+	OnInstalled OnInstalledFunc
+	// ImageHeld reports whether the image store still holds the image the
+	// committed image record of jobID delivered. A new image copy whose
+	// final path holds another job's record whose image is not held
+	// replaces that record (replaceGoneImage); nil holds every image, so
+	// such a copy fails install.target_exists.
+	ImageHeld   func(jobID string) bool
+	RetryBudget time.Duration
+	Now         func() time.Time
 }
+
+// ImageCheck admits an image copy (Options.ImageCheck): nil admits, an error
+// refuses it with the error's code.
+type ImageCheck func(spec transfer.CopyJob) error
+
+// OnInstalledFunc hands the committed image record rec of a copy delivering
+// img to the image store (Options.OnInstalled). phase sets the job's
+// reported phase (importing, preparing).
+type OnInstalledFunc func(ctx context.Context, rec Record, img transfer.ImageCopy, phase func(string)) error
 
 // PackageLedger is the install ledger as the installer uses it. Its lock is a
 // leaf: the installer calls it under installMu (never under mu, so a ledger
@@ -419,6 +462,9 @@ type Installer struct {
 	// whose worker has not stopped yet: a delete of their package still
 	// waits for them (verifyStopsLocked).
 	stopping map[*verifyState]struct{}
+	// docCopies are the ids of every copy the last document names, set
+	// before its new copies are admitted (replaceGoneImage).
+	docCopies map[string]struct{}
 }
 
 // New opens the configured install dirs and creates their .staging dirs.
@@ -488,10 +534,11 @@ func withDefaults(opts Options) Options {
 }
 
 // openRoots opens each configured install dir (creating it and its
-// .staging), with its content store, and warns about a dir other accounts
-// may write to.
+// .staging), with its content store, and the images root (without one:
+// images are never linked), and warns about a dir other accounts may write
+// to.
 func (in *Installer) openRoots() error {
-	for kind, dir := range map[string]string{pkgfmt.KindBinary: in.opts.BinariesDir, pkgfmt.KindModel: in.opts.ModelsDir} {
+	for kind, dir := range map[string]string{pkgfmt.KindBinary: in.opts.BinariesDir, pkgfmt.KindModel: in.opts.ModelsDir, pkgfmt.KindImage: in.opts.ImagesDir} {
 		if dir == "" {
 			continue
 		}
@@ -500,7 +547,9 @@ func (in *Installer) openRoots() error {
 			return fmt.Errorf("install: open %s dir: %w", kind, err)
 		}
 		in.roots[kind] = r
-		in.blobs[kind] = newInstallBlobs(r)
+		if kind != pkgfmt.KindImage {
+			in.blobs[kind] = newInstallBlobs(r)
+		}
 		if writableByOthers(dir) {
 			// The setting, never the path: log lines may leave the host.
 			warnf("install: the install directory is writable by other accounts; "+
@@ -516,6 +565,7 @@ func (in *Installer) openRoots() error {
 var installDirSetting = map[string]string{
 	pkgfmt.KindBinary: "install_binaries_dir",
 	pkgfmt.KindModel:  "install_models_dir",
+	pkgfmt.KindImage:  "workload_image_dir",
 }
 
 // warnf logs a startup warning (tests replace it).
@@ -616,6 +666,17 @@ type copyJob struct {
 	// mesh or LAN address, another port). spec.Source is never read after
 	// admission.
 	src transfer.SourceEndpoint
+
+	// pullSet is an image copy's files to pull, by manifest index: the
+	// layout files, the index and manifest blobs and, once the manifest was
+	// read, its config and layers (pullImage). nil means every manifest
+	// file (binaries and models, and an image copy before its pull).
+	// Written by the worker only.
+	pullSet []int
+	// imageRec is this image copy's committed record found at admission (the
+	// agent stopped between the commit and the end of the hand-over): the
+	// worker skips the pull and hands it over again. nil otherwise.
+	imageRec *Record
 }
 
 // newCopyJob validates spec and binds it to the install dir of its kind.
@@ -623,11 +684,13 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 	if !pkgfmt.ValidSegment(spec.JobID) {
 		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("invalid job id")}
 	}
-	if k := spec.Package.Kind; k != pkgfmt.KindBinary && k != pkgfmt.KindModel {
+	if k := spec.Package.Kind; k != pkgfmt.KindBinary && k != pkgfmt.KindModel && k != pkgfmt.KindImage {
 		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
 	}
 	root := in.roots[spec.Package.Kind]
-	if root == nil {
+	// An image copy without an images root fails at admission, after the
+	// image check (admitImage).
+	if root == nil && spec.Package.Kind != pkgfmt.KindImage {
 		return nil, &Error{Code: CodeKindNotConfigured, Err: fmt.Errorf("no install dir for kind %q", spec.Package.Kind)}
 	}
 	files := spec.Package.Files
@@ -646,7 +709,129 @@ func (in *Installer) newCopyJob(spec transfer.CopyJob) (*copyJob, error) {
 			return nil, &Error{Code: CodeInvalidJob, Err: errors.New("binary package needs one archive file of a known format")}
 		}
 	}
-	return &copyJob{in: in, spec: spec, root: root, src: spec.Source, progress: Progress{Phase: "queued", BytesTotal: total}}, nil
+	if spec.Package.Kind == pkgfmt.KindImage {
+		if err := validateImageSpec(spec); err != nil {
+			return nil, err
+		}
+	} else if spec.Image != nil {
+		return nil, &Error{Code: CodeInvalidJob, Err: errors.New("image fields on a copy of another kind")}
+	}
+	j := &copyJob{in: in, spec: spec, root: root, src: spec.Source, progress: Progress{Phase: "queued", BytesTotal: total}}
+	j.progress.BytesTotal = j.plannedBytes()
+	return j, nil
+}
+
+// validateImageSpec checks an image copy beyond the manifest: its image
+// fields (one accepted platform, the same as the package's; a valid image
+// name, version segment and digests; a size within the image limit), no
+// category, variant, shared or
+// dependency fields, a native target, and a manifest of layout files only
+// (oci-layout, index.json, blobs/sha256/<hex> whose SHA-256 is its name) that
+// holds the layout files and the blobs of the index, the manifest and the
+// config.
+func validateImageSpec(spec transfer.CopyJob) error {
+	if err := validateImageCopyFields(spec); err != nil {
+		return err
+	}
+	p, img := spec.Package, spec.Image
+	bad := invalidImageJob
+	rels := make(map[string]bool, len(p.Files))
+	for _, f := range p.Files {
+		if !imageLayoutRel(f.RelPath) {
+			return bad("image file outside the OCI layout")
+		}
+		if h, ok := strings.CutPrefix(f.RelPath, imageBlobDir); ok && f.SHA256 != h {
+			return bad("image blob whose checksum is not its name")
+		}
+		rels[f.RelPath] = true
+	}
+	for _, rel := range []string{imageLayoutFile, imageIndexFile, blobRel(img.IndexDigest), blobRel(img.ManifestDigest), blobRel(img.ConfigDigest)} {
+		if rel == "" || !rels[rel] {
+			return bad("image copy without its layout, index, manifest or config")
+		}
+	}
+	return nil
+}
+
+// invalidImageJob is the invalid_job error of an image copy with msg.
+func invalidImageJob(msg string) error { return &Error{Code: CodeInvalidJob, Err: errors.New(msg)} }
+
+// validateImageCopyFields checks the image fields of an image copy and the
+// package fields it may not have (validateImageSpec), not its files.
+func validateImageCopyFields(spec transfer.CopyJob) error {
+	p, img := spec.Package, spec.Image
+	bad := invalidImageJob
+	switch {
+	case img == nil:
+		return bad("image copy without its image fields")
+	case p.Platform != img.Platform || (img.Platform != "linux/amd64" && img.Platform != "linux/arm64"):
+		return bad("image copy without an accepted platform")
+	case !validImageName(p.Name, img.IndexDigest) || !pkgfmt.ValidSegment(p.Version):
+		return bad("invalid image name, version or index digest")
+	case p.Category != "" || p.Variant != "" || p.Shared || spec.AsDependency || len(spec.Dependencies) > 0:
+		return bad("image copy with category, variant or shared package fields")
+	case spec.Target != "" && spec.Target != TargetNative:
+		return bad("image copy into a WSL target")
+	case img.IndexDigest == img.ManifestDigest || img.IndexDigest == img.ConfigDigest || img.ManifestDigest == img.ConfigDigest:
+		return bad("image copy whose index, manifest and config are not distinct")
+	case img.Bytes < 0 || img.Bytes > ociimage.DefaultLimits.MaxTotalBytes:
+		// Bounded by the image limit, so the reservation (twice the bytes
+		// on top of the pulled ones) never overflows.
+		return bad("image size out of range")
+	}
+	return nil
+}
+
+// The files of an OCI image layout as a storage server keeps it.
+const (
+	imageLayoutFile = "oci-layout"
+	imageIndexFile  = "index.json"
+	imageBlobDir    = "blobs/sha256/"
+)
+
+// validImageName reports whether name is an image name and indexDigest a
+// sha256 digest, as an op-images.invalid reference accepts them.
+func validImageName(name, indexDigest string) bool {
+	_, _, ok := ociimage.ParseImageRef(ociimage.ImageRef(name, indexDigest))
+	return ok
+}
+
+// imageLayoutRel reports whether rel is a file of an OCI image layout:
+// oci-layout, index.json or blobs/sha256/<64 lowercase hex>.
+func imageLayoutRel(rel string) bool {
+	if rel == imageLayoutFile || rel == imageIndexFile {
+		return true
+	}
+	h, ok := strings.CutPrefix(rel, imageBlobDir)
+	return ok && pkgfmt.ValidSHA256(h)
+}
+
+// blobRel is the layout rel_path of the blob with a sha256 digest
+// ("sha256:<hex>"), "" for anything else.
+func blobRel(digest string) string {
+	h, ok := strings.CutPrefix(digest, "sha256:")
+	if !ok || !pkgfmt.ValidSHA256(h) {
+		return ""
+	}
+	return imageBlobDir + h
+}
+
+// plannedBytes is the manifest bytes the job pulls: every file's, or for an
+// image copy the layout files, the index blob and its platform's bytes
+// (ImageCopy.Bytes: manifest, config and layers), until its pull knows the
+// exact set (pullImage).
+func (j *copyJob) plannedBytes() int64 {
+	var n int64
+	img := j.spec.Image
+	for _, f := range j.spec.Package.Files {
+		if img == nil || f.RelPath == imageLayoutFile || f.RelPath == imageIndexFile || f.RelPath == blobRel(img.IndexDigest) {
+			n += f.Size
+		}
+	}
+	if img != nil {
+		n += img.Bytes
+	}
+	return n
 }
 
 // validateManifestFiles checks every manifest file (size, lowercase hex
@@ -710,7 +895,10 @@ func (j *copyJob) setSource(src transfer.SourceEndpoint) {
 // (the sealed cache could not be opened after a restart) never dials: it stays
 // queued until a document carrying the secret replaces it. pull returns
 // CodeSecretMissing for such a job.
-func (j *copyJob) Runnable() bool { return j.spec.Secret != "" }
+//
+// An image copy that resumes its hand-over (imageRec) dials nothing and is
+// always runnable.
+func (j *copyJob) Runnable() bool { return j.imageRec != nil || j.spec.Secret != "" }
 
 // Report returns the current progress snapshot.
 func (j *copyJob) Report() Progress {
@@ -737,11 +925,26 @@ type StagedFile struct {
 }
 
 // stagedFiles lists every manifest file's staged path (index order) for the
-// finalize step, which builds the rel_path tree from it.
+// finalize step, which builds the rel_path tree from it. An image copy's
+// pull narrows it to the files it pulled (pullSet).
 func (j *copyJob) stagedFiles() []StagedFile {
-	out := make([]StagedFile, len(j.spec.Package.Files))
-	for i, f := range j.spec.Package.Files {
-		out[i] = StagedFile{Staged: j.stagedRel(i), RelPath: f.RelPath}
+	idx := j.stagedIndexes()
+	out := make([]StagedFile, len(idx))
+	for k, i := range idx {
+		out[k] = StagedFile{Staged: j.stagedRel(i), RelPath: j.spec.Package.Files[i].RelPath}
+	}
+	return out
+}
+
+// stagedIndexes are the manifest indexes of the files the job stages: all of
+// them, or an image copy's pullSet once its pull narrowed it.
+func (j *copyJob) stagedIndexes() []int {
+	if j.pullSet != nil {
+		return j.pullSet
+	}
+	out := make([]int, len(j.spec.Package.Files))
+	for i := range out {
+		out[i] = i
 	}
 	return out
 }

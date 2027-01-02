@@ -20,7 +20,7 @@ func workloadContainerFixture(id, slug, serverID string, now time.Time) routing.
 		MemoryMB: 512, CPUMillis: &cpu, Mode: routing.WorkloadModeOnDemand, AdminState: routing.WorkloadAdminForceStopped,
 		IdleTimeoutSeconds: 600, StartupTimeoutSeconds: 90, RegistryAuth: "enc:registry",
 		CreatedBy: "usr_a", CreatedAt: now, UpdatedAt: now, WorkloadType: routing.WorkloadTypeMcp,
-		Isolation: routing.WorkloadIsolationVM,
+		Isolation: routing.WorkloadIsolationVM, ImageAutoUpdate: true,
 		Volumes: []routing.WorkloadVolume{
 			{Name: "data", MountPath: "/var/lib/data", Pause: true, PreSnapshot: []string{"pg_dump", "-f", "/var/lib/data/dump.sql"}, SyncIntervalSeconds: 60},
 			{Name: "cache", MountPath: "/srv/cache", SyncIntervalSeconds: 300},

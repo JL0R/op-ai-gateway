@@ -94,7 +94,7 @@ definition is then stored and reads `docker_not_enabled` ([§1.6](#16-the-effect
 | `slug` | Set on create only, never changed: 2 to 63 characters of `[a-z0-9-]`, starting with a letter or digit, unique across the gateway (`container.slug_invalid`, `container.slug_taken`). It names the container URL |
 | `name` | Free text; an empty name becomes the slug, on create and on update alike |
 | `server_id` | The workload server it runs on; the caller needs the workload right on it (`404 server.not_found` otherwise). Moving a definition to another server needs the workload right on both |
-| `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`) |
+| `image` | Must end in `@sha256:<64 lowercase hex>` and contain no whitespace (`container.image_digest_required`). On the reserved host `op-images.invalid` it must be exactly `op-images.invalid/<name>@sha256:<64 lowercase hex>`, the reference of a catalogued image, else `container.image_reference_invalid` ([Workload Images §1](workload-images.md#1-the-reference-form)) |
 | `port` | The container port the URL proxies to, 1 to 65535 (`container.port_invalid`), or `null` for a container without a URL. Required for `on_demand` (`container.port_required_for_on_demand`) |
 | `health_path` | Optional, must start with `/` (`container.health_path_invalid`); the readiness probe ([§3.4](#34-lifecycle)) |
 | `args`, `env` | The command arguments and the plain environment; env names match `[A-Za-z_][A-Za-z0-9_]{0,127}` (`container.env_invalid`). An env value may hold at most 32 KiB and all arguments together 32 KiB (`container.document_too_large`, [§1.7](#17-size-limits)) |
@@ -274,6 +274,17 @@ whole document each time:
   container (`force_stopped`, or `manual` without `force_running`) carries the area id only: no DEK, secret,
   targets or lease holder, so the keys are not in the agent's on-disk document cache for it; the start brings them
   back with the new document. The document is `Cache-Control: no-store` like the secrets it carries.
+- **`held_images`** and **`image_names`** are sent only to an agent that declares `workload_images`
+  ([Workload Images §12](workload-images.md#12-held-images-and-collection)): the storage-delivered
+  references the agent must keep although no entry names them (`{image, reason}`, reason `next` or `rollback`),
+  and the catalogued image names it reports its allowlist verdict for. Both are omitted otherwise,
+  so the document of any other agent is byte for byte unchanged; neither enters a `spec_hash`, both
+  enter the ETag. A server without an enabled kind still carries them (and no containers).
+- **`apply`** (`"when_idle"`) is set on a generic or MCP entry while an automatic image switch of
+  its definition waits for the container to be idle, and only for an agent that declares
+  `workload_image_apply_when_idle` ([§3.4](#34-lifecycle),
+  [Workload Images §17.3](workload-images.md#173-who-waits-the-idle-rules-per-kind)); it is omitted
+  otherwise, so no other document changes. It never enters a `spec_hash`; it enters the ETag.
 - **`spec_hash`** covers what the Docker config is built from: id, image, port, args, env, secret
   values, memory and CPU, and the isolation when it is `vm` (so a container entry hashes as before and a
   switch between container and VM recreates the instance). Changing any of them makes the agent recreate
@@ -379,6 +390,17 @@ tag and digest stripped and the Docker Hub prefixes `docker.io/` and `library/` 
 digest is a startup error. Both settings are file and environment only: no gateway document can widen
 them. The gateway validates the digest too, but the agent's check is the one that counts.
 
+**The reserved host is never pulled.** An image on `op-images.invalid`, the host of
+[Workload Images](workload-images.md#1-the-reference-form), passes the same two checks on the reference as named
+(its allowlist entry is the repository `op-images.invalid/<name>`). It is then started only from
+the agent's image store: a Docker container is created from the image ID the store imported, and a
+VM resolves it from the backend's disk source. Neither Docker nor the OCI pull is ever asked for
+that host, in any spelling (the host compared without case and without a port). A reference on
+that host that is not exactly `op-images.invalid/<name>@sha256:<64 hex>` is `not_permitted` with
+reason `image_ref_invalid`; an image the store does not hold is `backoff` with reason
+`image_not_delivered` until a rollout delivers it
+([Workload Images §11](workload-images.md#11-starting-a-delivered-image)).
+
 ### 3.3 Hard refusals: the container config the agent builds
 
 The agent builds the Engine create body itself (`BuildCreateConfig`) from the spec's fields. It only
@@ -420,19 +442,20 @@ WebSocket or a waiting request pins it). `pinned` is kept running. `manual` runs
 | State | Reason codes it may carry |
 |---|---|
 | `stopped` | `""`, `idle`, `manual`, `force_stopped`, `docker_not_usable`, `docker_api_unsupported`; for a VM entry also the kind's probe reason (`kvm_missing`, `guest_mismatch`, … — [Workload Servers §5.3](workload-servers.md#53-detection)) and `vm_not_usable` ([§14.6](#146-stop-crash-agent-stop-and-the-startup-sweep)) |
-| `pulling` | — (the image is missing locally and is being pulled; for a VM entry also while its rootfs is prepared) |
+| `pulling` | — (the image is missing locally and is being pulled; for a VM entry also while its rootfs is prepared; never for a storage-delivered image, which is not pulled) |
 | `starting` | `""`, `admission_wait` ([§3.5](#35-admission)) |
 | `running` | — |
 | `stopping` | the reason of the stop (`idle`, `force_stopped`, …); also the block reason of a `not_permitted` container whose volume's final push is still pending ([§13](#13-persistent-volumes)) |
-| `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, `start_failed`, `rootfs_prepare_failed`, the VM backend's reasons ([§14.11](#1411-reason-codes)), … |
+| `backoff` | the failure: `start_timeout`, `exited`, `oom_killed`, `no_port`, `image_pull_failed`, `limits_unsupported`, `docker_error`, `start_failed`, `rootfs_prepare_failed`, `image_not_delivered` (a storage-delivered image the agent does not hold, [§3.2](#32-the-local-image-policy)), the VM backend's reasons ([§14.11](#1411-reason-codes)), … |
 | `start_failed` | a start that never became ready (also `admission_wait` when the admission wait ran out) |
 | `crashed` | a running container that exited (`exited`, `oom_killed`) |
-| `not_permitted` | `image_digest_required`, `image_not_allowed`, `unsupported_os`, `volumes_unsupported`, `vm_required`, `vm_not_enabled`, `not_permitted` (an isolation the agent does not know) |
+| `not_permitted` | `image_digest_required`, `image_not_allowed`, `image_ref_invalid`, `unsupported_os`, `volumes_unsupported`, `vm_required`, `vm_not_enabled`, `not_permitted` (an isolation the agent does not know) |
 
 **Start pipeline.** Sweep every leftover labelled with the id and its network; create the network
 `op-wl-<id>`; create the container (on "image not found" pull it — state `pulling` — with the
 registry credential sent base64url-encoded as `X-Registry-Auth` for that pull only, then create
-again); start; inspect. A container that exited at once is a failed start with its exit code. With a
+again; a storage-delivered image is created from its imported image ID and never pulled,
+[§3.2](#32-the-local-image-policy)); start; inspect. A container that exited at once is a failed start with its exit code. With a
 port the agent then probes readiness every 500 ms (2 s per probe) until `startup_timeout_seconds`
 runs out: an HTTP `GET` of `health_path` answering 2xx, or without a health path a TCP connection to
 the published port that the peer keeps open for 250 ms (Docker's port proxy accepts and then closes
@@ -445,13 +468,48 @@ doubling per failure up to 60 s; 60 s of stable running resets the count. After 
 `pinned` or `force_running` container (or one a request waits for) starts again; any other ends in
 `start_failed` or `crashed`. Running containers are inspected every 5 s for an exit, since the client
 has no event stream. An image this runtime pulled is removed once no current spec and no held
-container uses it ([§10](#10-operator-notes)); images it did not pull are never touched.
+container uses it ([§10](#10-operator-notes)); images it did not pull are never touched. The
+storage-delivered images the agent imported are collected by its image store instead, once no
+current spec, no held container and no held image names them
+([Workload Images §12](workload-images.md#12-held-images-and-collection)).
 
 **A request waiting for a start** (`Ensure`) gets its own deadline: `startup_timeout_seconds` from
 its arrival, extended by the time the container then spends pulling, at most by 540 s. The gateway's
 header budget is `startup_timeout_seconds` + 600 s ([§5.4](#54-timers)), so the agent always answers
 first. A changed spec restarts a running container under the new one and starts a fresh failure
-streak.
+streak, unless the entry says `apply: "when_idle"` (below).
+
+**`apply: "when_idle"`** (feature `workload_image_apply_when_idle`, since 0.43.0; the gateway sets
+it for an automatic image switch of a generic or MCP definition,
+[Workload Images §17.3](workload-images.md#173-who-waits-the-idle-rules-per-kind)). A new spec hash
+under it does not restart a container that is **up or coming up** (`running`, `pulling`, or
+`starting` with its container under way; a start still waiting for admission has none yet) and
+**not quiet**: a pin (a request in flight, an open WebSocket or stream) or a waiter uses it, or a
+start or stop pipeline is in flight. Meanwhile:
+
+- the container keeps the spec it was built from: the hashed fields, the secrets and the registry
+  credential (its log masking), and the health path its image answers. The new document's
+  settings that never recreate a container act **at once**: the mode, the admin state (a
+  `force_stopped` stops it now), the idle and startup timeouts, the slug and name,
+  `volume_area_ids` and `apply`;
+- the new spec waits as the container's **pending** spec, and a newer document replaces it; a
+  document back at the running spec hash drops it, and so does the container leaving the document;
+- the container's status reports `switch_pending: true` ([§3.7](#37-status-in-the-telemetry-sample));
+- the pending spec's image is **kept from collection**: by the image store
+  ([Workload Images §12](workload-images.md#12-held-images-and-collection)), by the removal of
+  pulled images and by the VM image collector.
+
+The pending spec applies **once** (a restart under it, with a fresh failure streak) in the
+container's first quiet moment: when its last pin is released, its last waiter leaves, a pipeline
+ends, it comes up with nobody to serve, or at the next idle scan (every 15 s) as a backstop; a
+quiet container switches rather than idle-stopping. A container that is **down** (stopped,
+stopping, `crashed`, `backoff`, `start_failed`) holds nothing: it takes a new spec at once, when the
+document arrives or the moment it goes down, and its waiters are served by the new spec. For a
+**per-user** definition the new spec is the definition's at once, so a new instance starts on it;
+an instance still on the old spec hash keeps serving its user while it holds the old spec (up and
+not quiet), and is removed in its first quiet moment or once it is down, its waiters retrying on
+a new instance of the new spec (`instance_stopping`). Without `apply` every changed spec acts as
+before.
 
 ### 3.5 Admission
 
@@ -502,8 +560,11 @@ stopped with its grace, one after the other), as they did before VM isolation.
 The sample's `workload` block ([Workload Servers §5.4](workload-servers.md#54-the-sample-block))
 gains `containers`, one entry per container of the applied document — `{id, state, reason, since,
 restarts, exit_code, image_digest, docker_id, memory_bytes, cpu_nanos, sync?, lease_holder_server?,
-isolation?, instances?}` (`isolation` is `"vm"` for an entry that runs in a VM and absent otherwise; for a
-VM `docker_id` carries the VM instance id `vm-<random>`) — and
+isolation?, instances?, running_image?, switch_pending?}` (`isolation` is `"vm"` for an entry that runs in a VM and absent otherwise; for a
+VM `docker_id` carries the VM instance id `vm-<random>`; `running_image` is the reference the running
+instance was started from; `switch_pending` is `true` while a new spec waits under
+`apply: "when_idle"`, or a per-user instance still runs the definition's old spec, and absent
+otherwise, [§3.4](#34-lifecycle)) — and
 `host_cpu_busy_nanos`, the host's cumulative busy CPU time (total minus idle and iowait). The CPU and
 memory of running containers and the host's busy time are read every 10 s. A state change rings an
 immediate sample. The gateway validates every entry on ingest and drops an invalid one alone (at most
@@ -511,7 +572,7 @@ immediate sample. The gateway validates every entry on ingest and drops an inval
 code, or non-printable text), logging the count once per server while it persists. The gateway does not
 read `isolation` (it derives the effective isolation itself), so no value of it costs an entry. A malformed `sync` (not
 `sync.<code>`) or `lease_holder_server` (not a short id token, or sent with a reason other than `volume_leased`)
-loses only that field.
+loses only that field, and a `switch_pending` that is not a boolean reads as false.
 
 ## 4. The workload router and its transport
 
@@ -1055,6 +1116,8 @@ agent), `workload_log` (agent → gateway). The reference rows are in
 | `not_permitted` / `image_not_allowed` | The repository is not in `workload_docker_allowed_images` |
 | `not_permitted` / `image_digest_required` | The image carries no digest |
 | `not_permitted` / `unsupported_os` | Windows hosts run no containers |
+| `not_permitted` / `image_ref_invalid` | The image names the reserved host `op-images.invalid` but is not exactly `op-images.invalid/<name>@sha256:<64 hex>` (another spelling of the host, a tag, a malformed digest); pin the catalog's `reference` ([Workload Images §1](workload-images.md#1-the-reference-form)) |
+| `backoff` / `image_not_delivered` | A storage-delivered image the server's agent does not hold (never rolled out there, still importing, or removed from Docker by hand); roll the version out to the server from the Workload images view ([Workload Images §8](workload-images.md#8-rollout-to-workload-servers)) |
 | `vm_not_enabled` | The definition runs as a VM but the server has no enabled `vm` kind; enable it, or set the definition's isolation to container on a server that allows containers |
 | `vm_not_usable` | The host's VM kind is not allowed or not available: the reason names the missing prerequisite ([Workload Servers §9](workload-servers.md#9-operator-notes)); as the agent's state, the VM startup sweep failed and the entry has volumes |
 | `vm_required` | A container definition on a host whose agent sets `workload_require_vm`; set the definition's isolation to VM, or the server's policy to `vm only` (the portal warns while the policy and the agent's key disagree) |
@@ -1171,7 +1234,7 @@ own disk, bind-mounts it into the container and snapshots it; it follows the mou
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 and the lease of [ADR-188](../09-architecture-decisions.md#adr-188--an-exclusive-area-has-one-writer-a-lease-with-a-fencing-epoch-and-snapshot-marks).
 
-**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-171-migrations),
+**The definition.** `workload_containers.volumes` ([migration 168](../reference/data-model.md#4-migration-history-177-migrations),
 `text not null default '[]'`) holds a JSON array; the create and update bodies carry `volumes`
 (`routing.WorkloadVolume`):
 
@@ -1284,7 +1347,7 @@ the install steps are in the ServerAgent README's section "VM isolation prerequi
 ### 14.1 The isolation setting and the effective isolation
 
 - **The definition's setting.** `workload_containers.isolation` is `container` (the default, also for every
-  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-171-migrations)).
+  definition stored before) or `vm` ([migration 169](../reference/data-model.md#4-migration-history-177-migrations)).
   The create body takes `isolation` (empty is `container`), the update body keeps the stored value when it is
   empty; anything else is `400 container.isolation_invalid`. An agent template carries it too
   ([§12](#12-workload-type-agent)).
@@ -1379,9 +1442,22 @@ image needs) once no current spec on the VM backend and no held VM uses it, as f
 image whose removal is in flight waits for it. The startup sweep removes temporary files and half-written
 entries of the rootfs cache. Because the cache belongs to the agent alone (unlike Docker's image store), the
 agent also **collects** it: once the startup sweep has succeeded, and again whenever a VM definition leaves
-the document, every image that no current VM entry and no held VM names is removed with the blobs only it
-needs, also the images an earlier agent process prepared. A created VM's image and a preparation in flight
-are never collected, and a VM start waits for a collection in flight.
+the document, every image that no current VM entry, no held VM and no **held image** of the document
+(`held_images`, [Workload Images §12](workload-images.md#12-held-images-and-collection): a version
+delivered or prepared ahead for a later switch) names is removed with the blobs only it needs, also the
+images an earlier agent process prepared. Before the first gateway document the collector keeps the
+`held_images` of the cached document, so the startup sweep never removes an image prepared ahead. A
+created VM's image and a preparation in flight are never collected, and a VM start waits for a
+collection in flight.
+
+**Storage-delivered images** (`op-images.invalid/…`, [Workload Images §11](workload-images.md#11-starting-a-delivered-image))
+are not pulled. The backend's **disk source** asks the agent's image store for the verified layout,
+hard-links each layer into `<workload_vm_dir>/blobs/sha256/` (a copy across filesystems), so the blob
+store and the image root share the layer inodes, and prepares the rootfs from there as after a pull. The
+image store prepares it **ahead**, right after the copy, so the first start needs no preparation. No
+`pulling` state is shown. An image the store does not hold is `image_not_delivered`. The pull's per-layer
+size check does not run: a delivered layer too large for `workload_vm_rootfs_max_mb` fails the
+preparation as `rootfs_prepare_failed`, not `too_large`.
 
 ### 14.4 The guest bundle
 
@@ -1538,6 +1614,7 @@ sees only `image_pull_failed` for a failed pull. No guest text reaches the agent
 | `vm_not_enabled` | `not_permitted` | A VM entry on an agent without a VM backend (`workload_allow_qemu` off, not Linux, or the backend could not be built) |
 | `vm_not_usable` | `stopped` | The VM startup sweep failed and the entry has volumes |
 | `image_pull_failed`, `image_digest_required` | `backoff` | The OCI pull failed (the agent log has the pull's own code) |
+| `image_not_delivered` | `backoff` | A storage-delivered image (`op-images.invalid/…`) the agent's image store does not give, or one of its layers is missing; it is never pulled ([Workload Images §11](workload-images.md#11-starting-a-delivered-image)) |
 | `rootfs_prepare_failed` | `backoff` | The preparation VM failed or ran out of its 6 minutes (an image larger than `workload_vm_rootfs_max_mb`, a broken layer); the agent log names the guest's own code |
 | `start_timeout` | `backoff` | The guest did not report `started` within 30 s, or readiness ran out |
 | `exited` | `backoff`, `crashed` | QEMU exited during the boot, or the workload exited |

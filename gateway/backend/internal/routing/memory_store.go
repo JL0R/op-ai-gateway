@@ -116,9 +116,15 @@ type MemoryStore struct {
 	// containerID -> link time, keyed like resourceGroupVendorAccounts)
 	// mirror workload_containers, workload_container_secrets and
 	// resource_group_containers (migration 146).
-	workloadContainers       map[string]WorkloadContainer
+	workloadContainers map[string]WorkloadContainer
+	// workloadImageSwitches mirrors workload_image_switches (no FK).
+	workloadImageSwitches    map[string]WorkloadImageSwitch
 	workloadContainerSecrets map[string]map[string]string
 	resourceGroupContainers  map[string]map[string]time.Time
+
+	// workloadImageProblemDismissals mirrors
+	// workload_image_problem_dismissals (migration 177): key -> when.
+	workloadImageProblemDismissals map[string]time.Time
 	// mcpServers, resourceGroupMcpServers (resourceGroupID -> serverID -> link
 	// time), mcpToolCalls and mcpImages mirror mcp_servers,
 	// resource_group_mcp_servers, mcp_tool_calls and mcp_images (migration 147).
@@ -334,6 +340,8 @@ func NewMemoryStore() *MemoryStore {
 		installedPackages:              map[string]map[string]InstalledPackage{},
 		workloadKinds:                  map[string][]WorkloadKind{},
 		workloadContainers:             map[string]WorkloadContainer{},
+		workloadImageSwitches:          map[string]WorkloadImageSwitch{},
+		workloadImageProblemDismissals: map[string]time.Time{},
 		workloadContainerSecrets:       map[string]map[string]string{},
 		resourceGroupContainers:        map[string]map[string]time.Time{},
 		mcpServers:                     map[string]McpServer{},
@@ -424,6 +432,7 @@ func (m *MemoryStore) UpdateAIServer(_ context.Context, host AIServer) error {
 	updated.GPULegacyVendor, updated.GPUVendorNote = stored.GPULegacyVendor, stored.GPUVendorNote
 	updated.WorkloadRouterPort, updated.WorkloadRouterToken = stored.WorkloadRouterPort, stored.WorkloadRouterToken
 	updated.UserAgentsAllowed = stored.UserAgentsAllowed
+	updated.StorageWorkloadImages = stored.StorageWorkloadImages
 	updated.WorkloadIsolation = stored.WorkloadIsolation
 	m.servers[host.ID] = updated
 	return nil
@@ -442,6 +451,20 @@ func (m *MemoryStore) UpdateServerLastSeen(_ context.Context, id string, lastSee
 	server.LastSeenAt = &seen
 	server.UpdatedAt = updatedAt
 	m.servers[id] = server
+	return nil
+}
+
+// SetServerStorageWorkloadImages writes only the storage_workload_images
+// mark.
+func (m *MemoryStore) SetServerStorageWorkloadImages(_ context.Context, serverID string, enabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server, ok := m.servers[serverID]
+	if !ok {
+		return storeerr.ErrNotFound
+	}
+	server.StorageWorkloadImages = enabled
+	m.servers[serverID] = server
 	return nil
 }
 

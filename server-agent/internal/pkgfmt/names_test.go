@@ -99,9 +99,22 @@ func TestValidCategory(t *testing.T) {
 	}
 }
 
+// TestKindAndFormatLiterals pins the wire literals of the package kinds and
+// archive formats (the gateway's routing.StorageKind* and StorageArchive*).
+func TestKindAndFormatLiterals(t *testing.T) {
+	for got, want := range map[string]string{
+		KindBinary: "binary", KindModel: "model", KindImage: "image",
+		FormatZip: "zip", FormatTarGz: "tar.gz", FormatOCI: "oci",
+	} {
+		if got != want {
+			t.Errorf("literal %q, want %q", got, want)
+		}
+	}
+}
+
 func TestArchiveExt(t *testing.T) {
 	for in, want := range map[string]string{
-		FormatZip: ".zip", FormatTarGz: ".tar.gz", "": "", "tar": "", "rar": "", "ZIP": "",
+		FormatZip: ".zip", FormatTarGz: ".tar.gz", "": "", "tar": "", "rar": "", "ZIP": "", FormatOCI: "",
 	} {
 		if got := ArchiveExt(in); got != want {
 			t.Errorf("ArchiveExt(%q) = %q, want %q", in, got, want)

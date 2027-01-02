@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1321,5 +1322,55 @@ func TestSampleMirrorWireNames(t *testing.T) {
 	}
 	if DiskKindStorageMirror != "storage_mirror" {
 		t.Errorf("DiskKindStorageMirror = %q", DiskKindStorageMirror)
+	}
+}
+
+// TestWorkloadImagesJSON pins the wire names of the workload image status and
+// its omit rules.
+func TestWorkloadImagesJSON(t *testing.T) {
+	caps := WorkloadCaps{
+		Images: &WorkloadImages{
+			Entries: []WorkloadImageEntry{
+				{Image: "op-images.invalid/a@sha256:x", State: "failed", Code: "image.digest_mismatch"},
+				{Image: "op-images.invalid/b@sha256:y", State: "present"},
+			},
+			Verdicts: []WorkloadImageVerdict{{Name: "a", Allowed: true}},
+			Store:    "containerd",
+		},
+		Containers: []WorkloadContainerStatus{{ID: "c", RunningImage: "op-images.invalid/a@sha256:x", SwitchPending: true}},
+	}
+	raw, err := json.Marshal(caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`"images":{"entries":[{"image":"op-images.invalid/a@sha256:x","state":"failed","code":"image.digest_mismatch"},{"image":"op-images.invalid/b@sha256:y","state":"present"}]`,
+		`"verdicts":[{"name":"a","allowed":true}]`, `"store":"containerd"`,
+		`"running_image":"op-images.invalid/a@sha256:x"`, `"switch_pending":true`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("%s lacks %s", raw, want)
+		}
+	}
+	raw, _ = json.Marshal(WorkloadCaps{Containers: []WorkloadContainerStatus{{ID: "c"}}})
+	for _, not := range []string{`"images"`, `"running_image"`, `"switch_pending"`} {
+		if strings.Contains(string(raw), not) {
+			t.Errorf("%s has %s", raw, not)
+		}
+	}
+	raw, _ = json.Marshal(WorkloadImages{Entries: []WorkloadImageEntry{}, Verdicts: []WorkloadImageVerdict{}})
+	if string(raw) != `{"entries":[],"verdicts":[]}` {
+		t.Errorf("empty images = %s", raw)
+	}
+	raw, _ = json.Marshal(InstallCaps{ImagesDir: true})
+	if !strings.Contains(string(raw), `"images_dir":true`) {
+		t.Errorf("install caps = %s", raw)
+	}
+	raw, _ = json.Marshal(InstallCaps{})
+	if strings.Contains(string(raw), "images_dir") {
+		t.Errorf("empty images_dir travels: %s", raw)
+	}
+	if DiskKindWorkloadImages != "workload_images" || DiskKindDockerRoot != "docker_root" {
+		t.Errorf("disk kinds = %q %q", DiskKindWorkloadImages, DiskKindDockerRoot)
 	}
 }

@@ -35,6 +35,8 @@ import {
 } from './WorkloadContainerEditor';
 import { WorkloadContainerEnergy } from './WorkloadContainerEnergy';
 import { WorkloadContainerResourceGroupsSection } from './WorkloadContainerResourceGroupsSection';
+import { WorkloadImageHintBadge, workloadImageOffer } from './WorkloadImageEditorSection';
+import { WorkloadImageSwitchDialog } from './WorkloadImageSwitchDialog';
 
 export type WorkloadContainersApi = WorkloadContainerEditorApi &
   Pick<
@@ -193,6 +195,8 @@ export function WorkloadContainersView({
   }, [api]);
   const [confirmingDelete, setConfirmingDelete] = useState<WorkloadContainer | null>(null);
   const [logsFor, setLogsFor] = useState<WorkloadContainer | null>(null);
+  const [switching, setSwitching] = useState<WorkloadContainer | null>(null);
+  const switchOffer = workloadImageOffer(switching ?? undefined);
 
   useEffect(() => {
     if (mode !== 'list' || pollIntervalMs <= 0) return;
@@ -312,11 +316,19 @@ export function WorkloadContainersView({
       label: t.workloadContainerImageLabel,
       value: (r) => r.image,
       render: (r) => (
-        <Tooltip title={r.image}>
-          <Box component="span" sx={{ fontFamily: 'monospace' }}>
-            {shortImageDigest(r.image)}
-          </Box>
-        </Tooltip>
+        <>
+          <Tooltip title={r.image}>
+            <Box component="span" sx={{ fontFamily: 'monospace' }}>
+              {shortImageDigest(r.image)}
+            </Box>
+          </Tooltip>
+          <WorkloadImageHintBadge
+            t={t}
+            fields={r}
+            definitionName={r.name}
+            onSwitch={() => setSwitching(r)}
+          />
+        </>
       ),
     },
     {
@@ -409,6 +421,10 @@ export function WorkloadContainersView({
               setMode('list');
               void reload();
             }}
+            onSwitched={() => {
+              setMode('list');
+              void reload();
+            }}
           />
         </Panel>
         {/* Only a saved container has resource-group links and energy. */}
@@ -470,6 +486,20 @@ export function WorkloadContainersView({
           onCancel={() => setConfirmingDelete(null)}
         />
       </Panel>
+      {switching && switchOffer && (
+        <WorkloadImageSwitchDialog
+          open
+          onClose={() => setSwitching(null)}
+          onDone={() => void reload()}
+          t={t}
+          api={api}
+          name={switchOffer.name}
+          toVersion={switchOffer.version}
+          definitionIds={[switching.id]}
+          definitionName={switching.name}
+          offerAutoUpdate={switchOffer.move}
+        />
+      )}
       {logsFor && renderLogs && (
         <Box sx={{ mt: 2 }}>{renderLogs(logsFor, () => setLogsFor(null))}</Box>
       )}

@@ -332,6 +332,28 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
       expect(screen.getByRole('img', { name: t.serverPerfDiskIo('/data') })).toBeInTheDocument();
     });
 
+    it('labels the workload image and Docker root disk kinds', async () => {
+      const disk = {
+        volume: '/var/lib',
+        dirs: ['workload_images', 'docker_root'],
+        total_bytes: 2 * 1024 ** 3,
+        free_bytes: 1024 ** 3,
+      };
+      const { api } = makeApi({
+        history: makeHistory([
+          makePoint('2026-07-19T12:00:00Z', { disks: [disk] }),
+          makePoint('2026-07-19T12:00:05Z', { disks: [disk] }),
+        ]),
+      });
+      render(<PerformanceSection t={t} api={api} server={makeServer()} />);
+      expect(
+        await screen.findByText(
+          [t.serverPerfDiskKindWorkloadImages, t.serverPerfDiskKindDockerRoot].join(', '),
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/workload_images|docker_root/)).not.toBeInTheDocument();
+    });
+
     it('labels an unresolved volume instead of showing the raw marker', async () => {
       const { api } = makeApi({
         history: makeHistory([

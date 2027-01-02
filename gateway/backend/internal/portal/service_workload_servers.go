@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/storeerr"
@@ -82,6 +83,126 @@ type WorkloadCaps struct {
 	HostCPUBusyNanos uint64 `json:"-"`
 	// DroppedContainers counts the entries ParseWorkloadCaps rejected.
 	DroppedContainers int `json:"-"`
+	// Images is the agent's status of its storage-delivered images (feature
+	// workload_images), already validated (parseWorkloadImages); nil when
+	// the sample carries none or a malformed one.
+	Images *WorkloadImageReport `json:"-"`
+}
+
+// WorkloadImageReport is the image status of a workload host: one entry per
+// image reference it holds or uses, the agent-local allowlist verdict
+// (workload_docker_allowed_images) per image name, and the Docker image
+// store in use ("classic", "containerd", or "" without Docker).
+type WorkloadImageReport struct {
+	Entries  []WorkloadImageEntry
+	Verdicts map[string]bool
+	Store    string
+}
+
+// WorkloadImageEntry is one image reference on the host: its state (one of
+// workloadImageStates) and, for a failure, a stable code ("" when none).
+type WorkloadImageEntry struct {
+	Image, State, Code string
+}
+
+// workloadImageStates are the agent's image states (wlrt/images).
+var workloadImageStates = []string{"present", "importing", "preparing", "missing", "failed"}
+
+// workloadImageStores are the Docker image stores the agent reports.
+var workloadImageStores = []string{"classic", "containerd"}
+
+// workloadImageCodePattern is the shape of an image entry's code
+// (image.import_mismatch).
+var workloadImageCodePattern = regexp.MustCompile(`^[a-z]{1,16}\.[a-z_]{1,64}$`)
+
+// maxWorkloadImageEntries bounds the image entries and the verdicts read
+// per sample.
+const maxWorkloadImageEntries = 256
+
+// workloadImagesWire is the images block, each field decoded on its own
+// (parseWorkloadImages), so a wrong-typed one loses only itself.
+type workloadImagesWire struct {
+	Entries  json.RawMessage `json:"entries"`
+	Verdicts json.RawMessage `json:"verdicts"`
+	Store    json.RawMessage `json:"store"`
+}
+
+type workloadImageEntryWire struct {
+	Image string `json:"image"`
+	State string `json:"state"`
+	Code  string `json:"code"`
+}
+
+type workloadImageVerdictWire struct {
+	Name    string `json:"name"`
+	Allowed bool   `json:"allowed"`
+}
+
+// parseWorkloadImages reads the image status. An entry whose image does
+// not parse as a storage-delivered reference (routing.ParseImageReference),
+// whose state is unknown or whose image repeats is dropped alone, and so is
+// a verdict whose name is not an image name (routing.ValidImageName) or
+// repeats; a malformed code loses only itself, an unknown store reads as
+// none, and a wrong-typed entries, verdicts or store reads as empty. At
+// most maxWorkloadImageEntries of each are kept. A block that is not an
+// object is none.
+func parseWorkloadImages(raw json.RawMessage) *WorkloadImageReport {
+	var w workloadImagesWire
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &w) != nil {
+		return nil
+	}
+	out := &WorkloadImageReport{Entries: []WorkloadImageEntry{}, Verdicts: map[string]bool{}}
+	var store string
+	if json.Unmarshal(w.Store, &store) == nil && slices.Contains(workloadImageStores, store) {
+		out.Store = store
+	}
+	var entries, verdicts []json.RawMessage
+	_ = json.Unmarshal(w.Entries, &entries)   // wrong-typed: no entries
+	_ = json.Unmarshal(w.Verdicts, &verdicts) // wrong-typed: no verdicts
+	out.Entries = parseWorkloadImageEntries(entries)
+	out.Verdicts = parseWorkloadImageVerdicts(verdicts)
+	return out
+}
+
+// parseWorkloadImageEntries reads the entries of an image status (see
+// parseWorkloadImages), dropping the ones that do not parse alone.
+func parseWorkloadImageEntries(entries []json.RawMessage) []WorkloadImageEntry {
+	out := []WorkloadImageEntry{}
+	seen := map[string]bool{}
+	for _, item := range entries {
+		var e workloadImageEntryWire
+		if len(out) >= maxWorkloadImageEntries || json.Unmarshal(item, &e) != nil || seen[e.Image] ||
+			!slices.Contains(workloadImageStates, e.State) {
+			continue
+		}
+		if _, _, ok := routing.ParseImageReference(e.Image); !ok {
+			continue
+		}
+		seen[e.Image] = true
+		if !workloadImageCodePattern.MatchString(e.Code) {
+			e.Code = ""
+		}
+		out = append(out, WorkloadImageEntry(e))
+	}
+	return out
+}
+
+// parseWorkloadImageVerdicts reads the allowlist verdicts of an image
+// status (see parseWorkloadImages), dropping the ones that do not parse,
+// repeat or are beyond the bound alone.
+func parseWorkloadImageVerdicts(verdicts []json.RawMessage) map[string]bool {
+	out := map[string]bool{}
+	for _, item := range verdicts {
+		var v workloadImageVerdictWire
+		if len(out) >= maxWorkloadImageEntries || json.Unmarshal(item, &v) != nil || !routing.ValidImageName(v.Name) {
+			continue
+		}
+		if _, dup := out[v.Name]; dup {
+			continue
+		}
+		out[v.Name] = v.Allowed
+	}
+	return out
 }
 
 // workloadReasonVolumeLeased is the agent's reason of a start refused because
@@ -120,6 +241,13 @@ type WorkloadContainerStatus struct {
 	// Instances are the per-user or per-session instances of the container,
 	// with their own cumulative CPU and memory readings (0 = no reading).
 	Instances []WorkloadInstanceStatus
+	// RunningImage is the image reference the container currently runs,
+	// which differs from the document's while a switch waits; "" when it
+	// holds no container or the agent does not report it.
+	RunningImage string
+	// SwitchPending reports a new spec waiting for the container's first
+	// quiet moment (apply when_idle): it still runs the old one.
+	SwitchPending bool
 }
 
 // WorkloadInstanceStatus is one instance of a per-user or agent container as
@@ -159,6 +287,11 @@ type workloadContainerWire struct {
 	// Instances is decoded entry by entry (parseWorkloadInstances): one bad
 	// instance is dropped, not the container.
 	Instances json.RawMessage `json:"instances"`
+	// RunningImage loses only itself when overlong or non-printable.
+	RunningImage string `json:"running_image"`
+	// SwitchPending is decoded on its own (parseWorkloadContainer): a
+	// wrong-typed flag reads as false and costs nothing else.
+	SwitchPending json.RawMessage `json:"switch_pending"`
 }
 
 // workloadInstanceKeyPattern is the shape of a router instance key: 24
@@ -201,12 +334,21 @@ func WorkloadInstancesRunning(st *WorkloadContainerStatus) int {
 	}
 	n := 0
 	for _, in := range st.Instances {
-		switch in.State {
-		case "pulling", "starting", "running":
+		if workloadStateRunning(in.State) {
 			n++
 		}
 	}
 	return n
+}
+
+// workloadStateRunning is the one definition of a live workload state:
+// pulling, starting or running.
+func workloadStateRunning(state string) bool {
+	switch state {
+	case "pulling", "starting", "running":
+		return true
+	}
+	return false
 }
 
 // parseWorkloadContainer validates one entry; false drops it.
@@ -220,10 +362,8 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 		len(w.ImageDigest) > maxWorkloadContainerRefLen || len(w.DockerID) > maxWorkloadContainerRefLen {
 		return WorkloadContainerStatus{}, false
 	}
-	for _, r := range w.ID + w.ImageDigest + w.DockerID {
-		if !unicode.IsPrint(r) {
-			return WorkloadContainerStatus{}, false
-		}
+	if !printable(w.ID + w.ImageDigest + w.DockerID) {
+		return WorkloadContainerStatus{}, false
 	}
 	var since time.Time
 	if w.Since != "" {
@@ -244,7 +384,23 @@ func parseWorkloadContainer(raw json.RawMessage) (WorkloadContainerStatus, bool)
 	if w.Reason == workloadReasonVolumeLeased && workloadHolderServerPattern.MatchString(w.LeaseHolderServer) {
 		st.LeaseHolderServer = w.LeaseHolderServer
 	}
+	if len(w.RunningImage) <= maxWorkloadContainerRefLen && printable(w.RunningImage) {
+		st.RunningImage = w.RunningImage
+	}
+	if len(w.SwitchPending) > 0 {
+		_ = json.Unmarshal(w.SwitchPending, &st.SwitchPending)
+	}
 	return st, true
+}
+
+// printable reports whether every rune of v is printable.
+func printable(v string) bool {
+	for _, r := range v {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseWorkloadCaps parses and validates the block. A malformed block, a
@@ -259,6 +415,7 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 		Containers       json.RawMessage `json:"containers"`
 		HostCPUBusyNanos json.RawMessage `json:"host_cpu_busy_nanos"`
 		RequireVM        json.RawMessage `json:"require_vm"`
+		Images           json.RawMessage `json:"images"`
 	}
 	_ = json.Unmarshal(raw, &extra) // the object itself parsed above
 	if len(extra.HostCPUBusyNanos) > 0 {
@@ -269,6 +426,8 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 		// A wrong-typed flag reads as false; the rest of the block stands.
 		_ = json.Unmarshal(extra.RequireVM, &c.RequireVM)
 	}
+	// A malformed image status loses only itself.
+	c.Images = parseWorkloadImages(extra.Images)
 	var entries []json.RawMessage
 	if len(extra.Containers) > 0 && string(extra.Containers) != "null" {
 		if err := json.Unmarshal(extra.Containers, &entries); err != nil {
@@ -295,10 +454,8 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 		if utf8.RuneCountInString(k.Version) > maxWorkloadVersionLen {
 			return nil, false
 		}
-		for _, r := range k.Version {
-			if !unicode.IsPrint(r) {
-				return nil, false
-			}
+		if !printable(k.Version) {
+			return nil, false
 		}
 	}
 	return &c, true
@@ -310,6 +467,10 @@ func ParseWorkloadCaps(raw json.RawMessage) (*WorkloadCaps, bool) {
 type workloadRuntime struct {
 	mu   sync.RWMutex
 	caps map[string]*WorkloadCaps
+	// capsAt is when each server's workload block was last noted (the
+	// gateway's receive time of its newest sample), also when the sample
+	// carried none.
+	capsAt map[string]time.Time
 	// goneHook is the instance-gone hook (SetWorkloadInstanceGoneHook).
 	goneHook func(serverID, containerID string)
 	// warnedDropped holds the servers whose rejected container entries were
@@ -331,6 +492,14 @@ func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 	// A container that ran and no longer does (this report against the last
 	// one) has lost its instance; the hook breaks the volume leases it held.
 	s.runGoneHook(s.workload.goneHook, serverID, goneContainers(s.workload.caps[serverID], caps))
+	if s.workload.capsAt == nil {
+		s.workload.capsAt = map[string]time.Time{}
+	}
+	now := time.Now
+	if s.clock != nil {
+		now = s.clock
+	}
+	s.workload.capsAt[serverID] = now().UTC()
 	if caps == nil || caps.DroppedContainers == 0 {
 		delete(s.workload.warnedDropped, serverID)
 	} else if !s.workload.warnedDropped[serverID] {
@@ -348,6 +517,16 @@ func (s *Service) NoteWorkloadCaps(serverID string, caps *WorkloadCaps) {
 		s.workload.caps = map[string]*WorkloadCaps{}
 	}
 	s.workload.caps[serverID] = cloneWorkloadCaps(caps)
+}
+
+// workloadSampleAt is when serverID's workload block was last noted (the
+// receive time of its newest sample); ok is false before its first sample in
+// this process.
+func (s *Service) workloadSampleAt(serverID string) (at time.Time, ok bool) {
+	s.workload.mu.RLock()
+	defer s.workload.mu.RUnlock()
+	at, ok = s.workload.capsAt[serverID]
+	return at, ok
 }
 
 // workloadCapsOf returns a copy of the server's workload block, nil when the
@@ -384,6 +563,9 @@ func cloneWorkloadCaps(c *WorkloadCaps) *WorkloadCaps {
 	}
 	if len(c.Containers) == 0 {
 		out.Containers = nil
+	}
+	if c.Images != nil {
+		out.Images = &WorkloadImageReport{Entries: slices.Clone(c.Images.Entries), Verdicts: maps.Clone(c.Images.Verdicts), Store: c.Images.Store}
 	}
 	return out
 }

@@ -284,6 +284,46 @@ func McpCallRetentionDays(values map[string]string) int {
 	return DefaultMcpCallRetentionDays
 }
 
+// workloadImagesRetentionKey is how many ready versions of each workload
+// image the retention keeps per storage server (spec §5.4).
+const workloadImagesRetentionKey = "workload_images_retention"
+
+// ErrWorkloadImagesRetentionInvalid rejects an image retention outside
+// [MinWorkloadImagesRetention,MaxWorkloadImagesRetention].
+var ErrWorkloadImagesRetentionInvalid = errors.New("system.workload_images_retention_invalid")
+
+// DefaultWorkloadImagesRetention is the image retention used when the
+// setting is unset or invalid; min/max bound writes and reads.
+const (
+	DefaultWorkloadImagesRetention = 3
+	MinWorkloadImagesRetention     = 1
+	MaxWorkloadImagesRetention     = 100
+)
+
+// WorkloadImagesRetention interprets the persisted workload_images_retention
+// value: a whole number within [Min,Max]WorkloadImagesRetention, else the
+// default.
+func WorkloadImagesRetention(values map[string]string) int {
+	if raw, ok := values[workloadImagesRetentionKey]; ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= MinWorkloadImagesRetention && n <= MaxWorkloadImagesRetention {
+			return n
+		}
+	}
+	return DefaultWorkloadImagesRetention
+}
+
+// workloadImagesAutoImportKey switches the automatic import of the reference
+// workload images onto the image storage servers (spec §5.3). Default true.
+const workloadImagesAutoImportKey = "workload_images_auto_import"
+
+// WorkloadImagesAutoImport interprets the workload_images_auto_import
+// switch: true when absent, blank or unparseable, so only an explicit false
+// switches the automatic import off.
+func WorkloadImagesAutoImport(values map[string]string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(values[workloadImagesAutoImportKey]))
+	return err != nil || v
+}
+
 // DefaultCaptureRetentionDays is the retention window used when the setting is
 // unset or invalid. minCaptureRetentionDays/maxCaptureRetentionDays bound writes.
 const (
@@ -1049,6 +1089,13 @@ type SystemSettingsDTO struct {
 	// McpCallRetentionDays the tool-call record retention (default 90).
 	McpEnabled           bool `json:"mcp_enabled"`
 	McpCallRetentionDays int  `json:"mcp_call_retention_days"`
+	// WorkloadImagesRetention is how many ready versions of each workload
+	// image are kept per storage server (default 3).
+	WorkloadImagesRetention int `json:"workload_images_retention"`
+	// WorkloadImagesAutoImport is the workload_images_auto_import switch
+	// (default true): import the reference images onto the image storage
+	// servers after a gateway update.
+	WorkloadImagesAutoImport bool `json:"workload_images_auto_import"`
 	// AgentsEnabled is the agents_enabled module switch as stored (default
 	// false); it only takes effect while WorkloadEnabled is on.
 	AgentsEnabled bool `json:"agents_enabled"`
@@ -1273,6 +1320,12 @@ type UpdateSystemSettingsRequest struct {
 	// McpEnabled / McpCallRetentionDays: nil = keep the stored value.
 	McpEnabled           *bool `json:"mcp_enabled"`
 	McpCallRetentionDays *int  `json:"mcp_call_retention_days"`
+	// WorkloadImagesRetention: nil = keep the stored value; else
+	// [MinWorkloadImagesRetention,MaxWorkloadImagesRetention] or
+	// ErrWorkloadImagesRetentionInvalid.
+	WorkloadImagesRetention *int `json:"workload_images_retention"`
+	// WorkloadImagesAutoImport: nil = keep the stored value (a plain boolean).
+	WorkloadImagesAutoImport *bool `json:"workload_images_auto_import"`
 	// AgentsEnabled: nil = keep the stored value (a plain boolean).
 	AgentsEnabled *bool `json:"agents_enabled"`
 	// VendorSubscriptionSharingEnabled: nil = keep the stored value (a plain boolean).
@@ -1812,6 +1865,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 
 		WorkloadContainerIdleTimeoutSeconds: DefaultWorkloadContainerIdleTimeoutSeconds,
 		McpCallRetentionDays:                DefaultMcpCallRetentionDays,
+		WorkloadImagesRetention:             DefaultWorkloadImagesRetention,
+		WorkloadImagesAutoImport:            true,
 		FilesUserAreaQuotaBytes:             DefaultFilesUserAreaQuotaBytes,
 		FilesProjectAreaQuotaBytes:          DefaultFilesProjectAreaQuotaBytes,
 
@@ -1848,6 +1903,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 			dto.McpEnabled = parseModuleBool(values, mcpEnabledKey)
 			dto.AgentsEnabled = parseModuleBool(values, agentsEnabledKey)
 			dto.McpCallRetentionDays = McpCallRetentionDays(values)
+			dto.WorkloadImagesRetention = WorkloadImagesRetention(values)
+			dto.WorkloadImagesAutoImport = WorkloadImagesAutoImport(values)
 			dto.WorkloadContainerIdleTimeoutSeconds = WorkloadContainerIdleTimeoutSeconds(values)
 			dto.VendorSubscriptionSharingEnabled = VendorSubscriptionSharingEnabled(values)
 			dto.AnthropicPromptCachingEnabled = AnthropicPromptCachingEnabled(values)
@@ -2057,6 +2114,15 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, ErrMcpCallRetentionDaysInvalid
 		}
 		writes = append(writes, settingWrite{mcpCallRetentionDaysKey, strconv.Itoa(*v)})
+	}
+	if v := req.WorkloadImagesRetention; v != nil {
+		if *v < MinWorkloadImagesRetention || *v > MaxWorkloadImagesRetention {
+			return SystemSettingsDTO{}, ErrWorkloadImagesRetentionInvalid
+		}
+		writes = append(writes, settingWrite{workloadImagesRetentionKey, strconv.Itoa(*v)})
+	}
+	if req.WorkloadImagesAutoImport != nil {
+		writes = append(writes, settingWrite{workloadImagesAutoImportKey, strconv.FormatBool(*req.WorkloadImagesAutoImport)})
 	}
 	if req.TOTPMode != nil {
 		if !isKnownTOTPMode(strings.TrimSpace(*req.TOTPMode)) {

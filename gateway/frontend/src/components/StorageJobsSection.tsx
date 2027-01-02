@@ -59,6 +59,8 @@ const PHASE_LABEL: Record<string, MessageKey> = {
   extracting: 'storageJobPhaseExtracting',
   installing: 'storageJobPhaseInstalling',
   scripting: 'storageJobPhaseScripting',
+  importing: 'storageJobPhaseImporting',
+  preparing: 'storageJobPhasePreparing',
 };
 
 export type StorageJobsSectionProps = Readonly<{
@@ -283,6 +285,18 @@ async function pollStorageJobs(d: PollDeps): Promise<void> {
   }
 }
 
+// The job the page was opened for (?job=<id>, the matrix's link), '' when none.
+function highlightedJobId(): string {
+  return new URLSearchParams(window.location.search).get('job') ?? '';
+}
+
+// Marks the row of the linked job for assistive technology and the eye.
+function highlightProps(job: StorageJob, highlighted: string) {
+  return job.id === highlighted && highlighted !== ''
+    ? { 'aria-current': 'true' as const, selected: true }
+    : {};
+}
+
 export function StorageJobsSection({
   t,
   api,
@@ -291,6 +305,13 @@ export function StorageJobsSection({
   sleep,
   canManage: canManageProp,
 }: StorageJobsSectionProps) {
+  // Follows the address bar: the link may change ?job= without a remount.
+  const [highlighted, setHighlighted] = useState(highlightedJobId);
+  useEffect(() => {
+    const sync = () => setHighlighted(highlightedJobId());
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
   const [active, setActive] = useState<StorageJob[]>([]);
   const [history, setHistory] = useState<StorageJob[]>([]);
   const [limit, setLimit] = useState(PAGE);
@@ -416,7 +437,12 @@ export function StorageJobsSection({
                   ? Math.min(100, (100 * pr.bytes_done) / pr.bytes_total)
                   : 0;
               return (
-                <Box key={j.id} data-testid={`storage-active-job-${j.id}`}>
+                <Box
+                  key={j.id}
+                  data-testid={`storage-active-job-${j.id}`}
+                  aria-current={j.id === highlighted ? 'true' : undefined}
+                  sx={j.id === highlighted ? { bgcolor: 'action.selected', p: 1 } : undefined}
+                >
                   <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
                     <Typography variant="subtitle2" sx={{ flex: 1 }}>
                       {label(KIND_LABEL, j.kind, t)}: {packageLabel(j)}
@@ -478,7 +504,10 @@ export function StorageJobsSection({
             <TableBody>
               {history.map((j) => (
                 <Fragment key={j.id}>
-                  <TableRow>
+                  <TableRow
+                    data-testid={`storage-history-job-${j.id}`}
+                    {...highlightProps(j, highlighted)}
+                  >
                     <TableCell>
                       {label(KIND_LABEL, j.kind, t)}
                       <ReasonCaption job={j} t={t} />

@@ -565,3 +565,30 @@ func TestParseDocumentNormalisesAreas(t *testing.T) {
 		t.Fatalf("Report wire = %s, want %s", rep, want)
 	}
 }
+
+// TestCopyJobImageRoundTrip pins the wire names of an image copy: set exactly
+// for an image package, absent otherwise.
+func TestCopyJobImageRoundTrip(t *testing.T) {
+	job := CopyJob{JobID: "j", Image: &ImageCopy{
+		IndexDigest: "sha256:i", Platform: "linux/arm64", ManifestDigest: "sha256:m", ConfigDigest: "sha256:c", Bytes: 42,
+	}}
+	raw, err := json.Marshal(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"image":{"index_digest":"sha256:i","platform":"linux/arm64","manifest_digest":"sha256:m","config_digest":"sha256:c","bytes":42}`
+	if !strings.Contains(string(raw), want) {
+		t.Fatalf("%s lacks %s", raw, want)
+	}
+	var back CopyJob
+	if err := json.Unmarshal(raw, &back); err != nil || back.Image == nil || *back.Image != *job.Image {
+		t.Fatalf("round trip = %+v, %v", back.Image, err)
+	}
+	raw, _ = json.Marshal(CopyJob{JobID: "j"})
+	if strings.Contains(string(raw), `"image"`) {
+		t.Fatalf("empty image travels: %s", raw)
+	}
+	if PhaseImporting != "importing" || PhasePreparing != "preparing" {
+		t.Fatalf("phases = %q %q", PhaseImporting, PhasePreparing)
+	}
+}

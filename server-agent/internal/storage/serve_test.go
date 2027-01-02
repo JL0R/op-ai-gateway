@@ -4,12 +4,14 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/ociimage/ocitest"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path/filepath"
@@ -446,5 +448,39 @@ func TestServeLegacyBinaryUnchanged(t *testing.T) {
 	applyDelete(t, s, "job-del", "bl1")
 	if exists(p) {
 		t.Fatal("legacy binary not deleted")
+	}
+}
+
+// TestServeImagePackageBlob: a grant for one blob of an image package
+// (blobs/sha256/<hex> below its OCI layout) serves exactly that blob's bytes,
+// so a copy target can pull one platform's blobs by their rel_path.
+func TestServeImagePackageBlob(t *testing.T) {
+	e := newUploadEnv(t)
+	f := ocitest.Image(t, "linux/amd64", "linux/arm64")
+	j := uploadImage(t, e, "job-img", "v1", f.BuildxTar())
+	if j.Phase != transfer.PhaseDone || j.Result == nil {
+		t.Fatalf("upload: %+v", j)
+	}
+	layer := f.Platforms[1].LayerHex
+	idx := -1
+	for i, rf := range j.Result.Files {
+		if rf.RelPath == "blobs/sha256/"+layer {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("the arm64 layer is not a file of the package: %+v", j.Result.Files)
+	}
+	e.s.Apply(transfer.Document{ETag: "g", Storage: &transfer.StorageSection{Grants: []transfer.CopyGrant{{
+		JobID: "copy-1", PackageID: "spk_job-img", Files: j.Result.Files, RequesterAddrs: []string{"127.0.0.1"},
+		SecretSHA256: secretHash("s3cret"), ExpiresAt: time.Now().Add(time.Hour),
+	}}}})
+	r := httptest.NewRequest(http.MethodGet, "/v1/copies/copy-1/files/"+strconv.Itoa(idx), nil)
+	r.RemoteAddr = net.JoinHostPort("127.0.0.1", "4000")
+	r.Header.Set("Authorization", "Bearer s3cret")
+	w := httptest.NewRecorder()
+	e.s.handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), f.Blobs[layer]) {
+		t.Fatalf("GET blob: %d %q, want the layer's bytes", w.Code, w.Body.Bytes())
 	}
 }

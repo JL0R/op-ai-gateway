@@ -110,12 +110,17 @@ the storage server keeps byte-identical files once, in a content store of hard l
 ([§7](#7-the-storage-catalog), [ADR-153](../09-architecture-decisions.md#adr-153--storage-servers-keep-a-per-volume-content-store-of-hard-links)),
 and gates the extract into a shared package ([§7.2](#72-compare-and-extract)). `storage_shared_packages` (agent 0.34.0) gates shared
 packages and their dependants on a copy target ([§7.1](#71-shared-packages),
-[§16.4](#164-the-target-pulls-verifies-and-installs)). The security model as a whole is summarized in
+[§16.4](#164-the-target-pulls-verifies-and-installs)). `storage_images` (agent 0.43.0) gates the package
+kind `image` on a storage server: the gateway sends an image upload only to an agent declaring it
+([Workload Images](workload-images.md)). `workload_images` (agent 0.43.0) gates image copies onto a
+workload server: a copy of an image package goes only to an agent declaring it, else
+`copy.agent_too_old`, and only through the Workload images rollout
+([Workload Images §8](workload-images.md#8-rollout-to-workload-servers)). The security model as a whole is summarized in
 [Security: storage servers, threats and defences](security-auth-rbac.md#storage-servers-threats-and-defences).
 
 ## 1. Server roles
 
-`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-171-migrations))
+`ai_servers.roles` ([migration 126](../reference/data-model.md#4-migration-history-177-migrations))
 is a comma-joined list in canonical order, `text not null default 'ai'`. The
 vocabulary is exactly `ai` and `storage`; a server carries at least one. Every
 row that existed before the migration reads back as `ai` only, so an AI-only
@@ -251,7 +256,10 @@ portal only shows it. A 0.29.0 agent adds the host's package `platform` (`linux-
 `linux-aarch64`, `darwin-arm64` or `windows-x86_64`, absent on any other host), the effective
 script opt-in `allow_scripts` (`install_allow_scripts` on, an install binaries directory
 configured, the agent not running as uid 0, never on Windows) and `targets`: `{target:"native",
-platform}` first, then one row per WSL install root ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). If either
+platform}` first, then one row per WSL install root ([§20](#20-install-packages-descriptor-scripts-and-snapshots)).
+A 0.43.0 agent adds `images_dir: true` while a workload image root is open, the target of image
+copies ([Workload Images §9](workload-images.md#9-the-copy-on-the-workload-server)); the installer
+then runs even without an install directory. If either
 role fails to start the agent logs it and carries on with its other roles.
 
 **Storage and install directories must not overlap.** Both roles keep per-job
@@ -333,6 +341,14 @@ Each telemetry sample may carry `disks[]`, one entry per volume:
 lists the kinds (never the paths) that live on the volume, `volume` is the
 mount point or drive.
 
+The kinds are the four of [§4](#4-agent-directories), `storage_mirror`, `storage_areas`, and
+since agent 0.43.0 `workload_images` (a workload server's image root, `workload_image_dir`) and
+`docker_root` (Docker's data root as the daemon's `/info` names it, reported only when the agent
+can read it as a directory). The gateway reads `workload_images` for the space verdict of an image
+rollout ([Workload Images §8](workload-images.md#8-rollout-to-workload-servers)). Known limitation:
+with Docker Desktop for Linux the daemon's data root is a path inside its VM, so a host directory of
+the same name makes `docker_root` name the wrong disk.
+
 Agent side:
 
 - Directories on one volume are merged into one entry. A directory belongs to
@@ -363,7 +379,7 @@ Agent side:
 
 Gateway ingest (`internal/gateway/agent_ingest.go`) sanitizes the list before it
 is stored in `server_telemetry_samples.disks_json`
-([migration 127](../reference/data-model.md#4-migration-history-171-migrations),
+([migration 127](../reference/data-model.md#4-migration-history-177-migrations),
 default `'[]'`, so older rows read as no disks): entries with `free > total`,
 `total == 0`, an empty volume or no known kind are dropped; unknown kinds are
 stripped from `dirs`; a duplicate volume keeps its first entry; at most 16
@@ -432,21 +448,26 @@ entries are kept. The performance history and live view expose them as `disks`
 
 The gateway holds the catalog; the agent keeps a manifest of what is on its disk.
 Four tables carry it ([Data Model](../reference/data-model.md#storage-servers),
-[migration 128](../reference/data-model.md#4-migration-history-171-migrations)):
+[migration 128](../reference/data-model.md#4-migration-history-177-migrations)):
 `storage_packages`, `storage_package_files`, `storage_jobs` and
 `server_transfer_capabilities`.
 
-**A package** is a binary or a model on one storage server.
+**A package** is a binary, a model or an image on one storage server.
 
-| | Binary | Model |
-|---|---|---|
-| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` |
-| `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` |
-| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) |
-| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` |
-| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none |
-| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments |
-| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` |
+| | Binary | Model | Image |
+|---|---|---|---|
+| Key (unique per server) | `(name, version, variant, platform)` | `(category, name, version, variant)` | `(name, version)` |
+| `category` | none | `chat`, `embedding`, `reranker`, `image`, `asr`, `tts` or `other` | none |
+| `version` | required, a safe segment | optional, a safe segment (free text; an import defaults it to the first 12 characters of the commit when the storage agent declares `storage_versions`, else it stays empty) | required, a safe segment (an operator label; the portal defaults it to the upload time) |
+| `variant` | optional, a safe segment other than `_` (the build flavour, such as `cuda-12.4`) | optional, a safe segment other than `_` (the quantisation, such as `Q8_0`); needs a version, else `400 storage.variant_requires_version` | none |
+| `platform` | optional: one of `linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `windows-x86_64` (else `400 storage.invalid_platform`); a descriptor's platform overrides the requested one when the upload finishes | none | none (the platform set is metadata) |
+| Files | exactly one archive; the server names its `rel_path` (relative to `<binaries_dir>/<name>`) `<version>.zip` or `<version>.tar.gz` when variant and platform are both empty, otherwise `<version>/<platform\|_>/<variant\|_>.zip` (or `.tar.gz`) | 1 to 64 files for an upload, up to 2000 for an import, each a relative path of 1 to 8 safe segments | exactly one OCI archive, named `image.tar` by the server (archive format `oci`, at most 64 GiB); the installed files are the canonical layout `oci-layout`, `index.json` and `blobs/sha256/<hex>` |
+| On disk (agent) | `<binaries_dir>/<name>/<version>/<platform\|_>/<variant\|_>.<zip\|tar.gz>` (`_` stands for an empty platform or variant); the legacy `<binaries_dir>/<name>/<version>.<zip\|tar.gz>` when both are empty | `<models_dir>/<category>/<name>[/<version>[/<variant>]]/<rel_path>` | `<binaries_dir>/.images/<name>/<version>/` |
+
+An **image** is a multi-platform OCI container image kept as a canonical OCI layout: its upload, the
+agent's verification, its metadata (`storage_packages.image_json`), the catalog across storage servers
+and its retention are described in [Workload Images](workload-images.md) (feature `storage_images`, agent
+0.43.0; an image upload is `409 storage.images_unsupported` for an older agent).
 
 An empty string means unset in every key part. The recorded file `rel_path` is the truth
 after an upload: a descriptor that overrides the platform changes only the catalog key,
@@ -890,17 +911,19 @@ server carries the `storage` role and holds the arrays below (`extracts`, `extra
 
 `target` is present only for an agent that declared `storage_target` and holds
 `copies[]`, one `{job_id, package, entries?, unpacked_bytes?, source, secret,
-expires_at, target?, dependencies?, as_dependency?}` per running copy onto this server: `package` is `{id, kind, category,
+expires_at, target?, dependencies?, as_dependency?, image?}` per running copy onto this server: `package` is `{id, kind, category,
 name, version, variant, platform, archive_format, files[], shared?}` with the gateway manifest
 (`shared: true` for a shared package, [§7.1](#71-shared-packages)), `dependencies` the shared
 packages it depends on by key and digest and `as_dependency: true` on a copy the gateway created
-only for a dependant ([§16.1](#161-creating-copies), [§16.4](#164-the-target-pulls-verifies-and-installs)), `entries` and
+only for a dependant ([§16.1](#161-creating-copies), [§16.4](#164-the-target-pulls-verifies-and-installs)), `image` (on a
+copy of an image package only) `{index_digest, platform, manifest_digest, config_digest, bytes}`, the
+platform variant the target pulls ([Workload Images §8](workload-images.md#8-rollout-to-workload-servers)), `entries` and
 `unpacked_bytes` (binary only) come from the job's snapshot, `source` is `{host, port,
 tls, server_name?}` and `secret` is the plaintext copy secret (the target needs it to
 authenticate; see the cache seal below). `target` is `wsl:<distro>` for a copy into a WSL install
 root and absent for the agent's own host; a non-native target is only ever named to an agent
 that declares `install_wsl_targets` ([§20](#20-install-packages-descriptor-scripts-and-snapshots)). A copy past its pull (the last phase its target
-reported to this gateway process is `installing` or `scripting`) keeps its entry when the network
+reported to this gateway process is `installing`, `scripting`, `importing` or `preparing`) keeps its entry when the network
 path or the secret can no longer be derived or its source server is gone, with the last good
 derivation or else without a source endpoint ([§16.3](#163-network-path-and-transport)); the
 target ignores any source change, an invalid one included, for a job from `verifying` on. It also holds `deletes[]`, one `{job_id,
@@ -943,7 +966,9 @@ the gateway learns that it holds no outcome of a job the gateway finished
 `jobs[]` entry is `{job_id, phase, bytes_done, bytes_total, rate_bps,
 current_file?, error_code?, error_message?, result?, script_log?}`; the phases are `queued`,
 `transferring`, `verifying`, `extracting`, `installing`, `scripting` (an install script runs at
-the final path, [§20](#20-install-packages-descriptor-scripts-and-snapshots)) and the terminal `done`, `failed`, `cancelled`. A `result` is
+the final path, [§20](#20-install-packages-descriptor-scripts-and-snapshots)), `importing` and
+`preparing` (an image copy's hand-over to the workload server's image store,
+[Workload Images §9](workload-images.md#9-the-copy-on-the-workload-server)) and the terminal `done`, `failed`, `cancelled`. A `result` is
 `{files[], entries?, unpacked_bytes?, descriptor?, path?, snapshot_digest?, packages?}`: `packages` is an extract's per-package result ([§7.2](#72-compare-and-extract)), `descriptor` is an
 ingested binary's `op-package.json`, `snapshot_digest` the digest over a scripted copy's sealed
 tree. `script_log` is the tail (at most 16 KiB of UTF-8) of a scripted install's output, the one
@@ -1917,10 +1942,14 @@ without it deletes the copy's staging. A permanent condition (a server deleted, 
 unreadable snapshot, no expiry) fails the job at once. A derivation that heals pushes both
 agents' documents. A sweeper also fails an active copy whose source or target no longer
 exists (`job.server_deleted`) and a queued or running copy whose source lost the `storage`
-role or whose target lost the `ai` role (`server.not_found`).
+role or whose target lost the role the copy needs (`server.not_found`): the `workload` role for
+a copy of an image package (its snapshot's kind is `image`,
+[Workload Images §8](workload-images.md#8-rollout-to-workload-servers)), the `ai` role for
+every other copy. A copy whose snapshot cannot be read is judged by `ai` and fails on its
+snapshot anyway.
 
-**A copy past its pull no longer needs its source.** Once the target has reported `installing` or
-`scripting` (the phase is remembered in memory per running copy), a failure that concerns only the
+**A copy past its pull no longer needs its source.** Once the target has reported `installing`,
+`scripting`, `importing` or `preparing` (the phase is remembered in memory per running copy), a failure that concerns only the
 pull, no network path, an unopenable secret or a deleted source server, neither fails the job nor
 holds the documents: the copy is delivered with its last good derivation or without a source
 endpoint, is exempt from the grace, and the sweeper skips its source. Failing it would cancel a
@@ -2054,7 +2083,8 @@ without `shared`, a shared package with dependencies, more than 32, repeated or 
 references, a binary reference with a category: `copy.invalid_job`).
 
 Phases reported upward: `queued`, `transferring`, `verifying`, `extracting` (binary),
-`installing`, `scripting` (a scripted package), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
+`installing`, `scripting` (a scripted package), `importing` and `preparing` (an image copy,
+[Workload Images §9](workload-images.md#9-the-copy-on-the-workload-server)), then `done`, `failed` or `cancelled`. Retries: a connection error, a `5xx`, a
 header timeout and `404 copy.grant_unknown` (the storage agent has not applied the grant yet,
 the NetBird policy is not in force yet) are retried with a backoff of 2 s doubling to 30 s,
 until 5 minutes have passed **without progress**, then `copy.source_unreachable`. Terminal on
@@ -2523,7 +2553,7 @@ distro), and a snapshot package carries the witness of [§20](#20-install-packag
 tree once it was checked, and `verification` `{state, class?, at}`. A shared package carries
 `shared: true`, one held only as a dependency also `as_dependency: true`, and a dependant its
 `dependencies` as `[{kind, category, name, version, variant, digest}]` (agent 0.34.0, all omitted
-when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-171-migrations)).
+when unset); the gateway stores the three ([migration 142](../reference/data-model.md#4-migration-history-177-migrations)).
 Pending records are never listed; a record that is being
 deleted still is. The gateway (`agent_ingest_installed.go`) ignores a delta of more than 4096
 entries whole and drops a malformed entry (a job id or name that is not a safe segment, a
@@ -2539,7 +2569,7 @@ safe name, a 64-hex digest, a variant that is empty or a safe segment other than
 without a category and with a version, a model with a valid category and a version under a
 variant; a missing target is native); it clamps negative counts to 0 and
 replaces the server's rows in `server_installed_packages`
-([migration 129](../reference/data-model.md#4-migration-history-171-migrations)) wholesale. One
+([migration 129](../reference/data-model.md#4-migration-history-177-migrations)) wholesale. One
 server's inventory writes run one at a time (replace, then note the report time for retention,
 [§11.1](#111-github-releases)), and a sample received before the newest inventory this process stored
 for the server (an HTTP sample racing a WebSocket frame, or the old connection during a
@@ -3428,7 +3458,7 @@ server. Delete it after switching storage back on.
 storage job is queued or running, or a server reports an installed package. It seeds
 `mirror_enabled=true` when a mirror source exists (the mirror still takes effect only while
 storage is on). A stored value is never overwritten
-([Data Model §4](../reference/data-model.md#4-migration-history-171-migrations)). An installation
+([Data Model §4](../reference/data-model.md#4-migration-history-177-migrations)). An installation
 that was rolled back to an earlier release and then upgraded again may start with storage off,
 because the migration runs only once and may have run before storage was in use: switch storage
 on in the system settings.

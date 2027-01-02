@@ -4008,6 +4008,39 @@ describe('ServerList storage section and roles', () => {
     expect(screen.getByRole('heading', { name: t.storageServers })).toBeInTheDocument();
   });
 
+  describe('?server= deep link of the Workload images matrix', () => {
+    afterEach(() => window.history.replaceState(null, '', '/'));
+    const jobApi = () => ({
+      listStorageJobs: vi.fn(async () => []),
+      getStorageCatalog: vi.fn(async () => ({ can_manage: false })) as never,
+    });
+
+    it('opens the jobs of the linked storage server', async () => {
+      window.history.replaceState(null, '', '/storage-servers?server=stor&job=j1');
+      const fakeApi = renderStorage(jobApi(), [storageServer]);
+      expect(await screen.findByText(t.storageJobsActive)).toBeInTheDocument();
+      expect(fakeApi.listStorageJobs).toHaveBeenCalledWith('stor', expect.anything());
+    });
+
+    it('stays on the list for an unknown server id', async () => {
+      window.history.replaceState(null, '', '/storage-servers?server=nope&job=j1');
+      const fakeApi = renderStorage(jobApi(), [storageServer]);
+      expect(await screen.findByText('Server stor')).toBeInTheDocument();
+      expect(screen.queryByText(t.storageJobsActive)).not.toBeInTheDocument();
+      expect(fakeApi.listStorageJobs).not.toHaveBeenCalled();
+    });
+
+    it('opens only once: going back to the list does not reopen it', async () => {
+      window.history.replaceState(null, '', '/storage-servers?server=stor&job=j1');
+      renderStorage(jobApi(), [storageServer]);
+      expect(await screen.findByText(t.storageJobsActive)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: t.back }));
+      expect(await screen.findByText('Server stor')).toBeInTheDocument();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(screen.queryByText(t.storageJobsActive)).not.toBeInTheDocument();
+    });
+  });
+
   it('offers no Applications or Benchmark action for a storage-only server', async () => {
     renderStorage({}, [storageServer]);
     await screen.findByText('Server stor');

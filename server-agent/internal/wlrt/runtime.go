@@ -211,6 +211,10 @@ type Options struct {
 	VM           backend
 	RequireVM    bool
 	VMOverheadMB int
+	// Images is the image store of storage-delivered images; nil = none (a
+	// container entry on op-images.invalid reads image_not_delivered, and
+	// ImageStatus is nil).
+	Images ImageStore
 
 	clock       clock                                             // tests only; default: real timers on Now
 	healthCheck func(ctx context.Context, addr, path string) bool // tests only; default: healthCheckVia over the runtime's dial
@@ -241,6 +245,9 @@ type Runtime struct {
 
 	statusMu sync.Mutex
 	status   []sample.WorkloadContainerStatus
+	// imgKeep and imgNames are the snapshot ImageStatus reads
+	// (publishImages), under statusMu.
+	imgKeep, imgNames []string
 
 	// logs holds every container's retained and live output (logs.go);
 	// hostBusy is the last host busy-CPU reading (cpu.go).
@@ -283,7 +290,11 @@ type Runtime struct {
 	// meanwhile (gcVMImages).
 	vmGC      chan struct{}
 	vmGCAgain bool
-	applied   bool
+	// storeGC: the image store's collection is in flight; storeGCAgain:
+	// another one was asked for meanwhile (collectImages).
+	storeGC      bool
+	storeGCAgain bool
+	applied      bool
 	// adopt is the Docker backend's startup phase (adopt or remove what an
 	// earlier agent left), vmAdopt the vm backend's (sweep): each gates only
 	// the starts on its own backend.
@@ -319,6 +330,10 @@ type Runtime struct {
 
 	// isolationPolicy is the applied document's IsolationPolicy.
 	isolationPolicy string
+	// heldImages and imageNames are the applied document's HeldImages and
+	// ImageNames (imageKeep, ImageStatus).
+	heldImages []HeldImage
+	imageNames []string
 	// areaDirs are the instance directories below AreasDir in their grace
 	// period or being deleted (areas.go).
 	areaDirs map[string]*areaDir
@@ -565,6 +580,7 @@ func (r *Runtime) pin(c *ctr) func() {
 					c.pins--
 				}
 				c.lastUsed = r.clk.Now()
+				r.settleWhenQuiet(c)
 			})
 		})
 	}
@@ -644,6 +660,7 @@ func (r *Runtime) sortedIDs() []string {
 func (r *Runtime) apply(doc Document) {
 	now := r.clk.Now()
 	r.isolationPolicy = doc.IsolationPolicy
+	r.heldImages, r.imageNames = slices.Clone(doc.HeldImages), slices.Clone(doc.ImageNames)
 	seen := make(map[string]bool, len(doc.Containers))
 	for _, s := range doc.Containers {
 		if s.ID == "" || seen[s.ID] || instanceNameRe.MatchString(s.ID) {
@@ -651,26 +668,36 @@ func (r *Runtime) apply(doc Document) {
 		}
 		seen[s.ID] = true
 		s.normalizeAgent()
+		if len(s.Volumes) > 0 && !s.PerUser {
+			r.keepAreaDir(s.ID) // its volumes' working copies are still wanted
+		}
 		c := r.ctrs[s.ID]
-		if c == nil {
+		switch {
+		case c == nil:
 			c = &ctr{id: s.ID, state: StateStopped, since: now}
 			r.ctrs[s.ID] = c
-		} else if c.spec.SpecHash != s.SpecHash {
+		case c.spec.SpecHash == s.SpecHash:
+			c.pending = nil // back at the spec it runs: nothing waits
+		case s.Apply == ApplyWhenIdle && c.upOrComingUp():
+			// The new spec waits for c's first quiet moment
+			// (switchWhenQuiet); a newer document replaces it.
+			next := s
+			c.pending = &next
+			s = heldSpec(c.spec, next)
+		default:
+			c.pending = nil
 			r.respec(c)
 		}
 		c.removed = false
 		c.spec = s
 		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
-		if len(s.Volumes) > 0 && !s.PerUser {
-			r.keepAreaDir(s.ID) // its volumes' working copies are still wanted
-		}
 	}
 	for id, c := range r.ctrs {
 		if c.parent != "" {
 			continue // instances follow their definition (dropStaleInstances)
 		}
 		if !seen[id] {
-			c.removed = true
+			c.removed, c.pending = true, nil
 			// Answer now, not after the stop: the id is gone.
 			r.failWaiters(c, ErrNotFound)
 		}
@@ -683,6 +710,7 @@ func (r *Runtime) apply(doc Document) {
 	r.sweepRetained()
 	r.beginAdoption()
 	r.reconcileAll()
+	r.collectImages()
 }
 
 // respec prepares c for a new spec: a fresh failure streak (an old backoff
@@ -697,6 +725,81 @@ func (r *Runtime) respec(c *ctr) {
 	case StatePulling, StateStarting, StateRunning:
 		c.restart = !c.admitWait
 	}
+}
+
+// upOrComingUp: c runs, starts or pulls under its spec. A start still
+// waiting for admission (admitWait) has no container yet: not up.
+func (c *ctr) upOrComingUp() bool {
+	switch c.state {
+	case StatePulling, StateRunning:
+		return true
+	case StateStarting:
+		return !c.admitWait
+	}
+	return false
+}
+
+// holdsOldSpec: c is up or coming up under its spec and not quiet (a call,
+// pin or waiter uses it, or its start is in flight) -- what keeps a new
+// spec waiting under ApplyWhenIdle. A container that is down (stopped,
+// stopping, backing off, failed) holds nothing: its waiters only want a
+// container, and the new spec serves them.
+func (c *ctr) holdsOldSpec() bool {
+	return c.upOrComingUp() && !c.quiet()
+}
+
+// heldSpec is the spec a container keeps while next waits for its quiet
+// moment (ApplyWhenIdle): running, what its container was built from --
+// the hashed fields, the secrets and registry credential its log masking
+// needs, and the health path its image answers -- with next's settings
+// that never recreate a container (mode, admin state, timeouts, names, the
+// live volume areas, apply), which act at once.
+func heldSpec(running, next ContainerSpec) ContainerSpec {
+	held := running
+	held.Slug, held.Name = next.Slug, next.Name
+	held.Mode, held.AdminState = next.Mode, next.AdminState
+	held.IdleTimeoutSeconds, held.StartupTimeoutSeconds = next.IdleTimeoutSeconds, next.StartupTimeoutSeconds
+	held.VolumeAreaIDs, held.Apply = next.VolumeAreaIDs, next.Apply
+	return held
+}
+
+// quiet: no call, pin or waiter on c and no pipeline in flight.
+func (c *ctr) quiet() bool { return !c.busy && c.pins == 0 && len(c.waiters) == 0 }
+
+// switchWhenQuiet applies what waits for c's first quiet moment
+// (ApplyWhenIdle), or for c going down, and reports whether it did: c takes
+// its pending spec (respec: a container up under the old one restarts,
+// once), or, as an instance still on the old spec of its definition, it is
+// removed and its waiters retry on a new instance of the new one. The caller
+// reconciles c.
+func (r *Runtime) switchWhenQuiet(c *ctr) bool {
+	if c.removed || c.busy || c.holdsOldSpec() {
+		return false // (a stop in flight: its end reconciles c)
+	}
+	if s := c.pending; s != nil {
+		c.pending = nil
+		r.respec(c)
+		c.spec = *s
+		r.logs.configure(s.ID, s.Secrets, s.RegistryAuth)
+		return true
+	}
+	if r.staleInstance(c) {
+		c.removed = true
+		r.failWaiters(c, ErrUnavailable{Reason: ReasonInstanceStopping})
+		return true
+	}
+	return false
+}
+
+// settleWhenQuiet is switchWhenQuiet where no reconcile follows anyway (a
+// pin release, a container that came up, the idle scan): it reconciles c
+// when it switched.
+func (r *Runtime) settleWhenQuiet(c *ctr) bool {
+	if !r.switchWhenQuiet(c) {
+		return false
+	}
+	r.reconcile(c)
+	return true
 }
 
 func (r *Runtime) dockerUsable() bool { return r.o.Docker != nil && r.o.GOOS != "windows" }
@@ -804,6 +907,15 @@ func (r *Runtime) ensure(id string, w *waiter) {
 		w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonVMNotUsable}}
 		return
 	}
+	if c.state == StateBackoff && c.reason == ReasonImageNotDelivered {
+		if !r.imageDelivered(c) {
+			// Known to fail until a copy delivers the image: answer now
+			// rather than after the backoff or the startup timeout.
+			w.reply <- ensureResult{release: noop, err: ErrUnavailable{Reason: ReasonImageNotDelivered}}
+			return
+		}
+		r.cancel(&c.backoffT) // delivered meanwhile: start now
+	}
 	if c.state == StateRunning && (c.hostPort > 0 || stdio) && !c.busy {
 		w.reply <- ensureResult{addr: r.addrOf(c), release: r.pin(c)}
 		return
@@ -906,6 +1018,9 @@ func startErr(reason string) error {
 	case reason == ReasonAreaLeased:
 		// Not a timeout: the gateway tells the session why it cannot start.
 		return ErrUnavailable{Reason: ReasonAreaLeased}
+	case reason == ReasonImageNotDelivered:
+		// Neither: the image has to be copied here first.
+		return ErrUnavailable{Reason: ReasonImageNotDelivered}
 	}
 	return ErrStartTimeout
 }

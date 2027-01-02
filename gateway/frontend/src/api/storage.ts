@@ -25,8 +25,8 @@ export const STORAGE_MODEL_CATEGORIES = [
 ] as const;
 export type StorageModelCategory = (typeof STORAGE_MODEL_CATEGORIES)[number];
 
-export type StoragePackageKind = 'binary' | 'model';
-export type StorageArchiveFormat = 'zip' | 'tar.gz';
+export type StoragePackageKind = 'binary' | 'model' | 'image';
+export type StorageArchiveFormat = 'zip' | 'tar.gz' | 'oci';
 
 export interface StoragePackageFile {
   rel_path: string;
@@ -77,6 +77,30 @@ export interface StoragePackage {
   // Shared packages that already hold some of this package's contents (the
   // sha256 of those) and that it does not depend on yet.
   shared_suggestions: StorageSharedSuggestion[];
+  // An image package's metadata; absent or null for other kinds and while an
+  // image has none yet.
+  image?: StorageImage | null;
+}
+
+export interface StorageImagePlatform {
+  platform: string;
+  manifest_digest: string;
+  config_digest: string;
+  bytes: number;
+  layers: number;
+  created: string;
+}
+
+// The pinned reference is op-images.invalid/<name>@<index digest>.
+export interface StorageImage {
+  index_digest: string;
+  reference: string;
+  platforms: StorageImagePlatform[];
+  version_label: string;
+  // upload or reference_build; built_at and git_revision are a reference build's.
+  origin: string;
+  built_at: string | null;
+  git_revision: string;
 }
 
 export interface StorageSharedSuggestion {
@@ -104,6 +128,9 @@ export interface StorageAgentStatus {
   // The agent can list and download GitHub releases; false hides the GitHub
   // sources and their download dialog.
   github: boolean;
+  // The agent can hold container image packages (storage_images); false
+  // refuses an image upload. Optional so older fixtures compile.
+  images?: boolean;
 }
 
 // One content (by SHA-256) every compared package holds; paths maps each
@@ -192,7 +219,7 @@ export interface StorageJob {
 export interface UploadFileRequest {
   rel_path: string;
   size: number;
-  // Optional: 64 lowercase hex digits; the agent fails the upload on a mismatch.
+  // 64 lowercase hex digits; the agent fails the upload on a mismatch.
   expected_sha256: string;
 }
 
@@ -212,6 +239,16 @@ export interface StorageUploadRequest {
   // Makes the package a shared package other packages can depend on.
   shared?: boolean;
   files: UploadFileRequest[];
+}
+
+// An image upload: the one archive, image.tar, of an OCI image. The image has
+// no category, variant or platform of its own.
+export interface StorageImageUploadRequest {
+  kind: 'image';
+  name: string;
+  version: string;
+  archive_format: 'oci';
+  files: { rel_path: string; size: number }[];
 }
 
 export interface StorageUpload {
@@ -531,8 +568,10 @@ export function storageApi(fetcher: Fetcher) {
       }),
     extractToSharedPackage: (serverId: string, body: ExtractRequest) =>
       request<StorageJob>(fetcher, `${base(serverId)}/extract`, { method: 'POST', body }),
-    createStorageUpload: (serverId: string, body: StorageUploadRequest) =>
-      request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
+    createStorageUpload: (
+      serverId: string,
+      body: StorageUploadRequest | StorageImageUploadRequest,
+    ) => request<StorageUpload>(fetcher, `${base(serverId)}/uploads`, { method: 'POST', body }),
     getStorageUploadStatus: (serverId: string, jobId: string, signal?: AbortSignal) =>
       request<StorageUploadStatus>(
         fetcher,

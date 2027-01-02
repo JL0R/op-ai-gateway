@@ -37,6 +37,7 @@ import { mirrorApi } from './api/mirror';
 import { storageModuleApi } from './api/storageModule';
 import { workloadModuleApi } from './api/workloadModule';
 import { workloadContainersApi } from './api/workloadContainers';
+import { workloadImagesApi } from './api/workloadImages';
 import { mcpModuleApi } from './api/mcpModule';
 import { agentsModuleApi } from './api/agentsModule';
 import { agentsApi } from './api/agents';
@@ -75,6 +76,7 @@ export * from './api/storageUpload';
 export * from './api/mirror';
 export * from './api/storageModule';
 export * from './api/workloadContainers';
+export * from './api/workloadImages';
 export * from './api/mcpServers';
 export * from './api/oauth';
 export * from './api/files';
@@ -120,6 +122,7 @@ export function createPortalApi(fetcher: Fetcher = fetch) {
     ...storageModuleApi(fetcher),
     ...workloadModuleApi(fetcher),
     ...workloadContainersApi(fetcher),
+    ...workloadImagesApi(fetcher),
     ...mcpModuleApi(fetcher),
     ...agentsModuleApi(fetcher),
     ...agentsApi(fetcher),

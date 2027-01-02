@@ -205,6 +205,11 @@ var migrations = []migration{
 	{version: 169, name: "workload_vm_isolation", up: migration169Up},
 	{version: 171, name: "agent_templates_catalog_allow_http", up: migration171Up},
 	{version: 172, name: "usage_vendor_account_snapshot", up: migration172Up},
+	{version: 173, name: "storage_packages_image_json", up: migration173Up},
+	{version: 174, name: "workload_image_switches", up: migration174Up},
+	{version: 175, name: "workload_containers_image_auto_update", up: migration175Up},
+	{version: 176, name: "ai_servers_storage_workload_images", up: migration176Up},
+	{version: 177, name: "workload_image_problem_dismissals", up: migration177Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7223,6 +7228,90 @@ func migration172Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 		if err := addColumnIfMissing(ctx, tx, dl, "usage_events", col); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// migration173Up adds storage_packages.image_json: the OCI metadata of an
+// image package (empty for every other kind). addColumnIfMissing keeps the
+// migration re-runnable.
+func migration173Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "storage_packages", "image_json text not null default ''")
+}
+
+// migration174Up creates workload_image_switches: one row per change of a
+// container definition from one image version to another. It has no foreign
+// key to workload_containers: a deleted definition keeps its history (the
+// delete cancels its open switches). applied_at is null until the switch took
+// effect; first_started_at is null until the auto-rollback saw the new image
+// start (set once, it survives a gateway restart). The state index serves the
+// open-switch list. The statements are idempotent, and first_started_at is
+// added to a table an earlier form of this migration created without it.
+func migration174Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	ts := dl.timestampType()
+	for _, stmt := range []string{
+		`create table if not exists workload_image_switches (
+			id text primary key,
+			container_id text not null default '',
+			server_id text not null default '',
+			image_name text not null default '',
+			from_image text not null default '',
+			to_image text not null default '',
+			mode text not null default '',
+			state text not null default '',
+			initiated_by text not null default '',
+			error_code text not null default '',
+			created_at ` + ts + ` not null,
+			updated_at ` + ts + ` not null,
+			applied_at ` + ts + `,
+			first_started_at ` + ts + `
+		)`,
+		`create index if not exists idx_workload_image_switches_container on workload_image_switches(container_id, created_at)`,
+		// OpenWorkloadImageSwitches (state in queued, waiting_idle) runs on
+		// every rollout pass and workload document build; the table is never
+		// pruned.
+		`create index if not exists idx_workload_image_switches_state on workload_image_switches(state)`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration 174: %w", err)
+		}
+	}
+	if err := addColumnIfMissing(ctx, tx, dl, "workload_image_switches", "first_started_at "+ts); err != nil {
+		return fmt.Errorf("migration 174: %w", err)
+	}
+	return nil
+}
+
+// migration175Up gives a workload container definition the image_auto_update
+// flag (0/1, default 0): follow newer image versions automatically. An integer,
+// not boolean: sanitizeArgs binds a Go bool as 0/1 on both drivers, like the
+// other flags (user_agents_allowed, catalog_allow_http). addColumnIfMissing
+// keeps the migration re-runnable.
+func migration175Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "workload_containers", "image_auto_update integer not null default 0")
+}
+
+// migration176Up gives a server the storage_workload_images mark (0/1,
+// default 0): a storage server the gateway imports the reference workload
+// images onto. An integer, not boolean, like the other ai_servers flags
+// (user_agents_allowed, files_allowed): sanitizeArgs binds a Go bool as 0/1
+// on both drivers. addColumnIfMissing keeps the migration re-runnable.
+func migration176Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	return addColumnIfMissing(ctx, tx, dl, "ai_servers", "storage_workload_images integer not null default 0")
+}
+
+// migration177Up creates workload_image_problem_dismissals: one row per
+// dismissed workload image problem, keyed by the problem's key (which names
+// the job or switch it comes from, so a recurrence has a new key), with who
+// dismissed it and when. The drift self-heal keeps its reset points here too,
+// under keys of their own prefix. The statement is idempotent.
+func migration177Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	if _, err := tx.ExecContext(ctx, `create table if not exists workload_image_problem_dismissals (
+			problem_key text primary key,
+			dismissed_by text not null default '',
+			dismissed_at `+dl.timestampType()+` not null
+		)`); err != nil {
+		return fmt.Errorf("migration 177: %w", err)
 	}
 	return nil
 }

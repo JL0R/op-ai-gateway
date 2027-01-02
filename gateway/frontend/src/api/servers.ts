@@ -190,6 +190,10 @@ export type PortalServer = {
   // Whether this storage server may hold file areas (opt-in). Always present on
   // the real wire DTO; optional here so PortalServer fixtures compile unchanged.
   files_allowed?: boolean;
+  // Whether this storage server is marked as an image storage server (the
+  // reference workload images are imported onto it). Always present on the real
+  // wire DTO; optional here like files_allowed.
+  storage_workload_images?: boolean;
   // Whether this server's agent currently declares area_store (storage_areas_dir
   // configured); false while the declaration is unknown. Ticking files_allowed
   // and choosing the server as the default storage server need it. Always

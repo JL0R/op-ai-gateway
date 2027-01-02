@@ -313,6 +313,62 @@ describe('StorageJobsSection', () => {
     );
     expect(await screen.findByText(t.errorCopyHashMismatch)).toBeInTheDocument();
   });
+  it.each([
+    ['importing', t.storageJobPhaseImporting],
+    ['preparing', t.storageJobPhasePreparing],
+  ])('labels the %s phase of an image copy', async (phase, text) => {
+    const copy = job({ id: 'c9', kind: 'copy', progress: { ...progress, phase } });
+    const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+      opts.active ? [copy] : [],
+    );
+    render(
+      <StorageJobsSection
+        t={t}
+        api={{ listServerStorageJobs, cancelStorageJob: vi.fn() } as never}
+        serverId="ai1"
+        scope="server"
+        sleep={() => new Promise<void>(() => undefined)}
+      />,
+    );
+    expect(await screen.findByTestId('storage-active-job-c9')).toHaveTextContent(text);
+  });
+
+  it('highlights the job named by the job query parameter', async () => {
+    window.history.replaceState(null, '', '/storage-servers?server=ai1&job=c7');
+    try {
+      const jobs = [job({ id: 'c6', state: 'done' }), job({ id: 'c7', state: 'done' })];
+      const listServerStorageJobs = vi.fn(async (_id: string, opts: { active?: boolean } = {}) =>
+        opts.active ? [] : jobs,
+      );
+      render(
+        <StorageJobsSection
+          t={t}
+          api={{ listServerStorageJobs, cancelStorageJob: vi.fn() } as never}
+          serverId="ai1"
+          scope="server"
+          sleep={() => new Promise<void>(() => undefined)}
+        />,
+      );
+      expect(await screen.findByTestId('storage-history-job-c7')).toBeInTheDocument();
+      expect(screen.getByTestId('storage-history-job-c7')).toHaveAttribute('aria-current', 'true');
+      expect(screen.getByTestId('storage-history-job-c6')).not.toHaveAttribute('aria-current');
+      // The address bar changes without a remount: the highlight follows.
+      window.history.replaceState(null, '', '/storage-servers?server=ai1&job=c6');
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId('storage-history-job-c6')).toHaveAttribute(
+          'aria-current',
+          'true',
+        ),
+      );
+      expect(screen.getByTestId('storage-history-job-c7')).not.toHaveAttribute('aria-current');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('labels the scripting phase and the WSL target of a copy', async () => {
     const copy = job({
       id: 'c3',

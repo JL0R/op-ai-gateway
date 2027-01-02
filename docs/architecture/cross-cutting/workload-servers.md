@@ -147,7 +147,7 @@ A **kind** says how a workload server is meant to run workloads. The vocabulary 
 `native`, `docker` and `vm`. A `vm` carries a **hypervisor**, whose vocabulary is exactly
 `qemu`; the hypervisor is empty for `native` and `docker` and required for `vm`.
 
-`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-171-migrations))
+`workload_server_kinds` ([migration 145](../reference/data-model.md#4-migration-history-177-migrations))
 has one row per enabled kind: `server_id` (cascading with `ai_servers`), `kind`,
 `hypervisor` (`''` when none) and `created_at`, primary key `(server_id, kind, hypervisor)`. A
 table rather than a comma-joined column, so later sub-projects can add per-kind settings as
@@ -177,7 +177,7 @@ Enabling a kind in the portal is **one** of the two keys. It does not make the k
 ### 4.1 The isolation policy
 
 A workload server also carries an **isolation policy**, `ai_servers.workload_isolation`
-([migration 169](../reference/data-model.md#4-migration-history-171-migrations)): `container` (the default:
+([migration 169](../reference/data-model.md#4-migration-history-177-migrations)): `container` (the default:
 containers and VMs may run) or `vm` (**vm only**: every definition on the server runs in a VM, whatever its
 own setting, [Workload Containers §14.1](workload-containers.md#141-the-isolation-setting-and-the-effective-isolation)).
 `PUT /api/portal/servers/{id}/workload-isolation` takes `{"isolation": "container" | "vm"}` with the same gate
@@ -268,7 +268,11 @@ entries present:
 ```
 
 `require_vm` is `workload_require_vm` and is omitted while false; the runtime adds `containers` and
-`host_cpu_busy_nanos` ([Workload Containers §3.7](workload-containers.md#37-status-in-the-telemetry-sample)).
+`host_cpu_busy_nanos` ([Workload Containers §3.7](workload-containers.md#37-status-in-the-telemetry-sample)),
+and, with an image store, `images`: the state of each storage-delivered image it keeps, its
+allowlist verdict per image name and the Docker image store in use
+([Workload Images §13](workload-images.md#13-states-and-the-matrix)). The gateway validates `images`
+entry by entry; an invalid entry or verdict is dropped alone, never the block.
 
 With no opt-in set the block is **omitted**, so a non-workload agent's sample is unchanged. The
 agent **declares `workload_role` unconditionally**, like `storage_role`: whether an opt-in is

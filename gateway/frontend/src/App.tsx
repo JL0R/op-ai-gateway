@@ -36,6 +36,7 @@ import { SetPassword } from './components/SetPassword';
 import { OAuthConsent } from './components/OAuthConsent';
 import { navItems, viewRegistry, type ViewGateCtx, type ViewRenderCtx } from './components/views';
 import { NavSidebar } from './components/NavSidebar';
+import { useWorkloadImageProblemCount } from './components/shared/useWorkloadImageProblemCount';
 import { SystemAdminModeControl } from './components/SystemAdminModeControl';
 import { ColorModeMenu } from './theme/ColorModeMenu';
 import { Brand } from './theme/Brand';
@@ -223,6 +224,14 @@ export default function App() {
   const refreshPortalDataSilently = useCallback(() => {
     void loadPortalData({ silent: true });
   }, [loadPortalData]);
+
+  // Attention badge of the Workload images entry: the open problems, read every
+  // 60 s while the workload and storage modules are on.
+  const { count: workloadImageProblemCount, refresh: refreshWorkloadImageProblems } =
+    useWorkloadImageProblemCount(
+      api.listWorkloadImageProblems,
+      authState === 'authenticated' && workloadEnabled && storageEnabled,
+    );
 
   // Live Models view: poll models (+ manageModels for admins) every ~5s while the
   // Models view is shown, so Angeboten / Geladen / availability stay current. Silent
@@ -631,6 +640,7 @@ export default function App() {
     fileProjectInviteToken,
     onFileProjectInviteHandled: handleFileProjectInviteHandled,
     onNavigate: setView,
+    onWorkloadImageProblemsChanged: refreshWorkloadImageProblems,
   };
   const requestedEntry = viewRegistry[view];
   // Deliberate fallback: if the requested view's gate no longer holds (e.g.
@@ -750,6 +760,7 @@ export default function App() {
                 filesEnabled={filesEnabled}
                 mirrorEnabled={mirrorEnabled}
                 systemAdminMode={systemAdminMode}
+                attentionCounts={{ workloadImages: workloadImageProblemCount }}
                 t={t}
               />
               <Box

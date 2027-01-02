@@ -28,6 +28,7 @@ import (
 func (r *Runtime) publish() {
 	out := make([]sample.WorkloadContainerStatus, 0, len(r.ctrs))
 	instances := r.instanceStatuses()
+	staleParents := r.staleInstanceParents()
 	closing, ownClosing, ownFailing := r.closingContainers()
 	// The time a forgotten container began to close stays the same across
 	// publishes, so an unchanged report does not ring the doorbell.
@@ -57,7 +58,10 @@ func (r *Runtime) publish() {
 		st := sample.WorkloadContainerStatus{
 			ID: c.id, State: c.state, Reason: c.reason, Since: c.since,
 			Restarts: c.restarts, ImageDigest: c.imageDigest, DockerID: c.dockerID,
-			Sync: failingSync(ownFailing[id]),
+			Sync: failingSync(ownFailing[id]), RunningImage: c.runningImage,
+			// A new spec waits for the container's quiet moment, or an
+			// instance still runs its definition's old one (ApplyWhenIdle).
+			SwitchPending: c.pending != nil || staleParents[c.id],
 		}
 		if c.reason == ReasonVolumeLeased {
 			st.LeaseHolderServer = c.leaseHolderServer
@@ -85,6 +89,7 @@ func (r *Runtime) publish() {
 		out = append(out, sample.WorkloadContainerStatus{ID: id, State: StateStopping, Since: r.closingSince[id], Sync: failingSync(ownFailing[id])})
 	}
 	r.statusMu.Lock()
+	r.publishImages()
 	changed := !sameStatus(r.status, out, false)
 	// A new CPU or memory reading alone updates the snapshot but does not
 	// ring the doorbell: the next sample carries it anyway.

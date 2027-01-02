@@ -228,22 +228,46 @@ reports success on a broken corpus is worse than no checker.
   tarball's members (`SOURCES`, `guest.json`, `initramfs`, `vmlinuz`), `guest.json`'s version (the agent's),
   architecture and protocol, the `linux` and `e2fsprogs` lines of `SOURCES`, and that `hashes-<arch>.txt` are the
   hashes of the shipped files. It publishes nothing.
-- **Agent image job** (`agent-image`, `images/agent-codex`): builds the reference agent image
-  (`docker build -f images/agent-codex/Dockerfile -t op-agent-codex:ci .` from the repository root, no push; the
-  build context is the root and `Dockerfile.dockerignore` admits only `gateway-connect/` and `images/agent-codex/`),
-  runs `entrypoint_test.sh` inside it under dash (the image's
-  `/bin/sh`), runs the same test on the runner host with `REQUIRE_REAL_GIT=1` (the image has no `python3`, so the
-  real-git case runs only on the host, and a missing `git` or `python3` there fails instead of skipping), and
-  smoke-checks that `codex-acp` answers an ACP `initialize` on stdin with `agentInfo.version` `2.16.1` (bounded by
-  `timeout 60`; a missing or different answer fails). It then runs the **live check**
-  (`images/agent-codex/livecheck/run.sh`, `make test-agent-image-live`): the real image against a loopback stub
-  gateway, in two cases (image generation and web search both on, and search only). It asserts that the agent's
-  `model` option lists exactly the stub's models, that a session on a local model reaches the stub, that a code-mode
-  bundled model's request carries `image_gen` and `web.run` as granted, and that the run token appears nowhere in
-  stderr or files. The job runs on every push to `main`, and elsewhere only when
-  a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/`,
-  `gateway-connect/` or `ci.yml`. The filter needs the history (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a
-  diff that errors, runs everything.
+- **Agent image jobs** (`agent-image-changes`, `agent-image`, `agent-image-repro`; `images/agent-codex`, the
+  packer `server-agent/cmd/op-image-pack` and its packages, [Workload Images §19](workload-images.md#19-the-reference-build-and-the-automatic-import)):
+  - **`agent-image-changes`** is the path filter of the other two. It runs on every push to `main` and, elsewhere,
+    only when a diff against the pull request's base (or the push's previous head) touches `images/agent-codex/`,
+    `gateway-connect/`, `gateway/deploy/Dockerfile.agent-builder` (or its ignore file), `gateway/deploy/build-agents.sh`
+    (or its test), `server-agent/cmd/op-image-pack/`, `server-agent/internal/imagepack/`,
+    `server-agent/internal/ociimage/`, `server-agent/internal/ocipull/` or `ci.yml`. It needs the history
+    (`fetch-depth: 0`) and fails closed: an unknown or all-zero base, or a diff that errors, runs everything. The later
+    steps of both jobs carry `if: env.IMAGE_CHECKS == 'true'`.
+  - **`agent-image`** checks that the agent-codex stages are the same block in both Dockerfiles
+    (`dockerfile_sync_test.sh`), builds `op-image-pack` and runs the self-tests of `drift_check.sh` and
+    `repro_diff.sh`. It builds the reference agent image (`docker build -f images/agent-codex/Dockerfile -t
+    op-agent-codex:ci .` from the repository root, no push; the build context is the root and `Dockerfile.dockerignore`
+    admits only `gateway-connect/` and `images/agent-codex/`), builds the `agent-codex` stage of
+    `Dockerfile.agent-builder` to a root filesystem tar and packs it with `op-image-pack pack`, runs the shell
+    cases of `gateway/deploy/build-agents.test.sh` (the builder's `build_images`: the swap of a rebuilt layout,
+    a stale staging directory, world-readable layout files), and runs the
+    **drift check**: `drift_check.sh` holds the Docker-built image against `images/agent-codex/image.json` (entrypoint,
+    user, working directory, environment, labels) and against the packed layer (path, type, mode, owner, size and
+    link target of every entry), so the two Dockerfiles cannot drift apart unnoticed. It then loads the **packed**
+    image into Docker (`op-image-pack docker-archive`, as the agent's import does) and checks that it carries the packed
+    layers (and, on the classic image store, the packed config digest as its ID). The remaining steps run against
+    both images, `op-agent-codex:ci` and `op-agent-codex:packed`: `entrypoint_test.sh` inside the image under dash (the
+    image's `/bin/sh`), the same test on the runner host with `REQUIRE_REAL_GIT=1` (the image has no `python3`, so the
+    real-git case runs only on the host, and a missing `git` or `python3` there fails instead of skipping), a smoke
+    check that `codex-acp` answers an ACP `initialize` on stdin with `agentInfo.version` `2.16.1` (bounded by `timeout
+    60`; a missing or different answer fails), and the **live check** (`images/agent-codex/livecheck/run.sh`, `make
+    test-agent-image-live`): the real image against a loopback stub gateway, in two cases (image generation and web
+    search both on, and search only). It asserts that the agent's `model` option lists exactly the stub's models, that
+    a session on a local model reaches the stub, that a code-mode bundled model's request carries `image_gen` and
+    `web.run` as granted, and that the run token appears nowhere in stderr or files.
+  - **`agent-image-repro`** builds the `agent-codex` stage twice with `--no-cache`, packs each and compares the index
+    digests. Equal digests pass. When they differ, `repro_diff.sh` lists every path of the two packed layers whose
+    type, mode, owner, link target or content differs and **passes only when the differences are tolerated**:
+    `var/lib/dpkg/status`, or an npm `package.json` under `usr/local/lib/node_modules`, present on both sides with
+    other content. A tolerated difference is not silent:
+    the step prints a `::warning::` annotation and writes the counts and the lists to the step summary. Any other
+    difference, or a difference in the config or manifest with no file difference, fails the job. Whether the
+    builds pack to one digest exactly, or only to one modulo the tolerated files, is what the job's step summary
+    shows on each run.
 - **Docs job**: `sh scripts/check-docs.test.sh` then `./scripts/check-docs.sh`
   ([§4.1](#41-documentation-consistency-make-lint-docs)). No toolchain setup —
   it needs only the checkout.
@@ -438,7 +462,7 @@ reports success on a broken corpus is worse than no checker.
   such a change.
 
 > **Only `e2e:runtime` and `e2e:rpc-cluster` run in CI; the other 24 Playwright
-> suites do not.** `.github/workflows/ci.yml` has ten jobs — `go`, `agent-image`, `guest-bundle`, `docs`,
+> suites do not.** `.github/workflows/ci.yml` has twelve jobs — `go`, `agent-image-changes`, `agent-image`, `agent-image-repro`, `guest-bundle`, `docs`,
 > `sonar-scripts`, `opencode-config-script`, `frontend`, `vscode-extension`,
 > `e2e-runtime` and `e2e-rpc-cluster`. `e2e-runtime` runs `npm run e2e:runtime` alone (the
 > agent-managed runtime, whose three-commit regression no gate once noticed —

@@ -11,6 +11,8 @@ import { VaultView } from './VaultView';
 
 afterEach(cleanup);
 
+const CODEX_NEW = `op-images.invalid/agent-codex@sha256:${'d'.repeat(64)}`;
+
 const tpl = (over: Partial<AgentTemplate>): AgentTemplate =>
   ({
     id: 'agt_1',
@@ -36,6 +38,33 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
     stopAgentSession: vi.fn(),
     resourceGroups: vi.fn(async () => ({ data: [] })),
     setAgentTemplateResourceGroups: vi.fn(),
+    listWorkloadImageChoices: vi.fn(async () => [
+      {
+        name: 'agent-codex',
+        versions: [
+          { version: '2.0', reference: CODEX_NEW, built_at: '2026-12-30T00:00:00Z', latest: true },
+        ],
+      },
+    ]),
+    previewWorkloadImageSwitch: vi.fn(async () => [
+      {
+        definition_id: 'ctr_1',
+        definition_name: 'Codex',
+        workload_type: 'agent',
+        server_id: 's',
+        server_name: 'Host A',
+        from_image: 'old',
+        from_version: '1.0',
+        to_image: CODEX_NEW,
+        to_version: '2.0',
+        ready_on_server: true,
+        live_sessions: 0,
+        live_instances: 0,
+      },
+    ]),
+    applyWorkloadImageSwitch: vi.fn(async () => []),
+    rollbackWorkloadImageSwitch: vi.fn(),
+    forceWorkloadImageSwitch: vi.fn(),
   };
 
   it('shows the module-disabled hint on 409 agents.module_disabled', async () => {
@@ -101,6 +130,77 @@ describe.each(['de', 'en'] as const)('AgentsView [%s]', (locale) => {
     );
     expect(await screen.findByText('Mine')).toBeInTheDocument();
     expect(screen.queryByText('Codex')).toBeNull();
+  });
+
+  it('new template defaults to the latest agent-codex with auto-update on', async () => {
+    const api = { ...base, listAgentTemplates: vi.fn(async () => []) };
+    render(
+      <ToastProvider>
+        <AgentsView t={t} api={api as never} personal={false} />
+      </ToastProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: t.agentTemplateCreate }));
+    await waitFor(() =>
+      expect(
+        (screen.getByLabelText(new RegExp(`^${t.workloadContainerImageLabel}`)) as HTMLInputElement)
+          .value,
+      ).toBe(CODEX_NEW),
+    );
+    expect(screen.getByRole('checkbox', { name: t.workloadImageAutoUpdateLabel })).toBeChecked();
+  });
+
+  it('shows the new version badge with a switch button only when auto-update is off', async () => {
+    const hint = {
+      name: 'agent-codex',
+      current_version: '1.0',
+      latest_version: '2.0',
+      latest_reference: CODEX_NEW,
+      ready_on_server: true,
+    };
+    const api = {
+      ...base,
+      listAgentTemplates: vi.fn(async () => [
+        tpl({
+          id: 'agt_1',
+          name: 'Manual',
+          container_id: 'ctr_1',
+          container: {
+            server_id: 's',
+            server_name: 'Host A',
+            image_auto_update: false,
+            image_update: hint,
+          } as never,
+        }),
+        tpl({
+          id: 'agt_2',
+          name: 'Auto',
+          slug: 'auto',
+          container_id: 'ctr_2',
+          container: {
+            server_id: 's',
+            server_name: 'Host A',
+            image_auto_update: true,
+            image_update: hint,
+          } as never,
+        }),
+      ]),
+    };
+    render(
+      <ToastProvider>
+        <AgentsView t={t} api={api as never} personal={false} />
+      </ToastProvider>,
+    );
+    await screen.findByText('Manual');
+    expect(screen.getAllByText(t.workloadImageNewVersionBadge('2.0'))).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: `${t.workloadImageSwitchAction}: Manual` }));
+    fireEvent.click(await screen.findByRole('button', { name: t.workloadImageSwitchConfirm }));
+    await waitFor(() =>
+      expect(api.applyWorkloadImageSwitch).toHaveBeenCalledWith({
+        definition_ids: ['ctr_1'],
+        name: 'agent-codex',
+        to_version: '2.0',
+      }),
+    );
   });
 
   it('deletes after confirmation', async () => {

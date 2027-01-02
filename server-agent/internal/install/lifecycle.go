@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/sample"
 	"op-ai-server-agent/internal/transfer"
@@ -17,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +49,18 @@ const (
 	// depends on is not installed any more, or failed its re-verification
 	// (Ledger.LibraryDirs); the runtime refuses the start with it.
 	CodeDependencyMismatch = "runtime.dependency_mismatch"
+	// CodeImageNotAllowed: the agent's allowlist does not admit the image's
+	// repository (Options.ImageCheck).
+	CodeImageNotAllowed = "image.not_allowed"
+	// CodeImageNoPlatform: the image copy is not for this host's platform
+	// (Options.ImageCheck).
+	CodeImageNoPlatform = "image.no_platform"
+	// CodeImageNotDeletable: a document delete named an image record; its
+	// lifetime belongs to the image store.
+	CodeImageNotDeletable = "install.image_not_deletable"
+	// CodeImageImportFailed: the hand-over to the image store failed with an
+	// error that carries no code of its own.
+	CodeImageImportFailed = "image.import_failed"
 )
 
 // jobState is one copy job of the current document on this installer. Its
@@ -96,6 +111,7 @@ func (in *Installer) Caps() *sample.InstallCaps {
 	return &sample.InstallCaps{
 		BinariesDir:            in.roots[pkgfmt.KindBinary] != nil,
 		ModelsDir:              in.roots[pkgfmt.KindModel] != nil,
+		ImagesDir:              in.roots[pkgfmt.KindImage] != nil,
 		MaxConcurrentTransfers: in.opts.MaxConcurrent,
 		AllowInstalledBinaries: in.opts.AllowInstalledBinaries && in.roots[pkgfmt.KindBinary] != nil,
 		Platform:               in.opts.Platform,
@@ -176,6 +192,10 @@ func (in *Installer) Apply(doc transfer.Document) {
 	}
 	first := !in.applied
 	in.applied = true
+	in.docCopies = make(map[string]struct{}, len(want))
+	for id := range want {
+		in.docCopies[id] = struct{}{}
+	}
 	for id, st := range in.jobs {
 		if _, ok := want[id]; !ok {
 			delete(in.jobs, id)
@@ -321,6 +341,9 @@ func (in *Installer) admit(spec transfer.CopyJob, seq uint64) *jobState {
 	if !validID(spec.Package.ID) {
 		return fail(&Error{Code: CodeInvalidJob, Err: errors.New("invalid package id")})
 	}
+	if spec.Package.Kind == pkgfmt.KindImage {
+		return in.admitImage(st, j, spec)
+	}
 	key, wt, err := in.copyTarget(spec.Target)
 	if err != nil {
 		return fail(err)
@@ -367,13 +390,156 @@ func (in *Installer) admitNative(st *jobState, j *copyJob, spec transfer.CopyJob
 	if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
 		return in.finishAdmit(st, r)
 	}
-	if err := in.reserveCopy(st, j, spec, dir, st.unpacked); err != nil {
+	if err := in.reserveCopy(st, j, dir, st.unpacked); err != nil {
 		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel
 	st.depsOK = in.depsReady(st)
 	in.addLive(st)
 	return st
+}
+
+// admitImage is admit's part for an image copy (native only, no shared
+// package fields: newCopyJob checked them). In this order, before any byte
+// moves: the image check (Options.ImageCheck); the final path
+// <ImagesDir>/<name>/<version> (copy.kind_not_configured without an images
+// root or an OnInstalled hook, install.ledger_unavailable without a ledger);
+// the final path absent (existingFinal); the space: the bytes it pulls (the
+// small layout files and the platform's bytes) plus Docker's unpacked
+// estimate of twice the platform's bytes (install.no_space).
+//
+// A committed image record of this very job at that path (the agent stopped
+// between the commit and the end of the hand-over) admits the job without a
+// pull: it reserves only the unpacked estimate for the import
+// (install.no_space removes the image again), the worker hands the record
+// over again and reports done only once that returned (handOver). The ledger
+// alone never makes an image job done.
+func (in *Installer) admitImage(st *jobState, j *copyJob, spec transfer.CopyJob) *jobState {
+	fail := func(err error) *jobState { return in.finishAdmit(st, failedReport(st.id, err)) }
+	dir, rel, err := in.imageAdmitTarget(spec)
+	if err != nil {
+		return fail(err)
+	}
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if rec, ok := in.opts.Ledger.Committed(spec.JobID); ok && rec.Kind == pkgfmt.KindImage && rec.Path == abs && rec.Target == "" {
+		if err := in.admitCommittedImage(st, j, spec, rec, dir); err != nil {
+			return fail(err)
+		}
+	} else {
+		if err := in.replaceGoneImage(spec.JobID, abs); err != nil {
+			return fail(err)
+		}
+		if r, taken := in.existingFinal(spec, j.root, rel, abs); taken {
+			return in.finishAdmit(st, r)
+		}
+		if err := in.reserveCopy(st, j, dir, 2*spec.Image.Bytes); err != nil {
+			return fail(err)
+		}
+	}
+	// No dependencies: depsOK holds from the start.
+	st.job, st.dir, st.finalRel, st.depsOK = j, dir, rel, true
+	return st
+}
+
+// imageAdmitTarget is the first part of admitImage: the image check, the
+// final path's directory and relative path, and the image store and ledger
+// an image copy needs.
+func (in *Installer) imageAdmitTarget(spec transfer.CopyJob) (dir, rel string, err error) {
+	if check := in.opts.ImageCheck; check != nil {
+		if err := check(spec); err != nil {
+			return "", "", codedError(err, CodeImageNotAllowed)
+		}
+	}
+	dir, rel, err = in.finalPath(nil, placeOf(spec.Package))
+	if err != nil {
+		return "", "", err
+	}
+	if in.opts.OnInstalled == nil {
+		return "", "", &Error{Code: CodeKindNotConfigured, Err: errors.New("no image store to hand image copies to")}
+	}
+	if in.opts.Ledger == nil {
+		return "", "", &Error{Code: CodeLedgerUnavailable, Err: errors.New("an image copy needs the install ledger")}
+	}
+	return dir, rel, nil
+}
+
+// admitCommittedImage admits an image copy whose committed record rec of
+// this very job is at its path (see admitImage): no pull, only the unpacked
+// estimate for the import is reserved.
+func (in *Installer) admitCommittedImage(st *jobState, j *copyJob, spec transfer.CopyJob, rec Record, dir string) error {
+	j.imageRec = &rec
+	j.progress.BytesTotal = recordBytes(rec)
+	// The import still needs Docker's unpacked estimate, which the first
+	// run holds through its hand-over (runJob). A refusal removes the
+	// image: no later run would hand it over. Not when the store already
+	// holds the image (the restart came after the import): the hand-over
+	// only adopts it, Docker's unpacked layers already occupy the space,
+	// and a reservation that now fails would destroy a delivered image.
+	if held := in.opts.ImageHeld; held == nil || !held(spec.JobID) {
+		if err := in.reserveImport(st, dir, 2*spec.Image.Bytes); err != nil {
+			in.removeImageLogged(spec.JobID)
+			return err
+		}
+	}
+	return nil
+}
+
+// replaceGoneImage removes the committed native image record at abs of a
+// job other than jobID, with its layout, when the image store no longer
+// holds that record's image (Options.ImageHeld false: Docker pruned it, its
+// import failed, or no store entry names the job), so the copy jobID
+// installs afresh as a first copy would. It removes through RemoveImage,
+// which takes installMu and re-reads the record (one removed meanwhile is
+// nil). A record whose image the store holds (present, importing,
+// preparing), the record of a job the document names (its own copy hands
+// it over again), and every record without ImageHeld are kept:
+// existingFinal then refuses the copy with install.target_exists. Called
+// at admission, without mu or installMu held; a failed removal fails the
+// copy with its code.
+func (in *Installer) replaceGoneImage(jobID, abs string) error {
+	held := in.opts.ImageHeld
+	if held == nil {
+		return nil
+	}
+	records := in.opts.Ledger.Records()
+	i := slices.IndexFunc(records, func(r Record) bool {
+		return r.Kind == pkgfmt.KindImage && r.Target == "" && r.Path == abs && r.JobID != jobID
+	})
+	if i < 0 {
+		return nil
+	}
+	old := records[i].JobID
+	in.mu.Lock()
+	_, named := in.docCopies[old]
+	in.mu.Unlock()
+	if named || held(old) {
+		return nil
+	}
+	slog.Info("install: replacing an image record whose image the store no longer holds", "job", jobID, "replaced_job", old)
+	return in.RemoveImage(old)
+}
+
+// codedError is err as an *Error with err's own code (its ErrorCode method),
+// or fallback when it has none.
+func codedError(err error, fallback string) *Error {
+	var e *Error
+	if errors.As(err, &e) {
+		return e
+	}
+	var c interface{ ErrorCode() string }
+	if errors.As(err, &c) && c.ErrorCode() != "" {
+		return &Error{Code: c.ErrorCode(), Err: err}
+	}
+	return &Error{Code: fallback, Err: err}
+}
+
+// recordBytes is the summed size of a record's files.
+func recordBytes(rec Record) int64 {
+	var n int64
+	for _, f := range rec.Files {
+		n += f.Size
+	}
+	return n
 }
 
 // existingFinal decides a native job whose final path rel (abs) may already
@@ -421,19 +587,17 @@ func (in *Installer) finishAdmit(st *jobState, r transfer.JobReport) *jobState {
 	return st
 }
 
-// reserveCopy reserves the space job j still needs on dir (the bytes not yet
-// staged plus unpacked: a native binary's unpacked size, 0 for a WSL job,
-// which extracts in the distro) and keeps the reservation current as files
-// complete. Without reservations it does nothing.
-func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob, dir string, unpacked int64) error {
+// reserveCopy reserves the space job j still needs on dir (the bytes it
+// pulls, plannedBytes, not yet staged, plus unpacked: a native binary's
+// unpacked size, 0 for a WSL job, which extracts in the distro, twice the
+// platform's bytes for an image copy) and keeps the reservation current as
+// files complete. Without reservations it does nothing.
+func (in *Installer) reserveCopy(st *jobState, j *copyJob, dir string, unpacked int64) error {
 	if in.reservations == nil {
 		return nil
 	}
-	key := "copy:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
-	var total int64
-	for _, f := range spec.Package.Files {
-		total += f.Size
-	}
+	key := reservationKey(st)
+	total := j.plannedBytes()
 	need := max(total-j.stagedBytes(), 0) + unpacked
 	// The check adds one SafetyMargin (matching the gateway's pre-check);
 	// the job then holds its padded need, so later checks count it.
@@ -444,6 +608,28 @@ func (in *Installer) reserveCopy(st *jobState, j *copyJob, spec transfer.CopyJob
 	st.resKey = key
 	j.afterFile = func(staged int64) { in.reservations.Update(key, padded(total-staged+unpacked)) }
 	return nil
+}
+
+// reserveImport reserves n bytes on dir for a resumed image hand-over (the
+// import's unpacked estimate; nothing is pulled) and holds them padded until
+// the job ends, as a first run holds them through its hand-over. Without
+// reservations it does nothing.
+func (in *Installer) reserveImport(st *jobState, dir string, n int64) error {
+	if in.reservations == nil {
+		return nil
+	}
+	key := reservationKey(st)
+	if err := in.reservations.Reserve(key, dir, n); err != nil {
+		return spaceError(err)
+	}
+	in.reservations.Update(key, padded(n))
+	st.resKey = key
+	return nil
+}
+
+// reservationKey is the space reservation key of one admission of a job.
+func reservationKey(st *jobState) string {
+	return "copy:" + st.id + ":" + strconv.FormatUint(st.seq, 10)
 }
 
 // committedResult is the done report of a job whose package the ledger
@@ -463,7 +649,9 @@ func (in *Installer) committedResult(spec transfer.CopyJob, final, target string
 		return transfer.JobReport{}, false
 	}
 	rec, ok := in.opts.Ledger.Committed(spec.JobID)
-	if !ok || rec.Path != final || rec.Target != target || rec.Kind != spec.Package.Kind {
+	// An image record is never done from the ledger alone: its job hands
+	// it over again (admitImage).
+	if !ok || rec.Path != final || rec.Target != target || rec.Kind != spec.Package.Kind || rec.Kind == pkgfmt.KindImage {
 		return transfer.JobReport{}, false
 	}
 	return recordDone(spec, rec), true
@@ -532,6 +720,8 @@ func (in *Installer) finalPath(t *WSLTarget, p placeSpec) (dirRoot, rel string, 
 		dirRoot, rel = in.opts.BinariesDir, binaryRel(p)
 	case pkgfmt.KindModel:
 		dirRoot, rel = in.opts.ModelsDir, modelRel(p)
+	case pkgfmt.KindImage:
+		dirRoot, rel = in.opts.ImagesDir, imageRel(p)
 	default:
 		return "", "", &Error{Code: CodeInvalidJob, Err: errors.New("unknown package kind")}
 	}
@@ -551,6 +741,16 @@ func binaryRel(p placeSpec) string {
 		return ""
 	}
 	return joinSegments(p.Name, p.Version, p.Variant)
+}
+
+// imageRel is an image's directory <name>/<version> below the images root,
+// "" when a segment is invalid or the package has a category, a variant or
+// is shared.
+func imageRel(p placeSpec) string {
+	if !pkgfmt.ValidSegment(p.Name) || !pkgfmt.ValidSegment(p.Version) || p.Category != "" || p.Variant != "" || p.Shared {
+		return ""
+	}
+	return path.Join(p.Name, p.Version)
 }
 
 // modelRel is a model's directory <category>/<name>[/<version>[/<variant>]]
@@ -870,48 +1070,54 @@ func failedReport(id string, err error) transfer.JobReport {
 }
 
 var codeMessages = map[string]string{
-	CodeRefused:                 "the storage server refused the copy",
-	CodeGrantExpired:            "the copy grant expired",
-	CodeSourceChanged:           "the package changed on the storage server",
-	CodeSourceUnreach:           "the storage server was not reachable",
-	CodePlaintextRefused:        "plaintext copy source is neither mesh nor loopback",
-	CodeTLSFailed:               "the storage server certificate could not be verified",
-	CodeSizeMismatch:            "a file size did not match the manifest",
-	CodeHashMismatch:            "a file did not match the manifest checksum",
-	CodeSecretMissing:           "the copy secret is not available",
-	CodeBadResponse:             "the storage server sent an unexpected response",
-	CodeIOFailed:                "a local file operation failed",
-	CodeInvalidJob:              "the copy job is invalid",
-	CodeKindNotConfigured:       "no install directory is configured for this package kind",
-	CodeTargetExists:            "the install path already exists",
-	CodeTargetNested:            "the install path lies inside or around another installed package",
-	CodeNoSpace:                 "not enough free space in the install directory",
-	CodeSpaceUnknown:            "the free space of the install directory could not be determined",
-	CodeRecordFailed:            "the installation could not be recorded",
-	CodePackageInUse:            "the installed package is in use: a runtime instance runs a binary of it, or another installed package depends on it",
-	CodeDependencyPending:       "waiting for a shared package this package depends on to be installed",
-	CodeDependencyMissing:       "a shared package this package depends on is not installed",
-	CodeDependenciesUnsupported: "shared packages and dependencies are not supported on a WSL target",
-	CodeLedgerUnavailable:       "the install ledger is not available",
-	CodePackageChanged:          "the installed package holds entries it did not install; they were kept",
-	CodeScriptsNotAllowed:       "install scripts are not allowed on this server",
-	CodePlatformMismatch:        "the package is built for another platform",
-	CodeScriptFailed:            "the install script failed",
-	CodeScriptTimeout:           "the install script timed out",
-	CodeScriptInterrupted:       "the install script was interrupted by an agent restart",
-	CodeEntrypointMissing:       "an entry point is not an executable file of the installed package",
-	CodeSnapshotTooLarge:        "the installed package has too many entries",
-	CodeScriptRootRefused:       "install scripts never run while the agent runs as root",
-	CodeWSLHelperUnavailable:    "the WSL install helper is not available",
-	CodeWSLTargetUnknown:        "the WSL install target is not configured on this server",
-	CodeHelperBadPath:           "a path argument of the install helper is not valid",
-	CodeHelperBadArgs:           "the install helper arguments are not valid",
-	CodeHelperRootRefused:       "the install helper never runs as root",
-	CodeHelperProtocol:          "the install helper input is malformed",
-	CodeHelperRootMissing:       "the install root is not a directory",
-	CodeHelperCancelled:         "the install helper command was cancelled",
-	CodeVerifyMismatch:          "the installed package does not match its install ledger",
-	CodePackageNotInstalled:     "the package is not installed",
+	CodeRefused:                  "the storage server refused the copy",
+	CodeGrantExpired:             "the copy grant expired",
+	CodeSourceChanged:            "the package changed on the storage server",
+	CodeSourceUnreach:            "the storage server was not reachable",
+	CodePlaintextRefused:         "plaintext copy source is neither mesh nor loopback",
+	CodeTLSFailed:                "the storage server certificate could not be verified",
+	CodeSizeMismatch:             "a file size did not match the manifest",
+	CodeHashMismatch:             "a file did not match the manifest checksum",
+	CodeSecretMissing:            "the copy secret is not available",
+	CodeBadResponse:              "the storage server sent an unexpected response",
+	CodeIOFailed:                 "a local file operation failed",
+	CodeInvalidJob:               "the copy job is invalid",
+	CodeKindNotConfigured:        "no install directory is configured for this package kind",
+	CodeTargetExists:             "the install path already exists",
+	CodeTargetNested:             "the install path lies inside or around another installed package",
+	CodeNoSpace:                  "not enough free space in the install directory",
+	CodeSpaceUnknown:             "the free space of the install directory could not be determined",
+	CodeRecordFailed:             "the installation could not be recorded",
+	CodePackageInUse:             "the installed package is in use: a runtime instance runs a binary of it, or another installed package depends on it",
+	CodeDependencyPending:        "waiting for a shared package this package depends on to be installed",
+	CodeDependencyMissing:        "a shared package this package depends on is not installed",
+	CodeDependenciesUnsupported:  "shared packages and dependencies are not supported on a WSL target",
+	CodeLedgerUnavailable:        "the install ledger is not available",
+	CodePackageChanged:           "the installed package holds entries it did not install; they were kept",
+	CodeScriptsNotAllowed:        "install scripts are not allowed on this server",
+	CodePlatformMismatch:         "the package is built for another platform",
+	CodeScriptFailed:             "the install script failed",
+	CodeScriptTimeout:            "the install script timed out",
+	CodeScriptInterrupted:        "the install script was interrupted by an agent restart",
+	CodeEntrypointMissing:        "an entry point is not an executable file of the installed package",
+	CodeSnapshotTooLarge:         "the installed package has too many entries",
+	CodeScriptRootRefused:        "install scripts never run while the agent runs as root",
+	CodeWSLHelperUnavailable:     "the WSL install helper is not available",
+	CodeWSLTargetUnknown:         "the WSL install target is not configured on this server",
+	CodeHelperBadPath:            "a path argument of the install helper is not valid",
+	CodeHelperBadArgs:            "the install helper arguments are not valid",
+	CodeHelperRootRefused:        "the install helper never runs as root",
+	CodeHelperProtocol:           "the install helper input is malformed",
+	CodeHelperRootMissing:        "the install root is not a directory",
+	CodeHelperCancelled:          "the install helper command was cancelled",
+	CodeVerifyMismatch:           "the installed package does not match its install ledger",
+	CodePackageNotInstalled:      "the package is not installed",
+	CodeImageNotAllowed:          "the image is not allowed on this server",
+	CodeImageNoPlatform:          "the image does not offer this server's platform",
+	CodeImageNotDeletable:        "an image is removed by the workload image store, not as an installed package",
+	CodeImageImportFailed:        "the image could not be imported",
+	ociimage.CodeManifestInvalid: "the image manifest is not valid for this copy",
+	ociimage.CodeBlobMissing:     "a blob of the image is missing from the package",
 }
 
 // MessageFor is the fixed English message of a copy, install or archive
@@ -922,6 +1128,9 @@ func MessageFor(code string) string {
 	}
 	if strings.HasPrefix(code, "archive.") {
 		return "the archive was refused"
+	}
+	if strings.HasPrefix(code, "image.") {
+		return "the image could not be delivered"
 	}
 	return "the copy failed"
 }

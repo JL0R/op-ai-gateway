@@ -314,7 +314,11 @@ var (
 	// Workload container definitions (service_workload_containers.go). The first
 	// group is validation (400); ErrContainerNotFound is the 404 for an unknown
 	// id and for a definition the caller does not manage (no existence leak).
+	// ErrContainerImageReferenceInvalid is an image on the reserved catalog
+	// host (routing.ImageRegistryHost) that is not exactly
+	// op-images.invalid/<name>@sha256:<digest>.
 	ErrContainerImageDigestRequired     = errors.New("container.image_digest_required")
+	ErrContainerImageReferenceInvalid   = errors.New("container.image_reference_invalid")
 	ErrContainerSlugInvalid             = errors.New("container.slug_invalid")
 	ErrContainerSlugTaken               = errors.New("container.slug_taken")
 	ErrContainerPortRequiredForOnDemand = errors.New("container.port_required_for_on_demand")
@@ -1228,6 +1232,9 @@ type Service struct {
 	// SetWorkloadContainerDocumentChangedHook); nil-safe via
 	// workloadDocumentChanged.
 	workloadChanged func(serverID string)
+	// storageJobProgress answers the live progress of a running storage job
+	// (see SetStorageJobProgressLookup); nil answers none.
+	storageJobProgress func(jobID string) (StorageJobProgressDTO, bool)
 	// agentInstancesDropped is the agent-instances-dropped hook (see
 	// SetAgentInstancesDroppedHook); nil-safe via dropAgentInstances.
 	agentInstancesDropped func(containerID string, deleted bool)
@@ -1241,6 +1248,24 @@ type Service struct {
 	mirror mirrorRuntime
 	// workload is the agents' latest workload blocks (service_workload_servers.go).
 	workload workloadRuntime
+	// refImports is the reference image import's backoff, ledger and running
+	// uploads (service_workload_image_import.go).
+	refImports referenceImportRuntime
+	// imageHealth is the stall detection's last progress change per image
+	// copy and the drift retries already reported exhausted
+	// (service_workload_image_health.go).
+	imageHealth imageHealthRuntime
+	// imageSwitchMu serializes every write of a definition's image: switch
+	// apply, rollback, force, supersede and cancel, and the editor saves that
+	// write the whole definition row (service_workload_image_switches.go).
+	// Under it a switch and its definition are re-read before anything is
+	// written, so a switch never reverts a save and never applies twice. An
+	// image copy is never queued under it (imageSwitchCopies).
+	imageSwitchMu sync.Mutex
+	// agentIdleSwitchGate applies an agent definition's image switch only
+	// while no session is live on it (SetAgentIdleSwitchGate); nil applies
+	// at once.
+	agentIdleSwitchGate func(containerID string, apply func() error) (bool, error)
 	// benchmarkReserved answers "is a benchmark run holding this server right
 	// now" (see SetBenchmarkReservationHook). nil-safe: read only through
 	// serverIsBenchmarking (service_runtime.go), where nil means no.
@@ -2308,6 +2333,10 @@ type ServerDTO struct {
 	ManagedRuntimeOnly  bool `json:"managed_runtime_only"`
 	// FilesAllowed lets the server hold file areas (needs the storage role).
 	FilesAllowed bool `json:"files_allowed"`
+	// StorageWorkloadImages marks the server as an image storage server: the
+	// gateway imports the reference workload images onto it (it also needs
+	// the storage role and an agent declaring storage_images).
+	StorageWorkloadImages bool `json:"storage_workload_images"`
 	// FilesAreaStore reports whether this is a storage server whose agent
 	// currently declares area_store (false for a server without the storage
 	// role and while the declaration is not known). Opting the server in to
@@ -6196,6 +6225,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		RuntimeMaxProcesses:         server.RuntimeMaxProcesses,
 		ManagedRuntimeOnly:          server.ManagedRuntimeOnly,
 		FilesAllowed:                server.FilesAllowed,
+		StorageWorkloadImages:       server.StorageWorkloadImages,
 		FilesAreaStore:              server.HasRole(routing.ServerRoleStorage) && s.agentHas(server.ID, AgentFeatureAreaStore),
 		EstimatedWatts:              server.EstimatedWatts,
 		IdleWatts:                   server.IdleWatts,

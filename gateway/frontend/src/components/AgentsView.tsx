@@ -26,6 +26,12 @@ import {
 import { AgentSessionsTable } from './AgentSessionsTable';
 import { AgentTemplateEditor, type AgentTemplateEditorApi } from './AgentTemplateEditor';
 import { AgentTemplateResourceGroupsSection } from './AgentTemplateResourceGroupsSection';
+import { shortImageDigest } from './WorkloadContainersView';
+import { WorkloadImageHintBadge, workloadImageOffer } from './WorkloadImageEditorSection';
+import {
+  WorkloadImageSwitchDialog,
+  type WorkloadImageSwitchApi,
+} from './WorkloadImageSwitchDialog';
 
 export type AgentsApi = AgentTemplateEditorApi &
   Pick<
@@ -36,7 +42,8 @@ export type AgentsApi = AgentTemplateEditorApi &
     | 'stopAgentSession'
     | 'resourceGroups'
     | 'setAgentTemplateResourceGroups'
-  >;
+  > &
+  WorkloadImageSwitchApi;
 
 type Mode = 'list' | 'create' | { edit: AgentTemplate };
 
@@ -84,6 +91,8 @@ export function AgentsView({
     setMode(next);
   };
   const [confirmingDelete, setConfirmingDelete] = useState<AgentTemplate | null>(null);
+  const [switching, setSwitching] = useState<AgentTemplate | null>(null);
+  const switchOffer = workloadImageOffer(switching?.container);
   const editingId = typeof mode === 'object' ? mode.edit.id : '';
   const loadSessions = useCallback(
     () => api.managedAgentSessions().then((all) => all.filter((s) => s.template_id === editingId)),
@@ -117,6 +126,27 @@ export function AgentsView({
       label: t.workloadContainerServerLabel,
       value: (r) => r.container?.server_name ?? '',
       filter: 'enum',
+    },
+    {
+      id: 'image',
+      label: t.workloadContainerImageLabel,
+      value: (r) => r.container?.image ?? '',
+      render: (r) =>
+        r.container ? (
+          <>
+            <Tooltip title={r.container.image}>
+              <Box component="span" sx={{ fontFamily: 'monospace' }}>
+                {shortImageDigest(r.container.image)}
+              </Box>
+            </Tooltip>
+            <WorkloadImageHintBadge
+              t={t}
+              fields={r.container}
+              definitionName={r.name}
+              onSwitch={() => setSwitching(r)}
+            />
+          </>
+        ) : null,
     },
     {
       id: 'state',
@@ -229,6 +259,7 @@ export function AgentsView({
               backToList();
             }}
             onCancel={backToList}
+            onSwitched={backToList}
           />
         </Panel>
         {/* Only a saved template has resource-group links and sessions. */}
@@ -306,6 +337,20 @@ export function AgentsView({
           onCancel={() => setConfirmingDelete(null)}
         />
       </Panel>
+      {switching && switchOffer && (
+        <WorkloadImageSwitchDialog
+          open
+          onClose={() => setSwitching(null)}
+          onDone={() => load.reload()}
+          t={t}
+          api={api}
+          name={switchOffer.name}
+          toVersion={switchOffer.version}
+          definitionIds={[switching.container_id]}
+          definitionName={switching.name}
+          offerAutoUpdate={switchOffer.move}
+        />
+      )}
     </>
   );
 }

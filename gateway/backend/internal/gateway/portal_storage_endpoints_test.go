@@ -6,6 +6,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"op-ai-gateway/internal/auth"
@@ -669,6 +670,36 @@ func TestInvalidPlatformMessageNamesEveryPlatform(t *testing.T) {
 	for _, p := range routing.StoragePlatforms() {
 		if !strings.Contains(body, p) {
 			t.Fatalf("message %s does not name %s", body, p)
+		}
+	}
+}
+
+// TestImageUploadErrorsMapToHTTP pins the status, code and message of the
+// image upload refusals: an invalid request is 400 with its fixed reason
+// (without the error code prefix), an agent without storage_images 409.
+func TestImageUploadErrorsMapToHTTP(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{fmt.Errorf("%w: an image is exactly one OCI archive file", portal.ErrStorageImageInvalid), http.StatusBadRequest, "storage.image_invalid"},
+		{portal.ErrStorageImageUnsupported, http.StatusConflict, "storage.images_unsupported"},
+	}
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		writePortalStorageError(rec, c.err, "storage.failed")
+		var body struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != c.status || body.Error.Code != c.code || body.Error.Message == "" || strings.Contains(body.Error.Message, c.code) {
+			t.Fatalf("%v: response = %d %+v", c.err, rec.Code, body.Error)
 		}
 	}
 }

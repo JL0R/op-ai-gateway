@@ -230,6 +230,21 @@ function StateCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
   return chip;
 }
 
+// An image package's kind label and the first 12 digits of its index digest.
+function ImageBadge({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
+  const digest = (p.image?.index_digest ?? '').replace(/^sha256:/, '').slice(0, 12);
+  return (
+    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mt: 0.5 }}>
+      <Chip size="small" variant="outlined" label={t.storageKindImage} />
+      {digest && (
+        <Box component="span" sx={{ fontFamily: 'monospace' }}>
+          {digest}
+        </Box>
+      )}
+    </Stack>
+  );
+}
+
 function BinaryCell({ p, t }: Readonly<{ p: StoragePackage; t: Translation }>) {
   return (
     <TableCell>
@@ -378,7 +393,7 @@ function RowActions({
           {hashes}
         </Button>
       )}
-      {p.state === 'ready' && (
+      {p.state === 'ready' && p.kind !== 'image' && (
         <Button
           size="small"
           aria-label={`${t.storageCopyAction} ${label}`}
@@ -420,7 +435,10 @@ function PackageRow(props: PackageRowProps) {
     <>
       <TableRow>
         <NameCell {...props} />
-        <TableCell>{p.version}</TableCell>
+        <TableCell>
+          {p.version}
+          {p.kind === 'image' && <ImageBadge p={p} t={t} />}
+        </TableCell>
         <TableCell>{p.variant}</TableCell>
         {withBinary && <TableCell>{p.archive_format}</TableCell>}
         {withBinary && <BinaryCell p={p} t={t} />}
@@ -816,6 +834,7 @@ export function StorageCatalogSection({
   const sorted = [...packages].sort(comparePackages);
   const binaries = sorted.filter((p) => p.kind === 'binary');
   const models = sorted.filter((p) => p.kind === 'model');
+  const images = sorted.filter((p) => p.kind === 'image');
   const missing = missingParts(status, t);
 
   const row = (p: StoragePackage, withBinary: boolean) => (
@@ -891,6 +910,14 @@ export function StorageCatalogSection({
             title={t.storageCatalogBinaries}
             withBinary
             rows={binaries.map((p) => row(p, true))}
+            t={t}
+          />
+        )}
+        {images.length > 0 && (
+          <CatalogTable
+            title={t.storageCatalogImages}
+            withBinary={false}
+            rows={images.map((p) => row(p, false))}
             t={t}
           />
         )}

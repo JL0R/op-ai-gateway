@@ -14,12 +14,14 @@ import (
 	"math"
 	"net/http"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/ociimage"
 	"op-ai-server-agent/internal/pkgfmt"
 	"op-ai-server-agent/internal/resumable"
 	"op-ai-server-agent/internal/transfer"
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +88,9 @@ type uploadSession struct {
 	files    []*uploadFile
 	validJob bool // jobID passed ValidID, so its staging may be touched
 	intent   *installIntent
+	// layoutBytes is the space an image's layout takes in staging next to
+	// its archive (the archive's size; 0 for other kinds).
+	layoutBytes int64
 
 	mu         sync.Mutex
 	state      string
@@ -99,6 +104,10 @@ type uploadSession struct {
 	active     int    // operations in flight (PUTs, finalize)
 	inspecting *os.File
 	meter      rateMeter
+	// layout and image are an image package's install files and image,
+	// once finalizeImage read the archive or adoptIntent the intent.
+	layout []installFile
+	image  *transfer.ImageResult
 }
 
 type uploadFile struct {
@@ -166,8 +175,8 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 		s.failSetup(u, f)
 		return u
 	}
-	if remaining := u.remainingLocked(); remaining > 0 {
-		if f := reserveFailure(s.space.Reserve(u.jobID, u.rootDir, remaining), errUploadNoSpace, "upload"); f != nil {
+	if need := u.spaceNeedLocked(); need > 0 {
+		if f := reserveFailure(s.space.Reserve(u.jobID, u.rootDir, need), errUploadNoSpace, "upload"); f != nil {
 			s.failSetup(u, f)
 			return u
 		}
@@ -183,9 +192,19 @@ func (s *Server) newUploadSession(spec transfer.UploadSession) *uploadSession {
 }
 
 // adoptIntent makes the session finalize from an interrupted install's
-// intent: every file counts as complete with the intent's SHA-256.
+// intent: every file counts as complete with the intent's SHA-256. An
+// image's upload file counts as complete, and its install files are the
+// intent's layout files.
 func (u *uploadSession) adoptIntent(in *installIntent) {
 	u.intent = in
+	if u.spec.Kind == pkgfmt.KindImage {
+		for _, f := range u.files {
+			f.received, f.complete = f.size, true
+		}
+		u.layout, u.image = intentLayout(u.staging, in), in.Image
+		u.state = uploadFinalizing
+		return
+	}
 	for i, f := range u.files {
 		f.received, f.complete, f.sum = f.size, true, in.Files[i].SHA256
 	}
@@ -316,8 +335,26 @@ func (u *uploadSession) validateUploadFiles(spec transfer.UploadSession) *jobFai
 }
 
 // checkUploadArchive checks that a binary package is exactly its archive
-// file; a model's archive format is cleared (a model is never an archive).
+// file and an image package exactly its OCI archive (image.tar, format oci;
+// it then needs the archive's size again for its layout in staging); a
+// model's archive format is cleared (a model is never an archive).
 func (u *uploadSession) checkUploadArchive(p transfer.PackageSpec) *jobFailure {
+	if p.Kind == pkgfmt.KindImage {
+		if p.ArchiveFormat != pkgfmt.FormatOCI {
+			return uploadInvalid("invalid archive format")
+		}
+		if len(p.Files) != 1 || p.Files[0].RelPath != imageArchiveRel {
+			return uploadInvalid("an image package is exactly its image archive")
+		}
+		if p.Category != "" || p.Variant != "" || p.Platform != "" {
+			return uploadInvalid("an image package has no category, variant or platform")
+		}
+		if p.Files[0].Size > ociimage.DefaultLimits.MaxTotalBytes {
+			return uploadInvalid("the image archive is larger than an image may be")
+		}
+		u.layoutBytes = p.Files[0].Size
+		return nil
+	}
 	if p.Kind != pkgfmt.KindBinary {
 		// A model is never an archive; whatever the document says is not used.
 		u.spec.ArchiveFormat = ""
@@ -424,6 +461,11 @@ func (u *uploadSession) remainingLocked() int64 {
 	}
 	return r
 }
+
+// spaceNeedLocked is the space the session still needs: the bytes still to
+// be received, plus an image's layout (mu held, or the session not yet
+// published).
+func (u *uploadSession) spaceNeedLocked() int64 { return u.remainingLocked() + u.layoutBytes }
 
 // begin registers an operation; false once the session left the document.
 func (u *uploadSession) begin() bool {
@@ -776,7 +818,7 @@ func (s *Server) commitChunk(u *uploadSession, f *uploadFile, rf *resumable.File
 	f.last = rec
 	u.current = f.rel
 	u.meter.add(start, s.opts.Now(), rec.n)
-	s.space.Update(u.jobID, u.remainingLocked())
+	s.space.Update(u.jobID, u.spaceNeedLocked())
 	if f.received < f.size {
 		return chunkOK(f), false
 	}
@@ -853,16 +895,21 @@ func (u *uploadSession) installJob() *installJob {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.layout != nil {
+		// An image installs the layout read from its archive.
+		j.files, j.image = slices.Clone(u.layout), u.image
+		return j
+	}
 	for _, f := range u.files {
 		j.files = append(j.files, installFile{rel: f.rel, staged: f.staged, size: f.size, sum: f.sum, expected: f.expected})
 	}
 	return j
 }
 
-// finalize inspects a binary archive, then installs the package (or completes
-// an interrupted install from its intent) through finalizePackage. It runs as
-// a session operation (begin was called) and never holds u.mu across file
-// operations.
+// finalize inspects a binary archive or reads an image archive into its
+// layout, then installs the package (or completes an interrupted install from
+// its intent) through finalizePackage. It runs as a session operation (begin
+// was called) and never holds u.mu across file operations.
 func (s *Server) finalize(u *uploadSession) {
 	defer s.wg.Done()
 	defer u.end()
@@ -882,6 +929,11 @@ func (s *Server) finalize(u *uploadSession) {
 	if f == errSimulatedCrash || f == errAborted {
 		return
 	}
+	if f == nil {
+		// Rebuild the inventory before the job reads done, so a sample that
+		// reports the job done also lists the package it installed.
+		s.rescan()
+	}
 	u.mu.Lock()
 	if f != nil {
 		u.failLocked(f.code, f.msg)
@@ -891,18 +943,23 @@ func (s *Server) finalize(u *uploadSession) {
 	}
 	u.mu.Unlock()
 	s.space.Release(u.jobID)
-	if f == nil {
-		s.rescan()
-	}
 }
 
 // finalizeListing inspects a binary archive for finalize (an interrupted
-// install's intent, or a model, needs none: nil). It reports false when
-// finalize is to stop: shutdown or the job leaving aborted the inspection
-// (after a shutdown a restart finalizes again from staging), or the archive
-// was refused or unreadable (the session failed).
+// install's intent, or a model, needs none: nil); an image's archive is read
+// into its layout (stageImage) and has no listing either. It reports false
+// when finalize is to stop: shutdown or the job leaving aborted the
+// inspection (after a shutdown a restart finalizes again from staging), or
+// the archive was refused or unreadable (the session failed).
 func (s *Server) finalizeListing(u *uploadSession) (*pkgfmt.Listing, bool) {
-	if u.intent != nil || u.spec.Kind != pkgfmt.KindBinary {
+	if u.intent != nil {
+		return nil, true
+	}
+	switch u.spec.Kind {
+	case pkgfmt.KindImage:
+		return nil, s.stageImage(u)
+	case pkgfmt.KindBinary:
+	default:
 		return nil, true
 	}
 	l, err := s.inspectStaged(u)

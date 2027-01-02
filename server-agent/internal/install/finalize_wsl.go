@@ -175,7 +175,7 @@ func (in *Installer) admitWSL(st *jobState, j *copyJob, spec transfer.CopyJob, k
 		return fail(&Error{Code: CodeTargetNested})
 	}
 	dir := in.opts.installDirOf(spec.Package.Kind)
-	if err := in.reserveCopy(st, j, spec, dir, 0); err != nil {
+	if err := in.reserveCopy(st, j, dir, 0); err != nil {
 		return fail(err)
 	}
 	st.job, st.dir, st.finalRel = j, dir, rel

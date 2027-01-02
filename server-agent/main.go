@@ -37,6 +37,7 @@ import (
 	"op-ai-server-agent/internal/storage"
 	"op-ai-server-agent/internal/transfer"
 	"op-ai-server-agent/internal/wlrt"
+	"op-ai-server-agent/internal/wlrt/images"
 	"op-ai-server-agent/internal/workload"
 	goruntime "runtime"
 	"slices"
@@ -202,9 +203,10 @@ func main() {
 	// lives in the agent's state directory (Validate keeps it out of the
 	// install/storage dirs). A corrupt file is an empty ledger. It is opened
 	// before the local policy because, under runtime_allow_installed_binaries,
-	// the policy verifies installed binaries against it.
+	// the policy verifies installed binaries against it. An image root alone
+	// opens it too: image copies are recorded in it like any package.
 	var ledger *install.Ledger
-	if cfg.InstallConfigured() {
+	if cfg.InstallConfigured() || cfg.ImagesConfigured() {
 		ledger = install.OpenLedger(cfg.InstallLedgerPath(), ledgerDirs(cfg),
 			func(format string, args ...any) { slog.Warn(fmt.Sprintf(format, args...)) })
 	}
@@ -410,6 +412,30 @@ func main() {
 		proxyManager.SetLocalUpstream(drv.LocalRouter)
 	}
 
+	// The workload backends (the Docker client, the VM backend) and the image
+	// store exist only with the Docker or the QEMU opt-in. They are built
+	// before the installer, which hands each image copy to the store
+	// (OnInstalled), and before the workload runtime, which starts delivered
+	// images from it; the store removes a collected image's install record
+	// through the installer, bound once that exists (imageRemove). The store
+	// is nil without an image root or a backend that can import: the
+	// installer then has no image root either and refuses image copies.
+	var wb workloadBackends
+	var imageStore *images.Store
+	imageRemove := &lateRemove{}
+	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
+		wb = newWorkloadBackends(cfg, goruntime.GOOS, workloadProber, guestChecker)
+		imageStore = newImageStore(context.Background(), cfg, wb, imageRemove.remove)
+	}
+	var imagesDir string
+	if imageStore != nil {
+		imagesDir = cfg.WorkloadImageDir
+	}
+	// The transfer document's source reads its disk cache now: the startup
+	// reconcile of image records (below) needs the last document, and the
+	// transfer driver polls through it.
+	transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
+
 	// Storage-server, copy-target and mirror roles: the transfer driver exists
 	// only when a consumer does (the storage server, the installer, the mirror
 	// service, the mirror client, or any of them together). Its
@@ -418,9 +444,11 @@ func main() {
 	var agentRef atomic.Pointer[agent.Agent]
 	var consumers []transfer.Consumer
 	// When both roles run on one host they share one space tracker, so
-	// neither overcommits a volume the other writes to.
+	// neither overcommits a volume the other writes to: the storage server's
+	// transfers, and the installer's copies into the install dirs and the
+	// image root.
 	var sharedSpace *diskspace.Reservations
-	if cfg.StorageConfigured() && cfg.InstallConfigured() {
+	if cfg.StorageConfigured() && (cfg.InstallConfigured() || imagesDir != "") {
 		sharedSpace = diskspace.NewReservations(diskspace.Free, diskspace.VolumeOf)
 	}
 	var storageSrv *storage.Server
@@ -532,7 +560,7 @@ func main() {
 		if cfg.InstallAllowScripts && !install.NativeScriptsSupported() {
 			slog.Warn("install_allow_scripts is on, but install scripts never run as root or natively on Windows; scripted packages are refused")
 		}
-		inst, err := install.New(install.Options{
+		inst, err := install.New(withImageCopies(install.Options{
 			BinariesDir:            cfg.InstallBinariesDir,
 			ModelsDir:              cfg.InstallModelsDir,
 			MaxConcurrent:          cfg.StorageMaxConcurrentTransfers,
@@ -571,7 +599,11 @@ func main() {
 			// native packages without an install script into a content
 			// store per install dir, so identical files are stored once.
 			DedupHardlinks: cfg.InstallDedupHardlinks,
-		})
+			// With an image store, image copies land below the image root
+			// and are handed to it; the check admits them before any byte
+			// moves (the agent's allowlist, this host's platform, a
+			// workload opt-in). Without one, none of this is set.
+		}, cfg, imageStore, "linux/"+goruntime.GOARCH))
 		if err != nil {
 			// Degrade: the agent keeps its other roles and offers no copies
 			// (no install block in the sample).
@@ -580,6 +612,20 @@ func main() {
 			defer inst.Close()
 			consumers = append(consumers, inst)
 			deps.Install = inst
+			if imageStore != nil {
+				imageRemove.bind(inst.RemoveImage)
+				// Startup reconcile: an image record whose job no store entry
+				// holds and the last transfer document does not name is
+				// removed. It runs here, on the startup goroutine:
+				// RemoveImage waits for the model runtime's loop.
+				doc, held := transferSrc.Current()
+				reconcileImageRecords(ledger.Records(), imageStore.Jobs(), doc, held, inst.RemoveImage)
+				// And once more after the first live document: the cached
+				// one still names a job the gateway dropped meanwhile.
+				consumers = append(consumers, &liveImageReconcile{
+					src: transferSrc, records: ledger.Records, jobs: imageStore.Jobs, remove: inst.RemoveImage,
+				})
+			}
 			if len(cfg.InstallWSLRoots) > 0 {
 				// The WSL targets' helper checks run here, never on the
 				// telemetry loop (a check is up to three wsl.exe calls),
@@ -633,7 +679,6 @@ func main() {
 	// only agent also polls and receives the document that carries its mirror
 	// section.
 	if len(consumers) > 0 {
-		transferSrc := transfer.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.TransferCachePath(), agentKey.Subkey(agentkey.PurposeTransferCache))
 		gate := func(ctx context.Context) bool {
 			ag := agentRef.Load()
 			return ag != nil && ag.TransferGate()(ctx)
@@ -644,13 +689,15 @@ func main() {
 	// The workload document client and the container runtime it drives exist
 	// only with the Docker or the QEMU opt-in. Close leaves the Docker
 	// containers running (the next agent adopts them) and stops the VMs,
-	// which cannot be adopted. The vm backend takes its host tools from
-	// workloadProber, which exists whenever the QEMU opt-in is set.
+	// which cannot be adopted. The runtime runs on the backends built above
+	// (the vm backend takes its host tools from workloadProber, which exists
+	// whenever the QEMU opt-in is set) and starts delivered images from the
+	// image store; the sample reads the store's status through it.
 	if cfg.WorkloadAllowDocker || cfg.WorkloadAllowQEMU {
 		deps.WorkloadDocs = wlrt.NewGatewaySource(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(30*time.Second), cfg.WorkloadCachePath(), agentKey.Subkey(agentkey.PurposeWorkloadCache))
-		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), workloadProber, guestChecker)
+		workloadRuntime := newWorkloadRuntime(cfg, &deps, goruntime.GOOS, trustStore.HTTPClient(0), wb, imageStore)
 		defer workloadRuntime.Close()
-		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime)
+		deps.WorkloadRuntime = newWorkloadRouterApplier(cfg, workloadRuntime, imageStore)
 	}
 
 	a := agent.NewFromDeps(cfg, deps)
@@ -833,10 +880,11 @@ func collectorNames(gpus []collector.GPUCollector) []string {
 }
 
 // ledgerDirs are the install directories the ledger validates its records
-// against: the native install dirs and every install_wsl_roots entry by
-// distro (a WSL record must lie in its distro's root).
+// against: the native install dirs, the image root and every
+// install_wsl_roots entry by distro (a WSL record must lie in its distro's
+// root).
 func ledgerDirs(cfg config.Config) install.LedgerDirs {
-	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir}
+	dirs := install.LedgerDirs{Binaries: cfg.InstallBinariesDir, Models: cfg.InstallModelsDir, Images: cfg.WorkloadImageDir}
 	for _, r := range cfg.InstallWSLTargets() {
 		if dirs.WSLRoots == nil {
 			dirs.WSLRoots = map[string]string{}
@@ -1029,6 +1077,7 @@ func resolvedConfigAttrs(cfg config.Config) []any {
 		"workload_docker_max_containers", cfg.WorkloadDockerMaxContainers,
 		"workload_router_bind_set", cfg.WorkloadRouterBind != "",
 		"workload_docker_memory_reserve_mb", cfg.WorkloadDockerMemoryReserveMB,
+		"workload_image_dir", cfg.WorkloadImageDir,
 		"vram_headroom_mb", cfg.VRAMHeadroomMB,
 		"host_ram_reserve_mb", cfg.HostRAMReserveMB,
 		"wsl_ram_reserve_mb", cfg.WSLRAMReserveMB,

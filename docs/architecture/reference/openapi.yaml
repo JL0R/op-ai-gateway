@@ -4357,7 +4357,9 @@ paths:
         platform_warning, eligible, reason, fits, free_bytes, required_bytes,
         distro_stopped, keep}]}: one row per copy target (native, plus wsl:<distro>
         per WSL install root of an agent declaring install_wsl_targets) of
-        every AI server the caller manages except the source. platform_warning
+        every AI server the caller manages except the source. A package of the
+        kind image is 400 storage.copy_invalid: images are rolled out from the
+        Workload images view. platform_warning
         marks a binary offered without a platform match (a legacy package, or
         a target that reports no platform); distro_stopped marks a WSL target
         whose distro is stopped, which the copy starts; keep marks an eligible
@@ -4385,6 +4387,7 @@ paths:
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/packages/{pkg}/copies:
@@ -4399,7 +4402,8 @@ paths:
         or wsl:<distro>) or the older {target_server_ids: [...]}, which copies
         natively; 1 to 32 well-formed targets after a repeated target is
         collapsed into its first occurrence, else 400 storage.copy_invalid
-        (also for both fields at once). Answers 200 {"data":
+        (also for both fields at once, and for a package of the kind image,
+        which is rolled out from the Workload images view). Answers 200 {"data":
         [{target_server_id, target, job, error_code}]}, one entry per target in request order: the queued copy
         job, or the code the target was refused with (the verdict codes of
         copy-targets, server.not_found for a target the caller may not copy
@@ -4531,6 +4535,28 @@ paths:
         '202': { $ref: '#/components/responses/OpaqueJSON' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/storage-servers/{id}/workload-images:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    put:
+      tags: [portal]
+      summary: Mark or unmark a storage server as an image storage server
+      description: >
+        Body {enabled: boolean}, required (a body without it is a 400
+        request.invalid_json). An image storage server is one the reference
+        workload images are imported onto automatically; the mark takes effect
+        only while the server's agent declares storage_images. Needs the manage
+        right on the server (403 storage.manage_forbidden for a caller who may
+        read but not manage it, 404 for an unknown server or one the caller may
+        not read). Answers 204 without a body.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '204': { description: Marked or unmarked (empty body) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/storage-servers/{id}/uploads:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -4538,14 +4564,18 @@ paths:
       tags: [portal]
       summary: Start a chunked upload into a storage server
       description: >
-        Body {kind (binary or model), category, name, version, variant, platform, archive_format
-        (zip or tar.gz, binaries only), shared (optional boolean: a shared
+        Body {kind (binary, model or image), category, name, version, variant, platform, archive_format
+        (zip or tar.gz, binaries only; oci for an image), shared (optional boolean: a shared
         package, never changed afterwards), files: [{rel_path, size,
         expected_sha256}]}. A binary is exactly one archive file named by the
         server; a model has 1 to 64 files; a file is 1 byte to 1 TiB and
         expected_sha256 is optional, 64 lowercase hex digits. Answers 201
         {job_id, package_id, chunk_bytes, files}. 400 storage.upload_invalid,
-        storage.variant_requires_version or storage.invalid_platform; 409 storage.agent_too_old (the
+        storage.variant_requires_version or storage.invalid_platform; an image
+        is exactly one OCI archive file of at most 64 GiB named image.tar by the
+        server, with no category, variant or platform (400 storage.image_invalid
+        with a fixed reason; 409 storage.images_unsupported for an agent that
+        does not declare storage_images); 409 storage.agent_too_old (the
         request needs storage_versions, which the storage agent does not
         declare), storage.dir_not_configured,
         storage.space_unknown, storage.space_insufficient,
@@ -5285,6 +5315,8 @@ paths:
       is stored), gpu_vendor_note (true while the legacy-vendor review note
       is raised, omitted otherwise), files_allowed (bool, default false:
       the opt-in that lets new file areas be placed on a storage server) and
+      storage_workload_images (bool, read-only here: the image storage mark,
+      set only by PUT /api/portal/storage-servers/{id}/workload-images),
       files_area_store (bool, read-only: whether this is a storage server
       whose agent currently declares area_store; false for a server without
       the storage role and while the declaration is not known).
@@ -7260,9 +7292,16 @@ paths:
         idle_timeout_seconds, startup_timeout_seconds, workload_type, url_path,
         state, reason, sync, lease_holder_kind, lease_holder_server_name, since,
         restarts, exit_code, memory_bytes, resource_group_ids, volumes,
-        isolation, effective_isolation, vcpus, instances_running, created_at,
-        updated_at}.
-        isolation is container or vm, effective_isolation vm when the
+        isolation, effective_isolation, vcpus, instances_running, image_auto_update, image_update,
+        image_move, latest_applied_switch, created_at, updated_at}.
+        image_auto_update moves the definition to newer catalog versions;
+        image_update is the "new version" hint {name, current_version,
+        latest_version, latest_reference, ready_on_server}, image_move the
+        "move to the catalog image" offer {name, latest_version,
+        latest_reference} and latest_applied_switch {id, mode, from_version,
+        to_version, from_image, to_image, applied_at} the image switch a
+        rollback reverses; the last three are omitted when they do not apply
+        or the storage module is off. isolation is container or vm, effective_isolation vm when the
         definition or the server's isolation policy says vm, and vcpus (only
         for an effective vm) max(1, ceil(cpu_millis / 1000)). sync is the agent's sync.final_push_failed
         while a volume's final push fails. With reason volume_leased,
@@ -7292,7 +7331,10 @@ paths:
       description: >
         Body {slug, name, server_id, image, port, health_path, args, env,
         memory_mb, cpu_millis, mode, idle_timeout_seconds,
-        startup_timeout_seconds, registry_auth, workload_type, isolation}.
+        startup_timeout_seconds, registry_auth, workload_type, isolation,
+        image_auto_update}. image_auto_update absent is on for an agent
+        definition on a catalog image, else off; an image on a catalog
+        version queues its copy onto the server when it is not there.
         isolation is container (also when empty) or vm (400
         container.isolation_invalid otherwise; on update empty keeps it). workload_type is
         generic (default) or mcp (400 container.workload_type_invalid; an mcp
@@ -7334,7 +7376,12 @@ paths:
       description: >
         Same body and validation as the create. The slug, the admin state and
         the secrets are kept; registry_auth null or absent keeps the stored
-        credential, an empty string clears it; an empty name becomes the slug.
+        credential, an empty string clears it; an empty name becomes the slug;
+        image_auto_update absent keeps the stored value. An image change
+        supersedes the definition's open image switches; a change to a catalog
+        version that is not ready on the server keeps the stored image and
+        records a queued switch with its copy, one that is ready is written
+        and recorded as an applied switch.
         Moving to another server needs the workload right on both (the size
         budget is checked on the target server).
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
@@ -7347,7 +7394,7 @@ paths:
     delete:
       tags: [portal]
       summary: Delete a workload container
-      description: Deletes the definition with its secrets and resource-group links; its energy history stays.
+      description: Deletes the definition with its secrets and resource-group links and cancels its open image switches; its energy history and its switch history stay.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       responses:
         '204': { description: Deleted (empty body) }
@@ -7471,7 +7518,7 @@ paths:
       tags: [portal]
       summary: Create an agent template
       description: >
-        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. It also carries catalog_allow_http (default false): when true the agent container gets OP_CATALOG_ALLOW_HTTP=1 and may fetch the model catalog over plain http from a non-loopback gateway; an https address is always queried over https. It may carry isolation (container or vm, as for a container definition; 400 container.isolation_invalid); the template DTO answers isolation and effective_isolation. Answers 201 with the template DTO.
+        Creates an agent container definition and its template (personal: true needs the own-agents right and a server with user_agents_allowed, else 403 agents.own_not_allowed). 400 agents.slug_invalid, agents.repo_url_invalid, agents.repo_hosts_invalid, agents.max_sessions_invalid, agents.timeout_invalid, agents.approval_invalid, agents.field_invalid, agents.sync_invalid, container.agent_mode_invalid and the container validation codes; 409 agents.slug_taken (the slug sessions is reserved). The body also carries sync_mode (auto, live, interval or start_end; empty is auto), sync_interval_seconds (5 to 86400; 0 is 30), workspace_uid and workspace_gid (null is 1000) and state_dir (empty is none, else an absolute container path); a value outside these is 400 agents.sync_invalid. It also carries catalog_allow_http (default false): when true the agent container gets OP_CATALOG_ALLOW_HTTP=1 and may fetch the model catalog over plain http from a non-loopback gateway; an https address is always queried over https. It may carry isolation (container or vm, as for a container definition; 400 container.isolation_invalid); the template DTO answers isolation and effective_isolation. image_auto_update (absent: on for a catalog image) moves the template to newer catalog versions when no session is live; without an image the template gets the latest agent-codex of the catalog while the storage module is on and the catalog has one. The template's container answers image_auto_update, image_update, image_move and latest_applied_switch as a container definition does. Answers 201 with the template DTO.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -7496,7 +7543,7 @@ paths:
       tags: [portal]
       summary: Update an agent template
       description: >
-        Only the keys sent change. Same validation as create, including the sync_mode, sync_interval_seconds, workspace_uid, workspace_gid and state_dir fields (400 agents.sync_invalid) and catalog_allow_http.
+        Only the keys sent change. Same validation as create, including the sync_mode, sync_interval_seconds, workspace_uid, workspace_gid and state_dir fields (400 agents.sync_invalid), catalog_allow_http and image_auto_update (absent keeps it). An image change is recorded as an image switch, as for a container definition.
       security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
       requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
       responses:
@@ -8017,6 +8064,310 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/OpaqueJSON' }
         '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-images:
+    get:
+      tags: [portal]
+      summary: The workload images of the storage servers the caller may read
+      description: >
+        {data: [{name, latest_version, latest_index_digest, versions,
+        platforms, in_use, problems}]} ordered by name. problems is the number
+        of open problems of the image the caller sees (info rows are not
+        counted, see /api/portal/workload-image-problems). An image is a name; its versions
+        are the image packages of that name merged by index digest.
+        latest_version is the newest ready version ("" while none is ready),
+        platforms are those of that version and in_use counts the definitions
+        the caller manages that pin one of its versions. 409
+        workload.module_disabled or storage.module_disabled while either module
+        is off.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-images/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [portal]
+      summary: One workload image with its versions
+      description: >
+        {name, latest_version, versions: [{version, reference, index_digest,
+        image, created_at, storage: [{server_id, server_name, package_id,
+        state}], used_by: [{container_id, name, workload_type, server_id,
+        server_name, image_auto_update, latest_applied_switch}], servers:
+        [{server_id, server_name, source_server_id,
+        state, code, job_id, bytes_done, bytes_total, since}]}]}, versions
+        newest first. reference is op-images.invalid/<name>@<index digest>.
+        servers is the version's row of the matrix: its state (queued,
+        copying, verifying, importing, preparing, ready, failed, missing, stalled) on each
+        workload server the caller has the workload right on, from the newest
+        image copy job there; source_server_id (the storage server listing
+        that job) is present only when the caller may read that storage
+        server. 404 workload_image.not_found for an unknown or invalid name
+        and for one the caller sees no version of; 409
+        workload.module_disabled or storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-images/{name}/versions/{version}/rollouts:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string } }
+      - { name: version, in: path, required: true, schema: { type: string } }
+      - { name: confirm, in: query, required: false, schema: { type: string, enum: ['1'] } }
+    post:
+      tags: [portal]
+      summary: Preview or queue the rollout of a workload image version onto workload servers
+      description: >
+        Body {server_ids: [...]}, 1 to 32 safe-segment ids (a repeat counts
+        once), else 400 workload_image.rollout_invalid; a body that is no JSON
+        object is 400 request.invalid_json, one over 16 KiB 413
+        request.body_too_large. Answers 200 {data: [{server_id, server_name,
+        platform, bytes, eligible, reason, remedy, job_id}]}, one row per
+        server in request order: the image platform the server would receive
+        and its bytes, and the verdict. Without confirm it is a preview; with
+        confirm=1 every eligible row gets a queued copy job of the version
+        (reason rollout, initiated by the caller) and its job_id. A target
+        without the workload right reads reason server.not_found. The other
+        refusals, first match wins: image.server_offline,
+        copy.agent_too_old, copy.kind_not_configured, image.no_platform,
+        image.not_allowed (remedy "add op-images.invalid/<name> to
+        workload_docker_allowed_images"), install.no_space (3 times the
+        platform's bytes), image.no_source, copy.already_present or
+        copy.already_running; a confirmed row may also read
+        storage.package_not_ready, storage.package_busy or
+        storage.copy_failed. The source is the first ready copy of the version
+        on a storage server the caller may read, with a network path. 404
+        workload_image.not_found for an unknown, invalid or invisible name or
+        version (or one without metadata); 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-images/switches:
+    parameters:
+      - { name: confirm, in: query, required: false, schema: { type: string, enum: ['1'] } }
+    post:
+      tags: [portal]
+      summary: Preview or apply an image version switch of container definitions
+      description: >
+        Body {definition_ids: [...], name, to_version, image_auto_update?}: 1 to 64 safe-segment
+        definition ids (a repeat counts once), an image name and a version
+        (empty for the latest ready one), else 400
+        workload_image.switch_invalid; a body that is no JSON object is 400
+        request.invalid_json, one over 16 KiB 413 request.body_too_large. Each
+        definition needs the right to switch it (an agent definition through
+        the management of its template, any other through the workload right
+        on its server), else 404 container.not_found; a target that is not a
+        ready version with metadata is 404 workload_image.not_found. Without
+        confirm a preview, 200 {data: [{definition_id, definition_name,
+        workload_type, server_id, server_name, from_image, from_version,
+        to_image, to_version, ready_on_server, wait_reason, live_sessions,
+        live_instances, refusal}]} in request order; wait_reason is
+        image.not_ready_on_server while the target is not ready on the
+        server, refusal image.no_platform or image.not_allowed. With confirm=1
+        the open switches of each definition are superseded and a switch is
+        recorded (mode manual, or move from an image the catalog does not
+        know), applied at once when the target is ready on the server (an
+        agent definition's live sessions and any other definition's live
+        instances end), else queued with its copy (as system:image-rollout,
+        reason switch); a refused definition and one already on the target
+        get none. The optional boolean image_auto_update also sets each
+        definition's auto-update (also one already on the target, which gets
+        no switch; a refused definition gets nothing); absent, it stays as it
+        is. Answers 200 {data: [{id, container_id, server_id,
+        image_name, from_image, from_version, to_image, to_version, mode,
+        state, initiated_by, error_code, created_at, updated_at,
+        applied_at}]}. A GET of this path is the detail of an image named
+        switches. 409 workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      requestBody: { $ref: '#/components/requestBodies/OpaqueJSON' }
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+        '413': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-images/switches/{id}/rollback:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Roll back a definition's latest image switch
+      description: >
+        Rolls back the switch id when it is its definition's latest applied
+        switch still in effect, else 409 workload_image.rollback_not_latest:
+        the definition's open switches are superseded and a rollback switch
+        back to the switch's from-image is recorded, applied at once when that
+        is a registry reference or ready on the server (the switch becomes
+        rolled_back), else queued with its copy and applied once ready.
+        Answers 200 with the rollback switch. 404
+        workload_image.switch_not_found for an unknown switch or one whose
+        definition is gone or not the caller's to switch; 409
+        workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-images/switches/{id}/force:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Apply an image switch that waits for idle now
+      description: >
+        "Switch now": applies a waiting_idle switch at once, ending the live
+        sessions of an agent definition or the old spec of a generic or MCP
+        container. 409 workload_image.switch_not_waiting for a switch in
+        another state, 409 image.not_ready_on_server while its target is not
+        ready on the definition's server (the switch keeps waiting). A switch
+        whose definition changed meanwhile is superseded (cancelled when the
+        definition is gone) and returned. Answers 200 with the switch. 404
+        workload_image.switch_not_found as for the rollback; 409
+        workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-image-choices:
+    get:
+      tags: [portal]
+      summary: The image picker of the definition editors
+      description: >
+        200 {data: [{name, versions: [{version, reference, built_at,
+        latest}]}]}: every catalog image with its ready versions that have
+        metadata, by name, versions newest first; built_at is what newest
+        compares (the build time, else when the version was first
+        catalogued). Shows names, versions and references only, so it needs
+        gateway:use and the workload module (409 workload.module_disabled) but
+        no storage right; the list is empty while the storage module is off.
+        It lives outside /api/portal/workload-images/ so that no image name is
+        shadowed.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/OpaqueJSON' }
+  /api/portal/workload-image-imports:
+    get:
+      tags: [portal]
+      summary: The state of the reference image import
+      description: >
+        200 {auto_import, built_at, git_revision, manifest_error?, stale?,
+        problem?, can_import, servers: [{server_id, server_name}], images:
+        [{name, version?, index_digest?, error?, servers: [{server_id, state,
+        job_id?, failures, code?, retry_at?}]}]}. auto_import is the system
+        setting workload_images_auto_import. built_at and git_revision name the
+        build manifest the gateway last read (empty before any);
+        manifest_error is workload_image.reference_build_invalid when the
+        manifest on disk cannot be read, has another schema or no valid build
+        time, and stale then marks the build and its images as the last good
+        read. problem (image.no_storage_server or
+        image.storage_images_unsupported) stops every import and is shown only
+        to a caller who may read a storage server. can_import says the caller
+        manages an image storage server. servers are the image storage servers
+        the caller may read; an image row carries its catalog version and index
+        digest, or the error of the build (pack.failed, pack.rootfs_missing) or
+        of the gateway (import.entry_invalid) and no servers; a server row's
+        state is imported, importing, backoff (until retry_at, after failures
+        in a row, the last with code) or pending. A caller who may read no image
+        storage server gets auto_import (and the problem, when it may read another
+        storage server), can_import false and empty servers and images. 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+    post:
+      tags: [portal]
+      summary: Import the reference images now
+      description: >
+        Plans the uploads of the build the gateway last read at once onto the
+        image storage servers the caller manages (the import backoff, the
+        ledger of earlier imports and workload_images_auto_import being off do
+        not hold it back) and streams them in the background. Answers 202
+        without a body. 409 workload_image.no_reference_build while the gateway
+        has read no build manifest; for a caller who manages a storage server,
+        409 image.no_storage_server or image.storage_images_unsupported when
+        there is no usable image storage server; 403 storage.manage_forbidden
+        for a caller who manages none of the image storage servers; 409
+        workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '202': { description: Accepted (empty body) }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems:
+    get:
+      tags: [portal]
+      summary: The open problems of the workload images
+      description: >
+        200 {data: [{key, kind, severity, code, server_id?, server_name?,
+        image?, version?, definition_id?, definition_name?, latest_version?,
+        job_id?, switch_id?, remedy, since, actions, retry_at?}]}: every open, not dismissed problem the caller
+        sees, computed from the persisted states on every read; problems
+        before info rows, then by kind, server name, image and version. kind is
+        build_error, import_failed, no_image_storage, copy_failed, stalled,
+        drift_exhausted, auto_rollback, waiting_idle, switch_blocked,
+        predicted_refusal or old_version; severity is problem, or info (old_version only, not
+        counted by the badge). key is kind|server|subject|code|id and changes
+        when the problem recurs. remedy is a fixed English text. actions is a
+        list (never null) of retry, switch_now, switch and dismiss that this
+        caller may run (switch, on an old_version row, is the offer to open
+        the switch dialog for definition_id and latest_version; it has no
+        endpoint of its own). definition_name and latest_version are set on
+        rows about a definition. retry_at is, on an import_failed row whose image backs off, when
+        the next automatic attempt is due. 409 workload.module_disabled or
+        storage.module_disabled.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/OpaqueJSON' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems/{key}/retry:
+    parameters:
+      - { name: key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Retry a workload image problem
+      description: >
+        key is the problem's key, path-escaped (it holds "|"). An import_failed
+        retry imports the build now; a copy_failed or stalled retry queues a
+        copy of the version onto the server for the caller (a stalled copy still
+        running is ended once the new copy is admitted); a drift_exhausted retry
+        queues a self-heal copy at once and resets the self-heal bound. Answers
+        204. 404 workload_image.problem_not_found for a key the caller sees no
+        open problem of; 409 workload_image.problem_action_unavailable when the
+        problem offers no retry to this caller; 409 workload_image.retry_refused
+        when the copy is refused (the message is the refusal code, nothing
+        changed); 409 workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Retried (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
+  /api/portal/workload-image-problems/{key}/dismiss:
+    parameters:
+      - { name: key, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [portal]
+      summary: Dismiss a workload image problem
+      description: >
+        Hides the problem for everyone until it recurs under a new key;
+        dismissing again is harmless. Answers 204. 404
+        workload_image.problem_not_found for a key the caller sees no open
+        problem of; 409 workload_image.problem_action_unavailable for a kind
+        without dismiss (import_failed, drift_exhausted, no_image_storage) or a row that does
+        not offer it; 409 workload.module_disabled or storage.module_disabled.
+      security: [{ sessionCookie: [], csrfHeader: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Dismissed (empty body) }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/StorageError' }
   /api/portal/workload/enabled:
     get:
       tags: [portal]
@@ -9237,7 +9588,15 @@ paths:
       1800): how long a proxied container connection may go without a byte in
       either direction; on the PUT an omitted or null value keeps the stored
       one, a value outside 60 to 86400 is a 400
-      system.workload_container_idle_timeout_invalid.
+      system.workload_container_idle_timeout_invalid. They also include the
+      integer workload_images_retention (default 3): how many ready versions of
+      each workload image stay per storage server; on the PUT an omitted or
+      null value keeps the stored one, a value outside 1 to 100 is a 400
+      system.workload_images_retention_invalid.
+      They also include the boolean workload_images_auto_import (default true;
+      only an explicit false switches it off): whether the gateway imports the
+      reference workload images onto the image storage servers by itself; on
+      the PUT an omitted or null value keeps the stored one.
       They also include the files module settings, always present in the GET,
       with an omitted or null PUT value keeping the stored one: the boolean
       files_enabled (default false; effective only while storage_enabled is
@@ -9726,7 +10085,14 @@ paths:
         role with the docker or the vm kind enabled. A container entry is
         listed while docker is enabled, a vm entry (isolation "vm") while vm is
         enabled and the agent declares workload_vm; isolation_policy is "vm"
-        on a vm-only server; both are omitted otherwise. ETag-conditional; the validator appears in the
+        on a vm-only server; both are omitted otherwise. An agent that
+        declares workload_images also gets held_images [{image, reason}]
+        (the storage-delivered references to keep, reason next or rollback)
+        and image_names; no other agent's document carries either key, and
+        neither enters a spec_hash. An agent that declares
+        workload_image_apply_when_idle gets apply "when_idle" on a generic or
+        MCP entry whose automatic image switch waits for the container to be
+        idle; apply never enters a spec_hash. ETag-conditional; the validator appears in the
         ETag header and as the in-body etag, because the same document is
         pushed as a workload_config WebSocket frame. Held as 503
         workload_config.agent_features_pending with Retry-After 1 while the

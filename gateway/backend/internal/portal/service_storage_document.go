@@ -114,6 +114,14 @@ const AgentFeatureStorageContentStore = "storage_content_store"
 // (storage.agent_too_old otherwise).
 const AgentFeatureStorageGitHub = "storage_github"
 
+// AgentFeatureStorageImages is the feature an agent declares (since agent
+// 0.43.0) when it stores packages of the kind image: one OCI archive it
+// validates and installs as a canonical OCI image layout, reporting the image
+// in the job result (AgentTransferJobResult.Image). An image upload is
+// created only for a storage server whose agent declares it
+// (storage.images_unsupported otherwise).
+const AgentFeatureStorageImages = "storage_images"
+
 // Timeouts of the storage job sweeper (SweepStorageJobs).
 const (
 	// StorageJobSilentTimeout fails a running agent-driven job whose agent
@@ -321,6 +329,24 @@ type AgentCopyJobDTO struct {
 	// only because a dependant needs it (dependencyJobs): the agent removes
 	// such a package again once its last dependant is deleted.
 	AsDependency bool `json:"as_dependency,omitempty"`
+	// Image is the one platform of an image package the copy delivers (the
+	// agent's transfer.ImageCopy); set exactly for a copy of kind image, for
+	// an agent declaring AgentFeatureWorkloadImages. The target fetches only
+	// that platform's manifest, config and layers, plus the index.
+	Image *AgentImageCopyDTO `json:"image,omitempty"`
+}
+
+// AgentImageCopyDTO names the platform variant of an image package a copy
+// delivers: the image's index digest, the platform ("linux/amd64" or
+// "linux/arm64"), that platform's manifest and config digests, and Bytes,
+// the platform's manifest, config and layer bytes. The agent's JSON
+// (transfer.ImageCopy) is the contract.
+type AgentImageCopyDTO struct {
+	IndexDigest    string `json:"index_digest"`
+	Platform       string `json:"platform"`
+	ManifestDigest string `json:"manifest_digest"`
+	ConfigDigest   string `json:"config_digest"`
+	Bytes          int64  `json:"bytes"`
 }
 
 // AgentDependencyRef names a shared package an agent must have installed: the
@@ -449,6 +475,30 @@ type AgentTransferJobResult struct {
 	// Packages are the packages an extract job changed or created, as they
 	// are now.
 	Packages []AgentPackageResultDTO `json:"packages,omitempty"`
+	// Image is the image a done image upload installed (the agent's
+	// transfer.ImageResult); its layout files are Files.
+	Image *AgentImageResultDTO `json:"image,omitempty"`
+}
+
+// AgentImageResultDTO is the image of an image package as the storage agent
+// read it: the digest and size of its image index and its platform variants.
+type AgentImageResultDTO struct {
+	IndexDigest string                  `json:"index_digest"`
+	IndexSize   int64                   `json:"index_size"`
+	Platforms   []AgentImagePlatformDTO `json:"platforms"`
+}
+
+// AgentImagePlatformDTO is one platform variant of a reported image: its
+// manifest and config digests, the summed size of manifest, config and
+// layers, the number of layers, and the config's labels and creation time.
+type AgentImagePlatformDTO struct {
+	Platform       string            `json:"platform"`
+	ManifestDigest string            `json:"manifest_digest"`
+	ConfigDigest   string            `json:"config_digest"`
+	Bytes          int64             `json:"bytes"`
+	Layers         int               `json:"layers"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        string            `json:"created,omitempty"`
 }
 
 // AgentPackageResultDTO is one package of an extract job's result: its files
@@ -504,6 +554,11 @@ type AgentGitHubAssetDTO struct {
 
 // Job phases an agent reports (server-agent/internal/transfer PhaseDone ...).
 const (
+	// transferPhaseImporting and transferPhasePreparing follow an image
+	// copy's verified bytes: the load into the local Docker image store and
+	// the VM rootfs prepared ahead.
+	transferPhaseImporting = "importing"
+	transferPhasePreparing = "preparing"
 	transferPhaseDone      = "done"
 	transferPhaseFailed    = "failed"
 	transferPhaseCancelled = "cancelled"
@@ -565,6 +620,20 @@ type StorageJobSnapshot struct {
 	// dependant (the agent entry's as_dependency). Additive; absent on every
 	// other job.
 	AsDependency bool `json:"as_dependency,omitempty"`
+	// Image is, on a copy of an image package, the platform variant it
+	// delivers (the copy entry's image): the job's own record of the version
+	// it sends, which heldImagesFor reads. Additive; absent on every other
+	// job.
+	Image *AgentImageCopyDTO `json:"image,omitempty"`
+	// ImageLayers is, on a copy of an image package, the layer count of the
+	// platform Image names (the catalog's), which the done report is checked
+	// against (imageCopyResultMismatch). Additive; absent on every other job.
+	ImageLayers int `json:"image_layers,omitempty"`
+	// ImageOtherBlobs are, on a copy of an image package, the manifest and
+	// config digests of the image's other platforms: a done report naming
+	// one is refused (imageCopyResultMismatch). Additive; absent on every
+	// other job.
+	ImageOtherBlobs []string `json:"image_other_blobs,omitempty"`
 	// PreviousState is the package state a delete job replaced (deleting is
 	// restored to it when the job fails or is cancelled).
 	PreviousState string `json:"previous_state,omitempty"`
@@ -595,11 +664,19 @@ type StorageJobSnapshot struct {
 	GHTag       string `json:"gh_tag,omitempty"`
 	GHAssetID   int64  `json:"gh_asset_id,omitempty"`
 	GHAssetName string `json:"gh_asset_name,omitempty"`
+	// Reference is, on the upload of a reference build, the build's time and
+	// git revision, which the image settle records. Additive; absent on
+	// every other job.
+	Reference *StorageImageReference `json:"reference,omitempty"`
 	// Reason is why the gateway created the job by itself: auto_download
 	// for a GitHub import of a source in mode auto, retention for a package
 	// delete of its retention. Additive; absent on a job an operator
 	// created.
 	Reason string `json:"reason,omitempty"`
+	// RetryOf is, on the retry of a stalled image copy, the job id of the
+	// copy it replaces (DetectWorkloadImageStalls). Additive; absent on
+	// every other job.
+	RetryOf string `json:"retry_of,omitempty"`
 }
 
 // StorageSnapshotFile is one file of a StorageJobSnapshot.
@@ -755,6 +832,9 @@ type InstallCaps struct {
 	// install root (they count only for an agent declaring
 	// AgentFeatureInstallWSLTargets).
 	Targets []InstallTarget `json:"targets,omitempty"`
+	// ImagesDir is whether the agent has an image root configured, so it
+	// can receive workload images.
+	ImagesDir bool `json:"images_dir,omitempty"`
 }
 
 // InstallTarget is one copy target of an agent (mirrors the agent's
@@ -797,7 +877,8 @@ func (s *Service) storageTargetStatus(ctx context.Context, srv routing.AIServer)
 // ValidTransferPhase reports whether p is a job phase an agent may report.
 func ValidTransferPhase(p string) bool {
 	switch p {
-	case "queued", "transferring", "verifying", "extracting", "installing", "scripting", transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
+	case "queued", "transferring", "verifying", "extracting", "installing", "scripting",
+		transferPhaseImporting, transferPhasePreparing, transferPhaseDone, transferPhaseFailed, transferPhaseCancelled:
 		return true
 	}
 	return false
@@ -1428,7 +1509,8 @@ func sweepFail(code, msg string) (storageOutcome, bool) {
 }
 
 // sweepServersVerdict fails a job whose source or target server is gone, or a
-// copy whose source lost the storage role or whose target lost the ai role.
+// copy whose source lost the storage role or whose target lost the role the
+// copy needs (copyTargetRole: workload for an image, else ai).
 // A copy past its pull (pastPull) no longer needs its source: its source is
 // not checked, like a lost network path (deriveCopyGraced keeps delivering
 // it), so a running install script is not killed. done is false when the job
@@ -1451,13 +1533,24 @@ func sweepServersVerdict(ctx context.Context, job routing.StorageJob, servers *s
 		rows[id] = srv
 	}
 	if job.Kind == routing.StorageJobCopy &&
-		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(routing.ServerRoleAI)) {
+		((!pastPull && !rows[job.SourceServerID].HasRole(routing.ServerRoleStorage)) || !rows[job.TargetServerID].HasRole(copyTargetRole(job))) {
 		// A role removed after the job was created (defence in depth: the
 		// roles are checked at creation).
-		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target its ai role")
+		out, ok = sweepFail(copyResultServerNotFound, "the source lost its storage role or the target the role this copy needs")
 		return out, ok, true
 	}
 	return storageOutcome{}, false, false
+}
+
+// copyTargetRole is the role the target of the copy job needs: workload for
+// an image package (rolled out onto workload servers, which need not hold
+// the ai role), else ai. A snapshot that does not parse needs ai; such a job
+// fails on its snapshot anyway (deriveCopy).
+func copyTargetRole(job routing.StorageJob) string {
+	if snap, ok := parseStorageSnapshot(job); ok && snap.Kind == routing.StorageKindImage {
+		return routing.ServerRoleWorkload
+	}
+	return routing.ServerRoleAI
 }
 
 // sweepRunningVerdict applies the checks of a running job that do not depend
@@ -1787,6 +1880,9 @@ type StorageAgentStatusDTO struct {
 	// GitHub: the agent declares storage_github, so releases can be listed
 	// and assets imported. The portal hides the GitHub sources when false.
 	GitHub bool `json:"github"`
+	// Images: the agent declares storage_images, so image packages can be
+	// uploaded to it. The portal offers image uploads only when it is true.
+	Images bool `json:"images"`
 }
 
 // storageStatus derives srv's storage status from the declared features and
@@ -1811,6 +1907,7 @@ func (s *Service) storageStatusErr(ctx context.Context, srv routing.AIServer) (S
 	st.Versions = s.storageAgentHasVersions(srv.ID)
 	st.SharedPackages = s.agentFeatures != nil && s.agentFeatures.Has(srv.ID, AgentFeatureSharedPackages)
 	st.GitHub = s.agentHas(srv.ID, AgentFeatureStorageGitHub)
+	st.Images = s.agentHas(srv.ID, AgentFeatureStorageImages)
 	caps, ok, err := s.routes.TransferCapabilities(ctx, srv.ID)
 	if err != nil {
 		return st, err

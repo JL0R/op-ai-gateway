@@ -78,6 +78,7 @@ type GatewaySource struct {
 	cached        Document
 	etag          string
 	held          bool // a document is held: from the cache, a 200 or a valid push
+	live          bool // the gateway confirmed the held document: a 200, a 304 or a valid push
 	loggedMissing bool // a 404 was logged; reset by any non-404 answer
 }
 
@@ -139,6 +140,7 @@ func (s *GatewaySource) Load(ctx context.Context) (Document, bool, error) {
 	switch resp.StatusCode {
 	case http.StatusNotModified:
 		s.clearMissingFlag()
+		s.setLive()
 		return current, false, nil
 	case http.StatusNotFound:
 		s.warnMissingOnce()
@@ -162,6 +164,7 @@ func (s *GatewaySource) Load(ctx context.Context) (Document, bool, error) {
 	}
 	changed := !sameETag(doc.ETag, knownETag)
 	s.persist(doc)
+	s.setLive()
 	return doc, changed, nil
 }
 
@@ -180,9 +183,11 @@ func (s *GatewaySource) ApplyPushed(raw []byte) (Document, bool, error) {
 	knownETag := s.etag
 	s.mu.Unlock()
 	if sameETag(doc.ETag, knownETag) {
+		s.setLive()
 		return doc, false, nil
 	}
 	s.persist(doc)
+	s.setLive()
 	return doc, true, nil
 }
 
@@ -194,6 +199,31 @@ func (s *GatewaySource) Held() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.held
+}
+
+// Live reports whether the gateway confirmed the held document in this
+// process: a 200, a 304 for the held etag, or a valid push. Until then the
+// held document, if any, is the disk cache's, which may name jobs the
+// gateway dropped meanwhile.
+func (s *GatewaySource) Live() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.live
+}
+
+func (s *GatewaySource) setLive() {
+	s.mu.Lock()
+	s.live = true
+	s.mu.Unlock()
+}
+
+// Current returns the held document without contacting the gateway (the
+// disk cache right after NewGatewaySource); false while none is held
+// (Held).
+func (s *GatewaySource) Current() (Document, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cached, s.held
 }
 
 // persist adopts doc in memory and best-effort writes the disk cache.

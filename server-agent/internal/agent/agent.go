@@ -29,6 +29,8 @@ import (
 	runtimectl "op-ai-server-agent/internal/runtime"
 	"op-ai-server-agent/internal/transfer"
 	"op-ai-server-agent/internal/wlrt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sort"
@@ -740,7 +742,20 @@ import (
 // 1.41 (Docker 29: 1.44) is no longer refused with docker_api_unsupported
 // (container state reason and the docker kind probe). No agent.Features
 // entry is added.
-const Version = "0.42.1"
+//
+// 0.42.1 -> 0.43.0 is the single bump for the workload image deploy branch.
+// MINOR: agent.Features gains storage_images, declared unconditionally -- a
+// storage server accepts upload jobs of the package kind image (one OCI
+// archive), installs it as a verified canonical OCI image layout below
+// <binaries>/.images/<name>/<version>/ with its blobs in the content store,
+// and reports the index digest and platforms in the job result. The
+// branch's later flags ride the same bump: workload_images (declared
+// unconditionally) -- a workload server takes image copies into
+// workload_image_dir, imports them into Docker or prepares them for the VM,
+// starts op-images.invalid references from that store and never pulls
+// them, collects what nothing names, and reports the image status and
+// Docker's data root (disk kind docker_root).
+const Version = "0.43.0"
 
 // collectTimeout bounds each individual collector invocation so a wedged
 // external CLI (nvidia-smi/rocm-smi/ioreg) cannot block the single-goroutine
@@ -967,6 +982,25 @@ type workloadLogPort interface {
 // workloadHostCPU is the runtime's host busy-CPU reading for the sample.
 type workloadHostCPU interface {
 	HostCPUBusyNanos() uint64
+}
+
+// workloadImageStatus is the runtime's image status for the sample
+// (*wlrt.Runtime; nil without an image store).
+type workloadImageStatus interface {
+	ImageStatus() *sample.WorkloadImages
+}
+
+// workloadImageReverifier re-reads the image store against the Docker
+// daemon (a pruned image reads missing), once per sample before the image
+// status and the disk telemetry.
+type workloadImageReverifier interface {
+	ReverifyImages(ctx context.Context)
+}
+
+// workloadDockerRoot names Docker's data root as the daemon's last Info
+// reported it ("" without one), for the disk telemetry (docker_root).
+type workloadDockerRoot interface {
+	DockerRootDir() string
 }
 
 // transferDriver is the optional storage-transfer hook: *transfer.Driver
@@ -3612,7 +3646,15 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		}
 		s.GPUs = append(s.GPUs, gpus...)
 	}
-	if dirs := a.cfg.DiskDirs(); a.disks != nil && len(dirs) > 0 {
+	// The image store is re-verified first (a Docker image pruned by hand
+	// reads missing in this very sample), bounded by the sample interval:
+	// it asks the daemon for its info and inspects every imported image.
+	if rv, ok := a.workloadRuntime.(workloadImageReverifier); ok {
+		rctx, cancel := context.WithTimeout(ctx, a.reverifyTimeout())
+		rv.ReverifyImages(rctx)
+		cancel()
+	}
+	if dirs := a.diskDirs(); a.disks != nil && len(dirs) > 0 {
 		// Best-effort and bounded like the other collectors: a wedged mount
 		// (a hung network filesystem) must not stall the loop.
 		cctx, cancel := context.WithTimeout(ctx, collectTimeout)
@@ -3853,12 +3895,15 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		if h, ok := a.workloadRuntime.(workloadHostCPU); ok {
 			caps.HostCPUBusyNanos = h.HostCPUBusyNanos()
 		}
+		if im, ok := a.workloadRuntime.(workloadImageStatus); ok {
+			caps.Images = im.ImageStatus()
+		}
 		s.Workload = &caps
 	}
 	// The block comes from the running installer, so a target whose install
 	// dirs could not be opened is not offered copies.
 	installedDelivered := func() { /* no installed inventory is attached, so there is no delivery to record */ }
-	if a.install != nil && a.cfg.InstallConfigured() {
+	if a.install != nil && (a.cfg.InstallConfigured() || a.cfg.ImagesConfigured()) {
 		s.Install = a.install.Caps()
 		s.InstalledPackages, installedDelivered = a.install.PendingInstalledPackages()
 	}
@@ -3888,4 +3933,28 @@ func (a *Agent) collectOnce(ctx context.Context) {
 		ifaceDelivered()
 		slog.Debug("telemetry pushed")
 	}
+}
+
+// reverifyTimeout bounds the image store's re-verification of one sample:
+// the sample interval (collectTimeout when none is set).
+func (a *Agent) reverifyTimeout() time.Duration {
+	if a.cfg.Interval > 0 {
+		return a.cfg.Interval
+	}
+	return collectTimeout
+}
+
+// diskDirs are the directories of the disk telemetry: the configured ones
+// and Docker's data root (docker_root) when the workload runtime names one
+// this host can read -- Docker Desktop's, for one, lies inside its VM.
+func (a *Agent) diskDirs() []sample.DiskDir {
+	dirs := a.cfg.DiskDirs()
+	if r, ok := a.workloadRuntime.(workloadDockerRoot); ok {
+		if root := r.DockerRootDir(); root != "" && filepath.IsAbs(root) {
+			if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+				dirs = append(dirs, sample.DiskDir{Kind: sample.DiskKindDockerRoot, Path: root})
+			}
+		}
+	}
+	return dirs
 }

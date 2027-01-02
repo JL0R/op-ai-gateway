@@ -13,7 +13,7 @@ themes directory, and operator runbooks.
 |---|---|
 | `Dockerfile.backend` | Distroless, CGO-free `op-ai-gateway` image; bakes `themes/` at `/themes`; `-healthcheck` subcommand for the container HEALTHCHECK. |
 | `Dockerfile.frontend` | nginx image serving the built SPA under `/portal/` and reverse-proxying backend paths. |
-| `Dockerfile.agent-builder` | One-shot cross-compiler producing downloadable `server-agent` binaries. |
+| `Dockerfile.agent-builder` | One-shot cross-compiler producing downloadable `server-agent` binaries; it also packs the reference workload image. |
 | `Dockerfile.netbird` | NetBird client sidecar + entrypoint wrapper (runtime setup-key via a shared-volume file). |
 | `docker-compose.yml` | `web` + `backend` + `db` (PostgreSQL) with the NetBird sidecar (backend shares its network namespace). |
 | `docker-compose.no-netbird.yml` | The same stack **without** the NetBird sidecar (backend in its own namespace). |
@@ -153,6 +153,26 @@ Operators then download a binary and the annotated `server-agent.json` from the
 per-server area in the portal, or headless with the server's agent token
 (`GET /api/agent/v1/download/<os>-<arch>` and `…/download/config`). See
 [`server-agent/README.md`](../../server-agent/README.md).
+
+The builder also packs the **reference workload image** (`agent-codex`, from `images/agent-codex/`).
+Its root filesystem is built when the builder image is built; at container start
+`op-image-pack` packs it deterministically into `images/agent-codex/` of the volume and writes
+`images/manifest.json`. The gateway reads the manifest, uploads the image onto the image storage
+servers (mark a storage server in the portal's Workload images view, or have exactly one) and
+pre-copies it to the workload servers that use an older version; no registry and no manual upload
+are involved. To also build the other architecture, set `AGENT_IMAGE_OTHER_ARCH` to the
+architecture other than the build host's (`arm64` on an amd64 host, `amd64` on an arm64 host; the
+same architecture as the host fails the build) when building the image; it needs QEMU binfmt on the build host, for example
+`docker run --privileged --rm tonistiigi/binfmt --install all`:
+
+```bash
+AGENT_IMAGE_OTHER_ARCH=arm64 docker compose build agent-builder
+```
+
+A change of the pinned base or Go image, or of `gateway-connect`, changes the image's digest and
+adds a version to the catalog. The automatic import is the system setting
+`workload_images_auto_import` (on by default). See
+[Workload Images](../../docs/architecture/cross-cutting/workload-images.md#19-the-reference-build-and-the-automatic-import).
 
 ## Deploy self-tests
 

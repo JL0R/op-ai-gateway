@@ -3547,3 +3547,136 @@ func TestStorageAreasDirOverlapRefused(t *testing.T) {
 		t.Errorf("disjoint dirs rejected: %v", err)
 	}
 }
+
+// TestWorkloadImageDirDefault: with a Docker or QEMU opt-in the image root
+// defaults to "images" beside the runtime cache; without one it stays empty
+// (no copy target for images). The image index lives beside the runtime cache
+// too, and the image root is listed in the disk telemetry.
+func TestWorkloadImageDirDefault(t *testing.T) {
+	setConfigGOOS(t, "linux")
+	for _, optIn := range []string{`"workload_allow_docker":true`, `"workload_allow_qemu":true,"workload_vm_dir":"/var/lib/op-agent/vm"`} {
+		cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json",`+optIn+`}`, nil)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", optIn, err)
+		}
+		if cfg.WorkloadImageDir != "/var/lib/op-agent/images" || !cfg.ImagesConfigured() {
+			t.Errorf("%s: WorkloadImageDir = %q, want /var/lib/op-agent/images", optIn, cfg.WorkloadImageDir)
+		}
+		if got := cfg.WorkloadImageIndexPath(); got != "/var/lib/op-agent/server-agent-images.json" {
+			t.Errorf("WorkloadImageIndexPath() = %q", got)
+		}
+		if !slices.Contains(cfg.DiskDirs(), DiskDir{Kind: "workload_images", Path: "/var/lib/op-agent/images"}) {
+			t.Errorf("DiskDirs() = %v, want a workload_images entry", cfg.DiskDirs())
+		}
+	}
+	cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json"}`, nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.WorkloadImageDir != "" || cfg.ImagesConfigured() {
+		t.Errorf("WorkloadImageDir = %q without an opt-in, want empty", cfg.WorkloadImageDir)
+	}
+	for _, d := range cfg.DiskDirs() {
+		if d.Kind == "workload_images" {
+			t.Errorf("DiskDirs() lists workload_images without an image dir: %v", cfg.DiskDirs())
+		}
+	}
+	// The file and the environment set it; the environment wins.
+	cfg, err = loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/file/images"}`, map[string]string{"OP_AGENT_WORKLOAD_IMAGE_DIR": "/env/images"})
+	if err != nil || cfg.WorkloadImageDir != "/env/images" {
+		t.Fatalf("env: %q, %v", cfg.WorkloadImageDir, err)
+	}
+	cfg, err = loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/file/images"}`, nil)
+	if err != nil || cfg.WorkloadImageDir != "/file/images" {
+		t.Fatalf("file: %q, %v", cfg.WorkloadImageDir, err)
+	}
+}
+
+// TestWorkloadImageDirNotDerivedOffLinux: a Windows or macOS host with a Docker
+// opt-in derives no image root (no install store runs there); an explicit
+// workload_image_dir is still honoured.
+func TestWorkloadImageDirNotDerivedOffLinux(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin"} {
+		setConfigGOOS(t, goos)
+		cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_allow_docker":true}`, nil)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", goos, err)
+		}
+		if cfg.WorkloadImageDir != "" || cfg.ImagesConfigured() {
+			t.Errorf("%s: WorkloadImageDir = %q, want none derived", goos, cfg.WorkloadImageDir)
+		}
+		cfg, err = loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/srv/images"}`, nil)
+		if err != nil || cfg.WorkloadImageDir != "/srv/images" {
+			t.Errorf("%s: explicit dir: %q, %v", goos, cfg.WorkloadImageDir, err)
+		}
+	}
+}
+
+// TestWorkloadImageDirMustStayApart: the image root is a managed tree of its
+// own (its .staging is swept like an install dir's), so an install dir
+// nested in it, or equal to it, is refused, naming workload_image_dir; and the
+// install ledger must not lie inside it. A relative value is refused.
+func TestWorkloadImageDirMustStayApart(t *testing.T) {
+	for _, inst := range []string{"/srv/images/bin", "/srv/images", "/srv"} {
+		_, err := loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/srv/images","install_binaries_dir":"`+inst+`"}`, nil)
+		if err == nil || !strings.Contains(err.Error(), "workload_image_dir") {
+			t.Errorf("install dir %q: err = %v, want an overlap error naming workload_image_dir", inst, err)
+		}
+	}
+	_, err := loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"/srv/state","runtime_cache":"/srv/state/c.json"}`, nil)
+	if err == nil || !strings.Contains(err.Error(), "workload_image_dir") {
+		t.Errorf("ledger inside the image dir: err = %v, want one naming workload_image_dir", err)
+	}
+	_, err = loadVM(t, `{`+vmBase+`,"workload_allow_docker":true,"workload_image_dir":"images"}`, nil)
+	if err == nil || !strings.Contains(err.Error(), "workload_image_dir") {
+		t.Errorf("relative image dir: err = %v, want one naming workload_image_dir", err)
+	}
+}
+
+// TestDerivedWorkloadImageDirConflictDisablesImages: an agent that upgrades
+// with a Docker or QEMU opt-in never fails to start because of the derived
+// image root. When it collides with a directory the agent already uses,
+// images stay off (ImagesConfigured false) with one warning that names the
+// conflicting setting and no path. The same dir set explicitly fails
+// startup.
+func TestDerivedWorkloadImageDirConflictDisablesImages(t *testing.T) {
+	setConfigGOOS(t, "linux")
+	cases := []struct{ name, body, key string }{
+		{"vm dir equal", `"workload_allow_qemu":true,"workload_vm_dir":"/var/lib/op-agent/images"`, "workload_vm_dir"},
+		{"install dir nested", `"workload_allow_docker":true,"install_binaries_dir":"/var/lib/op-agent/images/bin"`, "install_binaries_dir"},
+		{"areas dir equal", `"workload_allow_docker":true,"workload_areas_dir":"/var/lib/op-agent/images"`, "workload_areas_dir"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			buf := captureWarn(t)
+			cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json",`+c.body+`}`, nil)
+			if err != nil {
+				t.Fatalf("Load refused the derived conflict: %v", err)
+			}
+			if cfg.ImagesConfigured() || cfg.WorkloadImageDir != "" {
+				t.Fatalf("WorkloadImageDir = %q, want images off", cfg.WorkloadImageDir)
+			}
+			for _, d := range cfg.DiskDirs() {
+				if d.Kind == "workload_images" {
+					t.Fatalf("DiskDirs() lists workload_images with images off: %v", cfg.DiskDirs())
+				}
+			}
+			out := buf.String()
+			if warnLineCount(buf) != 1 || !strings.Contains(out, "workload_image_dir") || !strings.Contains(out, c.key) ||
+				strings.Contains(out, "/var/lib") {
+				t.Fatalf("warnings = %q, want one naming workload_image_dir and %s without a path", out, c.key)
+			}
+			// Explicitly configured, the same directory fails startup.
+			_, err = loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_image_dir":"/var/lib/op-agent/images",`+c.body+`}`, nil)
+			if err == nil || !strings.Contains(err.Error(), "workload_image_dir") {
+				t.Fatalf("explicit dir: err = %v, want a startup error naming workload_image_dir", err)
+			}
+		})
+	}
+	// Without a conflict the derived dir stays on and nothing is logged.
+	buf := captureWarn(t)
+	cfg, err := loadVM(t, `{`+vmBase+`,"runtime_cache":"/var/lib/op-agent/c.json","workload_allow_docker":true}`, nil)
+	if err != nil || !cfg.ImagesConfigured() || warnLineCount(buf) != 0 {
+		t.Fatalf("no conflict: %q, %v, warnings %q", cfg.WorkloadImageDir, err, buf.String())
+	}
+}

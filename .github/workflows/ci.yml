@@ -7,8 +7,10 @@
 # tooling; the offline test of the opencode config generator
 # (gen-opencode-config.sh); the e2e:runtime Playwright suite; the
 # e2e:rpc-cluster suite against a real llama.cpp build; the agent end-to-end
-# test; the agent-codex image build; and the VM guest bundle build (no
-# upload). Ready to run as soon as a runner is attached to the repository.
+# test; the agent-codex image build, its drift check against the packed
+# reference image and the reproducibility of that packed image; and the VM
+# guest bundle build (no upload). Ready to run as soon as a runner is
+# attached to the repository.
 name: CI
 
 on:
@@ -121,14 +123,16 @@ jobs:
           GOOS=windows go vet ./...
           GOOS=darwin go vet ./...
 
-  # The reference agent image (images/agent-codex) and its entrypoint are exercised
-  # nowhere else. The job runs on every push to main and, elsewhere, only when the image,
-  # gateway-connect or this workflow changed: the first step diffs the changed paths against the base of
-  # the pull request or the push's previous head (no third-party paths filter), and the
-  # later steps run only when it found something relevant.
-  agent-image:
-    name: Agent image (build, entrypoint, ACP smoke, live check)
+  # The path filter of the two agent image jobs below. They run on every push to main and,
+  # elsewhere, only when the image, its agent-builder stages, the packer, gateway-connect or
+  # this workflow changed: this job diffs the changed paths against the base of the pull
+  # request or the push's previous head (no third-party paths filter), and the jobs' later
+  # steps run only when it found something relevant.
+  agent-image-changes:
+    name: Agent image (changed paths)
     runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -157,7 +161,7 @@ jobs:
                 if git cat-file -e "$base^{commit}" 2>/dev/null; then
                   # A failing diff must not read as "nothing changed": capture it first.
                   if files=$(git diff --name-only "$base" HEAD); then
-                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|\.github/workflows/ci\.yml$)' >/dev/null; then
+                    if ! printf '%s\n' "$files" | grep -E '^(images/agent-codex/|gateway-connect/|gateway/deploy/Dockerfile\.agent-builder(\.dockerignore)?$|gateway/deploy/build-agents(\.test)?\.sh$|server-agent/cmd/op-image-pack/|server-agent/internal/imagepack/|server-agent/internal/ociimage/|server-agent/internal/ocipull/|\.github/workflows/ci\.yml$)' >/dev/null; then
                       run=false
                     fi
                   fi
@@ -167,47 +171,190 @@ jobs:
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "agent image checks run: $run"
+
+  # The reference agent image (images/agent-codex) and its entrypoint are exercised nowhere
+  # else. The job builds the image from images/agent-codex/Dockerfile (op-agent-codex:ci)
+  # and, as the agent-builder does, packs the agent-codex stage of Dockerfile.agent-builder
+  # with op-image-pack; drift_check.sh holds the Docker-built image against the descriptor
+  # and the packed layer. The packed image is then loaded (op-agent-codex:packed), and the
+  # entrypoint test, the ACP smoke check and the live check run against both images.
+  agent-image:
+    name: Agent image (build, entrypoint, ACP smoke, live check)
+    runs-on: ubuntu-latest
+    needs: agent-image-changes
+    env:
+      IMAGE_CHECKS: ${{ needs.agent-image-changes.outputs.run }}
+      # The images the entrypoint, ACP and live checks run against.
+      AGENT_IMAGES: op-agent-codex:ci op-agent-codex:packed
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        if: env.IMAGE_CHECKS == 'true'
+        with:
+          # The same pin as the Go job (#387).
+          go-version: "1.26.10"
+          cache-dependency-path: server-agent/go.sum
+      - name: The agent-codex stages are the same in both Dockerfiles
+        if: env.IMAGE_CHECKS == 'true'
+        run: sh images/agent-codex/dockerfile_sync_test.sh
+      # build-agents.sh packs the images the operator's builder ships (build_images); its cases
+      # cover the layout swap and the world-readable files the nonroot gateway needs.
+      - name: build-agents.sh cases
+        if: env.IMAGE_CHECKS == 'true'
+        run: bash gateway/deploy/build-agents.test.sh
+      - name: Build op-image-pack
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          (cd server-agent && go build -o "$RUNNER_TEMP/op-image-pack" ./cmd/op-image-pack)
+          echo "OP_IMAGE_PACK=$RUNNER_TEMP/op-image-pack" >> "$GITHUB_ENV"
+      - name: Self-tests of the drift and reproducibility scripts
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          sh images/agent-codex/drift_check.sh --self-test
+          sh images/agent-codex/repro_diff.sh --self-test
       - name: Build the image
-        if: steps.changed.outputs.run == 'true'
+        if: env.IMAGE_CHECKS == 'true'
         # The context is the repository root (the image builds op-codex-setup from gateway-connect/);
         # images/agent-codex/Dockerfile.dockerignore keeps it small.
         run: docker build -f images/agent-codex/Dockerfile -t op-agent-codex:ci .
+      # The rootfs and the layout go to the runner's temp dir, outside the build context.
+      - name: Build and pack the reference image
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          w="$RUNNER_TEMP/agent-image"
+          mkdir -p "$w"
+          docker build -f gateway/deploy/Dockerfile.agent-builder --target agent-codex --output "type=tar,dest=$w/rootfs.tar" .
+          "$OP_IMAGE_PACK" pack -descriptor images/agent-codex/image.json -rootfs-tar "linux/amd64=$w/rootfs.tar" -out "$w/packed" -entry "$w/entry.json"
+          # A failed pack still writes an entry, with an error code, and exits 0.
+          jq -e '.error == null' "$w/entry.json" > /dev/null || { cat "$w/entry.json" >&2; exit 1; }
+      - name: Drift check of the Docker-built image against the descriptor and the packed layer
+        if: env.IMAGE_CHECKS == 'true'
+        run: sh images/agent-codex/drift_check.sh op-agent-codex:ci images/agent-codex/image.json "$RUNNER_TEMP/agent-image/packed"
+      # The classic image store refuses a plain OCI layout: op-image-pack writes the platform's
+      # docker-archive, as the agent's import does. The loaded image must carry the packed
+      # layers and, on the classic store, have the packed config digest as its ID (the
+      # containerd store's ID is a manifest digest of its own).
+      - name: Load the packed image
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          w="$RUNNER_TEMP/agent-image"
+          "$OP_IMAGE_PACK" docker-archive -layout "$w/packed" -platform linux/amd64 -tag op-agent-codex:packed -out "$w/packed.tar"
+          docker load -i "$w/packed.tar"
+          config="$(jq -r '.platforms[] | select(.platform == "linux/amd64") | .config_digest' "$w/entry.json")"
+          want="$(jq -c .rootfs.diff_ids "$w/packed/blobs/sha256/${config#sha256:}")"
+          got="$(docker image inspect -f '{{json .RootFS.Layers}}' op-agent-codex:packed | jq -c .)"
+          [ "$got" = "$want" ] || { echo "op-agent-codex:packed has the layers $got, the packed image $want" >&2; exit 1; }
+          if ! docker info -f '{{json .DriverStatus}}' | grep -q io.containerd.snapshotter.v1; then
+            id="$(docker image inspect -f '{{.Id}}' op-agent-codex:packed)"
+            [ "$id" = "$config" ] || { echo "op-agent-codex:packed is $id, the packed config $config" >&2; exit 1; }
+          fi
       # Under dash (the image's /bin/sh), the shell the entrypoint runs under in production.
       # The real-git case skips here: the image has no python3.
-      - name: Entrypoint test inside the image
-        if: steps.changed.outputs.run == 'true'
-        run: >-
-          docker run --rm --entrypoint sh -v "$PWD/images/agent-codex:/t:ro" op-agent-codex:ci
-          -c 'cp /t/*.sh /tmp && cd /tmp && sh ./entrypoint_test.sh'
+      - name: Entrypoint test inside the images
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          for image in $AGENT_IMAGES; do
+            echo "== $image"
+            docker run --rm --entrypoint sh -v "$PWD/images/agent-codex:/t:ro" "$image" \
+              -c 'cp /t/*.sh /tmp && cd /tmp && sh ./entrypoint_test.sh'
+          done
       # On the runner (python3 and git are there), so the real-git case runs once;
       # REQUIRE_REAL_GIT makes its skip a failure.
       - name: Entrypoint test on the host
-        if: steps.changed.outputs.run == 'true'
+        if: env.IMAGE_CHECKS == 'true'
         env:
           REQUIRE_REAL_GIT: "1"
         run: sh images/agent-codex/entrypoint_test.sh
       - name: ACP initialize smoke check
-        if: steps.changed.outputs.run == 'true'
+        if: env.IMAGE_CHECKS == 'true'
         run: |
           set -o pipefail
-          name="op-agent-smoke-$GITHUB_RUN_ID-$$"
-          # timeout kills only the docker client: the container is removed on every exit.
-          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
           init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
-          # codex-acp answers on stdout and exits when its stdin ends: the request is
-          # followed by 10 s of open stdin, then EOF. timeout 60 expiring (exit 124) or
-          # any other failure of the container fails the job (pipefail).
-          (printf '%s\n' "$init"; sleep 10) | timeout 60 docker run -i --rm --name "$name" op-agent-codex:ci > acp-initialize.out
-          cat acp-initialize.out
-          # The pinned version must be in the result line of the initialize request (id 1).
-          grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
-            { echo "no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
+          names=""
+          # timeout kills only the docker client: every container started is removed on exit.
+          trap 'for n in $names; do docker rm -f "$n" >/dev/null 2>&1 || true; done' EXIT
+          for image in $AGENT_IMAGES; do
+            echo "== $image"
+            name="op-agent-smoke-$GITHUB_RUN_ID-$$-${image##*:}"
+            names="$names $name"
+            # codex-acp answers on stdout and exits when its stdin ends: the request is
+            # followed by 10 s of open stdin, then EOF. timeout 60 expiring (exit 124) or
+            # any other failure of the container fails the job (pipefail).
+            (printf '%s\n' "$init"; sleep 10) | timeout 60 docker run -i --rm --name "$name" "$image" > acp-initialize.out
+            cat acp-initialize.out
+            # The pinned version must be in the result line of the initialize request (id 1).
+            grep -E '^\{"jsonrpc":"2\.0","id":1,"result":.*"agentInfo":\{[^}]*"version":"2\.16\.1"' acp-initialize.out > /dev/null ||
+              { echo "$image: no initialize result with agentInfo.version 2.16.1" >&2; exit 1; }
+          done
       # The image's own entrypoint runs op-codex-setup against a stub gateway; real codex-acp must then
       # offer the stub's models and the gateway's image and search tools. The script cleans up its stub
       # and container and fails after 180 s.
       - name: Live check of the gateway catalog and features
-        if: steps.changed.outputs.run == 'true'
-        run: sh images/agent-codex/livecheck/run.sh op-agent-codex:ci
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          for image in $AGENT_IMAGES; do
+            echo "== $image"
+            sh images/agent-codex/livecheck/run.sh "$image"
+          done
+
+  # Two --no-cache builds of the agent-codex stage of Dockerfile.agent-builder must pack to
+  # the same index digest. When they do not, repro_diff.sh lists the differing files of the
+  # two packed layers (no VolatilePaths, no mtimes) and passes only when the dpkg status or
+  # npm package.json files alone differ.
+  agent-image-repro:
+    name: Agent image (reproducibility)
+    runs-on: ubuntu-latest
+    needs: agent-image-changes
+    env:
+      IMAGE_CHECKS: ${{ needs.agent-image-changes.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        if: env.IMAGE_CHECKS == 'true'
+        with:
+          # The same pin as the Go job (#387).
+          go-version: "1.26.10"
+          cache-dependency-path: server-agent/go.sum
+      - name: Build op-image-pack
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          (cd server-agent && go build -o "$RUNNER_TEMP/op-image-pack" ./cmd/op-image-pack)
+          echo "OP_IMAGE_PACK=$RUNNER_TEMP/op-image-pack" >> "$GITHUB_ENV"
+      - name: Build and pack twice without the cache
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          w="$RUNNER_TEMP/repro"
+          mkdir -p "$w"
+          for run in a b; do
+            docker build --no-cache -f gateway/deploy/Dockerfile.agent-builder --target agent-codex --output "type=tar,dest=$w/$run.tar" .
+            "$OP_IMAGE_PACK" pack -descriptor images/agent-codex/image.json -rootfs-tar "linux/amd64=$w/$run.tar" -out "$w/packed-$run" -entry "$w/$run.json"
+            # A failed pack still writes an entry, with an error code, and exits 0.
+            jq -e '.error == null' "$w/$run.json" > /dev/null || { cat "$w/$run.json" >&2; exit 1; }
+          done
+      - name: Compare the index digests
+        if: env.IMAGE_CHECKS == 'true'
+        run: |
+          w="$RUNNER_TEMP/repro"
+          a="$(jq -r .index_digest "$w/a.json")"
+          b="$(jq -r .index_digest "$w/b.json")"
+          # A missing digest would read "null" on both sides and compare equal.
+          for d in "$a" "$b"; do
+            [ -n "$d" ] && [ "$d" != null ] || { echo "an entry has no index digest" >&2; exit 1; }
+          done
+          if [ "$a" = "$b" ]; then
+            echo "reproducible: both builds pack to $a"
+            exit 0
+          fi
+          echo "the builds pack to $a and $b"
+          # The packer writes one layer per platform.
+          layer() {
+            m="$(jq -r '.platforms[] | select(.platform == "linux/amd64") | .manifest_digest' "$w/$1.json")"
+            l="$(jq -r '.layers[0].digest' "$w/packed-$1/blobs/sha256/${m#sha256:}")"
+            printf '%s\n' "$w/packed-$1/blobs/sha256/${l#sha256:}"
+          }
+          # Exit 0 only when the dpkg status or npm package.json files alone differ; the script
+          # then prints a warning annotation and writes the list to the step summary.
+          sh images/agent-codex/repro_diff.sh "$(layer a)" "$(layer b)"
 
   # The VM guest bundle: fetch the pinned upstream inputs (server-agent/guest/*.lock,
   # every download checked against its sha256), cross-build the static mke2fs in the

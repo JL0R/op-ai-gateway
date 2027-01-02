@@ -119,6 +119,16 @@ with `gwapi` and the other stdlib-only leaves. The guest side imports nothing of
 and `cmd/op-guest-bundle → vmguest`. The agent's `main` wires them (`main → ocipull`, `main → vmguest`,
 `main → wlrt/vm`), so the guest init and the agent never share runtime code.
 
+Workload images ([Workload Images](workload-images.md)) add two packages with narrow entries.
+`internal/ociimage` (the OCI image types, the archive reader, the canonical layout and the
+platform helpers) imports only `internal/ocipull` and `internal/pkgfmt`; `storage`, `install`,
+`wlrt` and `wlrt/vm` import it (`storage → ociimage`, `install → ociimage`, `wlrt → ociimage`,
+`wlrt/vm → ociimage`, the last for the disk source's reserved-host check). `internal/wlrt/images`
+(the image store) imports only `internal/ociimage`, `internal/ocipull`, `internal/sample`,
+`internal/transfer` and `internal/wlrt/docker`; `wlrt` reaches it only through its own
+`ImageStore` interface and gains no edge. The agent's `main` wires the store into the installer
+and the VM backend (`main → ociimage`, `main → pkgfmt`, `main → wlrt/images`).
+
 `internal/rpcrelay` (the byte relay in front of a llama.cpp RPC cluster member,
 [Agent-Managed Model Runtime §3.6](agent-runtime-manager.md#the-relay)) is a
 leaf: its allowlist entry is empty, and its one importer is `internal/agent`

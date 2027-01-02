@@ -9,6 +9,7 @@ import {
   subscribeSSE,
 } from './transport';
 import type { PortalServer } from './servers';
+import type { WorkloadImageFields } from './workloadImages';
 
 export type WorkloadContainerMode = 'on_demand' | 'pinned' | 'manual';
 // generic (the default) or mcp: a container an MCP server runs in.
@@ -85,7 +86,7 @@ export type WorkloadVolume = {
 // The kind of a volume lease's holder (WorkloadContainer.lease_holder_kind).
 export type WorkloadLeaseHolderKind = 'server' | 'restore' | 'other';
 
-export type WorkloadContainer = {
+export type WorkloadContainer = WorkloadImageFields & {
   id: string;
   slug: string;
   name: string;
@@ -161,6 +162,8 @@ export type WorkloadContainerRequest = {
   // Omitted keeps the stored volumes on update (none on create); [] removes
   // them (their areas stay).
   volumes?: WorkloadVolume[];
+  // Omitted keeps the stored setting on update (off on create).
+  image_auto_update?: boolean;
 };
 
 export type WorkloadContainerEnergyDay = {

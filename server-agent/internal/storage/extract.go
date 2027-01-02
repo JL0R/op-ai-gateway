@@ -163,6 +163,11 @@ func validateExtract(x transfer.Extract) (string, *jobFailure) {
 	if err != nil || !validID(x.JobID) || !validID(sh.ID) || (sh.Platform != "" && !pkgfmt.ValidPlatform(sh.Platform)) {
 		return "", bad
 	}
+	if sh.Kind == pkgfmt.KindImage {
+		// The content store deduplicates an image's blobs already; an
+		// image package is never shared or extracted from.
+		return "", bad
+	}
 	if !validExtractIDs(x.Packages, sh.ID) || !validExtractSums(x.Files) {
 		return "", bad
 	}

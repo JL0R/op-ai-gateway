@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"op-ai-gateway/internal/routing"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -743,5 +745,365 @@ func TestEnablingVMKindChecksTheRouterPort(t *testing.T) {
 	}
 	if _, err := x.s.SetWorkloadKinds(x.ctx, x.f.system, x.wl.ID, []routing.WorkloadKind{vmKind}); err != nil {
 		t.Fatalf("enable vm on a free port = %v", err)
+	}
+}
+
+// catalogTestImage stores a ready image package of name on serverID with
+// index digest imageDigest(d), catalogued at created.
+func catalogTestImage(t *testing.T, e *groupTestEnv, id, serverID, name, version, d string, created time.Time) {
+	t.Helper()
+	meta := routing.StorageImageMeta{
+		IndexDigest: imageDigest(d), IndexSize: 100, Origin: routing.StorageImageOriginUpload,
+		Platforms: []routing.StorageImagePlatform{{Platform: "linux/amd64", ManifestDigest: imageDigest("2"), ConfigDigest: imageDigest("4"), Bytes: 10, Layers: 1}},
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := routing.StoragePackage{
+		ID: id, ServerID: serverID, Kind: routing.StorageKindImage, Name: name, Version: version,
+		ArchiveFormat: routing.StorageArchiveOCI, Source: routing.StorageSourceUpload, State: routing.StoragePackageReady,
+		ImageJSON: string(raw), CreatedAt: created, UpdatedAt: created,
+	}
+	if err := e.routes.CreateStoragePackage(e.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// imageDefinition stores a container definition on serverID running image.
+func imageDefinition(t *testing.T, e *groupTestEnv, id, serverID, image string) {
+	t.Helper()
+	c := routing.WorkloadContainer{
+		ID: id, Slug: "slug-" + id, Name: "Name " + id, ServerID: serverID, Image: image,
+		MemoryMB: 256, Mode: routing.WorkloadModeManual, WorkloadType: routing.WorkloadTypeGeneric,
+		CreatedAt: e.now, UpdatedAt: e.now,
+	}
+	if err := e.routes.CreateWorkloadContainer(e.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// imageCopyJob stores a copy job of the image version (name, imageDigest(d))
+// onto targetID in state.
+func imageCopyJob(t *testing.T, e *groupTestEnv, id, sourceID, targetID, name, version, d, state string) {
+	t.Helper()
+	snap := StorageJobSnapshot{
+		ID: "spk_" + id, Kind: routing.StorageKindImage, Name: name, Version: version, ArchiveFormat: routing.StorageArchiveOCI,
+		Image: &AgentImageCopyDTO{IndexDigest: imageDigest(d), Platform: "linux/amd64", ManifestDigest: imageDigest("2"), ConfigDigest: imageDigest("4"), Bytes: 10},
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := routing.StorageJob{
+		ID: id, Kind: routing.StorageJobCopy, State: state, SourceServerID: sourceID, TargetServerID: targetID,
+		PackageID: snap.ID, PackageSnapshot: string(raw), CreatedAt: e.now,
+	}
+	if err := e.routes.CreateStorageJob(e.ctx, j); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWorkloadDocumentImageKeysOnlyForFeature: an agent without
+// workload_images gets today's document byte for byte; with the feature the
+// document gains held_images and image_names, and no spec_hash moves.
+func TestWorkloadDocumentImageKeysOnlyForFeature(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	e := x.f.e
+	catalogTestImage(t, e, "spk_v1", x.f.st.ID, testImageName, "v1", "1", e.now)
+	catalogTestImage(t, e, "spk_v2", x.f.st.ID, testImageName, "v2", "9", e.now.Add(time.Hour))
+	imageDefinition(t, e, "wlc_img", x.wl.ID, routing.ImageReference(testImageName, imageDigest("1")))
+
+	without, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawWithout, _ := json.Marshal(without)
+	if strings.Contains(string(rawWithout), "held_images") || strings.Contains(string(rawWithout), "image_names") {
+		t.Fatalf("an agent without the feature got image keys: %s", rawWithout)
+	}
+
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadImages}}
+	with, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawWith, _ := json.Marshal(with)
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(rawWith, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wire["held_images"]; !ok {
+		t.Fatalf("held_images missing: %s", rawWith)
+	}
+	if _, ok := wire["image_names"]; !ok {
+		t.Fatalf("image_names missing: %s", rawWith)
+	}
+	wantHeld := []AgentHeldImageDTO{{Image: routing.ImageReference(testImageName, imageDigest("9")), Reason: HeldReasonNext}}
+	if !reflect.DeepEqual(with.HeldImages, wantHeld) || !reflect.DeepEqual(with.ImageNames, []string{testImageName}) {
+		t.Fatalf("held = %+v names = %v", with.HeldImages, with.ImageNames)
+	}
+	if with.ETag == without.ETag {
+		t.Fatal("the image keys must move the etag of a feature agent")
+	}
+
+	// The document derived with the image code disabled: the feature
+	// document without its two keys, its etag recomputed.
+	disabled := with
+	disabled.HeldImages, disabled.ImageNames = nil, nil
+	disabled.ETag = agentWorkloadDocumentETag(disabled)
+	rawDisabled, _ := json.Marshal(disabled)
+	if string(rawDisabled) != string(rawWithout) {
+		t.Fatalf("without the feature the document differs:\n%s\n%s", rawWithout, rawDisabled)
+	}
+	if len(with.Containers) != len(without.Containers) || len(with.Containers) != 2 {
+		t.Fatalf("containers: %d vs %d", len(with.Containers), len(without.Containers))
+	}
+	for i := range with.Containers {
+		if with.Containers[i].SpecHash != without.Containers[i].SpecHash {
+			t.Fatalf("spec_hash of %s moved", with.Containers[i].ID)
+		}
+	}
+}
+
+// TestHeldImagesNextIsLatestNewerThanPin: a definition on v1 with v2 the
+// latest holds v2 as next; one already on the latest holds nothing.
+func TestHeldImagesNextIsLatestNewerThanPin(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	f.ready(t, "spk_v1", "v1", "1", f.hours(0))
+	f.ready(t, "spk_v2", "v2", "9", f.hours(1))
+	f.definition(t, "wlc_old", f.wl1.ID, testImageRef("1"))
+	f.definition(t, "wlc_new", f.wl2.ID, testImageRef("9"))
+	f.definition(t, "wlc_registry", f.wl2.ID, testContainerImage)
+
+	held, err := f.e.svc.heldImagesFor(f.e.ctx, f.wl1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []AgentHeldImageDTO{{Image: testImageRef("9"), Reason: HeldReasonNext}}; !reflect.DeepEqual(held, want) {
+		t.Fatalf("held = %+v, want %+v", held, want)
+	}
+	held, err = f.e.svc.heldImagesFor(f.e.ctx, f.wl2.ID)
+	if err != nil || len(held) != 0 {
+		t.Fatalf("a definition on the latest holds %+v (%v)", held, err)
+	}
+}
+
+// TestHeldImagesCoverInFlightAndDeliveredCopies: a queued or running image
+// copy to the server holds its version as next, catalogued or not and
+// however old; of the done copies only the newest-ranked one per name that
+// ranks newer than the pins is held; failed and cancelled copies, copies to
+// another server and a pinned version are not held.
+func TestHeldImagesCoverInFlightAndDeliveredCopies(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	f.ready(t, "spk_v0", "v0", "a", f.hours(-1))
+	f.ready(t, "spk_v1", "v1", "1", f.hours(0))
+	f.ready(t, "spk_v2", "v2", "2", f.hours(2))
+	f.ready(t, "spk_v3", "v3", "3", f.hours(3))
+	f.definition(t, "wlc_one", f.wl1.ID, testImageRef("1"))
+	e := f.e
+	imageCopyJob(t, e, "sjb_v2", f.st.ID, f.wl1.ID, testImageName, "v2", "2", routing.StorageJobDone)
+	imageCopyJob(t, e, "sjb_v3", f.st.ID, f.wl1.ID, testImageName, "v3", "3", routing.StorageJobDone)
+	imageCopyJob(t, e, "sjb_v3b", f.st.ID, f.wl1.ID, testImageName, "v3", "3", routing.StorageJobDone)
+	imageCopyJob(t, e, "sjb_v0", f.st.ID, f.wl1.ID, testImageName, "v0", "a", routing.StorageJobRunning)
+	imageCopyJob(t, e, "sjb_v5", f.st.ID, f.wl1.ID, testImageName, "v5", "5", routing.StorageJobRunning)
+	imageCopyJob(t, e, "sjb_v6", f.st.ID, f.wl1.ID, testImageName, "v6", "6", routing.StorageJobQueued)
+	imageCopyJob(t, e, "sjb_v4", f.st.ID, f.wl1.ID, testImageName, "v4", "4", routing.StorageJobFailed)
+	imageCopyJob(t, e, "sjb_v7", f.st.ID, f.wl1.ID, testImageName, "v7", "7", routing.StorageJobCancelled)
+	imageCopyJob(t, e, "sjb_v1", f.st.ID, f.wl1.ID, testImageName, "v1", "1", routing.StorageJobRunning)
+	imageCopyJob(t, e, "sjb_other", f.st.ID, f.wl2.ID, testImageName, "v8", "8", routing.StorageJobDone)
+
+	held, err := e.svc.heldImagesFor(e.ctx, f.wl1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AgentHeldImageDTO{
+		{Image: testImageRef("a"), Reason: HeldReasonNext},
+		{Image: testImageRef("3"), Reason: HeldReasonNext},
+		{Image: testImageRef("5"), Reason: HeldReasonNext},
+		{Image: testImageRef("6"), Reason: HeldReasonNext},
+	}
+	slices.SortFunc(want, func(a, b AgentHeldImageDTO) int { return strings.Compare(a.Image, b.Image) })
+	if !reflect.DeepEqual(held, want) {
+		t.Fatalf("held = %+v, want %+v", held, want)
+	}
+}
+
+// TestHeldImagesDoneCopiesAreBounded: a done copy is held only as the
+// newest-ranked done copy of its name, newer than every pin, and only
+// while its version is catalogued.
+func TestHeldImagesDoneCopiesAreBounded(t *testing.T) {
+	held := func(t *testing.T, f workloadImagesFixture, serverID string) []AgentHeldImageDTO {
+		t.Helper()
+		out, err := f.e.svc.heldImagesFor(f.e.ctx, serverID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	t.Run("the newer done copy supersedes the older", func(t *testing.T) {
+		f := newWorkloadImagesFixture(t)
+		f.ready(t, "spk_v1", "v1", "1", f.hours(0))
+		f.ready(t, "spk_v2", "v2", "2", f.hours(1))
+		imageCopyJob(t, f.e, "sjb_v1", f.st.ID, f.wl1.ID, testImageName, "v1", "1", routing.StorageJobDone)
+		imageCopyJob(t, f.e, "sjb_v2", f.st.ID, f.wl1.ID, testImageName, "v2", "2", routing.StorageJobDone)
+		if got, want := held(t, f, f.wl1.ID), []AgentHeldImageDTO{{Image: testImageRef("2"), Reason: HeldReasonNext}}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("held = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("a done copy older than a pin", func(t *testing.T) {
+		f := newWorkloadImagesFixture(t)
+		f.ready(t, "spk_v2", "v2", "2", f.hours(1))
+		f.ready(t, "spk_v3", "v3", "3", f.hours(2))
+		f.definition(t, "wlc_v3", f.wl1.ID, testImageRef("3"))
+		imageCopyJob(t, f.e, "sjb_v2", f.st.ID, f.wl1.ID, testImageName, "v2", "2", routing.StorageJobDone)
+		if got := held(t, f, f.wl1.ID); len(got) != 0 {
+			t.Fatalf("held = %+v, want none", got)
+		}
+	})
+	t.Run("a done copy of a version retention deleted", func(t *testing.T) {
+		f := newWorkloadImagesFixture(t)
+		f.image(t, "spk_v2", f.st.ID, testImageName, "v2", "2", routing.StoragePackageDeleting, f.hours(1), nil)
+		imageCopyJob(t, f.e, "sjb_v2", f.st.ID, f.wl1.ID, testImageName, "v2", "2", routing.StorageJobDone)
+		if got := held(t, f, f.wl1.ID); len(got) != 0 {
+			t.Fatalf("held = %+v, want none", got)
+		}
+	})
+	t.Run("a running copy of an old version", func(t *testing.T) {
+		f := newWorkloadImagesFixture(t)
+		f.ready(t, "spk_v1", "v1", "1", f.hours(0))
+		f.ready(t, "spk_v3", "v3", "3", f.hours(2))
+		f.definition(t, "wlc_v3", f.wl1.ID, testImageRef("3"))
+		imageCopyJob(t, f.e, "sjb_v1", f.st.ID, f.wl1.ID, testImageName, "v1", "1", routing.StorageJobRunning)
+		if got, want := held(t, f, f.wl1.ID), []AgentHeldImageDTO{{Image: testImageRef("1"), Reason: HeldReasonNext}}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("held = %+v, want %+v", got, want)
+		}
+	})
+}
+
+// TestWorkloadDocumentImageKeysWithoutKinds: with neither the docker nor
+// the vm kind enabled a feature agent still gets its held images (the
+// copies and the pins no entry names) and image names; any other agent's
+// document stays the empty one it was.
+func TestWorkloadDocumentImageKeysWithoutKinds(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	e := x.f.e
+	catalogTestImage(t, e, "spk_v1", x.f.st.ID, testImageName, "v1", "1", e.now)
+	imageDefinition(t, e, "wlc_img", x.wl.ID, routing.ImageReference(testImageName, imageDigest("1")))
+	imageCopyJob(t, e, "sjb_v5", x.f.st.ID, x.wl.ID, testImageName, "v5", "5", routing.StorageJobRunning)
+	if err := x.s.routes.ReplaceWorkloadKinds(x.ctx, x.wl.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	without, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := AgentWorkloadDocumentDTO{Containers: []AgentWorkloadContainerDTO{}}
+	empty.ETag = agentWorkloadDocumentETag(empty)
+	rawWithout, _ := json.Marshal(without)
+	rawEmpty, _ := json.Marshal(empty)
+	if string(rawWithout) != string(rawEmpty) {
+		t.Fatalf("without the feature: %s, want %s", rawWithout, rawEmpty)
+	}
+
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadImages}}
+	with, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHeld := []AgentHeldImageDTO{
+		{Image: routing.ImageReference(testImageName, imageDigest("1")), Reason: HeldReasonNext},
+		{Image: routing.ImageReference(testImageName, imageDigest("5")), Reason: HeldReasonNext},
+	}
+	if len(with.Containers) != 0 || with.RouterPort != 0 || !reflect.DeepEqual(with.HeldImages, wantHeld) ||
+		!reflect.DeepEqual(with.ImageNames, []string{testImageName}) {
+		t.Fatalf("no kinds with the feature: %+v", with)
+	}
+	if with.ETag != agentWorkloadDocumentETag(with) || with.ETag == without.ETag {
+		t.Fatalf("etag = %s", with.ETag)
+	}
+}
+
+// TestWorkloadDocumentBudgetCountsImageKeys: for a feature agent the write
+// budget counts held_images and image_names.
+func TestWorkloadDocumentBudgetCountsImageKeys(t *testing.T) {
+	x := newWorkloadDocFixture(t)
+	e := x.f.e
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker, AgentFeatureWorkloadImages}}
+	// About 120 KiB of held images: queued copies of distinct versions.
+	for i := range 1000 {
+		digest := fmt.Sprintf("sha256:%064x", i+1)
+		snap := StorageJobSnapshot{
+			ID: fmt.Sprintf("spk_q%d", i), Kind: routing.StorageKindImage, Name: testImageName, Version: fmt.Sprintf("q%d", i),
+			ArchiveFormat: routing.StorageArchiveOCI, Image: &AgentImageCopyDTO{IndexDigest: digest, Platform: "linux/amd64"},
+		}
+		raw, _ := json.Marshal(snap)
+		j := routing.StorageJob{
+			ID: fmt.Sprintf("sjb_q%d", i), Kind: routing.StorageJobCopy, State: routing.StorageJobQueued,
+			SourceServerID: x.f.st.ID, TargetServerID: x.wl.ID, PackageID: snap.ID, PackageSnapshot: string(raw), CreatedAt: e.now,
+		}
+		if err := e.routes.CreateStorageJob(e.ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	big := strings.Repeat("y", maxContainerSecretValueBytes)
+	secrets := map[string]string{}
+	var err error
+	for n := 0; ; n++ {
+		secrets[fmt.Sprintf("S%02d", n)] = big
+		if _, err = x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, secrets, nil); err != nil {
+			break
+		}
+		if n > 64 {
+			t.Fatal("budget never reached")
+		}
+	}
+	if !errors.Is(err, ErrContainerDocumentTooLarge) {
+		t.Fatalf("secret beyond the budget = %v", err)
+	}
+	doc, err := x.s.AgentWorkloadDocument(x.ctx, x.wl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := json.Marshal(doc); len(doc.HeldImages) != 1000 || len(raw) > workloadDocumentBudgetBytes {
+		t.Fatalf("document with image keys: %d held, %d bytes, budget %d", len(doc.HeldImages), len(raw), workloadDocumentBudgetBytes)
+	}
+	// Without the feature the keys are gone and the refused secret fits.
+	x.s.agentFeatures = fakeAgentFeatures{x.wl.ID: {AgentFeatureWorkloadDocker}}
+	if _, err := x.s.SetWorkloadContainerSecrets(x.ctx, x.f.system, x.id, secrets, nil); err != nil {
+		t.Fatalf("without the image keys the secret must fit: %v", err)
+	}
+}
+
+// TestCatalogImageNames: every catalogued name, sorted, at most 64.
+func TestCatalogImageNames(t *testing.T) {
+	f := newWorkloadImagesFixture(t)
+	for i := range 70 {
+		name := "img-" + strconv.Itoa(100+i)
+		f.image(t, "spk_"+name, f.st.ID, name, "v1", "1", routing.StoragePackageReady, f.hours(0), nil)
+	}
+	names, err := f.e.svc.catalogImageNames(f.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 64 || names[0] != "img-100" || names[63] != "img-163" || !slices.IsSorted(names) {
+		t.Fatalf("names = %v", names)
+	}
+
+	// A document's image_names put the names its definitions pin first.
+	f.image(t, "spk_zz", f.st.ID, "zz-pinned", "v1", "1", routing.StoragePackageReady, f.hours(0), nil)
+	defs := []routing.WorkloadContainer{
+		{ID: "wlc_z", Image: routing.ImageReference("zz-pinned", imageDigest("1"))},
+		{ID: "wlc_u", Image: routing.ImageReference("uncatalogued", imageDigest("1"))},
+		{ID: "wlc_r", Image: testContainerImage},
+	}
+	versions, err := f.e.svc.allImageVersions(f.e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := workloadImageNames(defs, versions)
+	if len(doc) != 64 || doc[0] != "uncatalogued" || doc[1] != "zz-pinned" || doc[2] != "img-100" || doc[63] != "img-161" {
+		t.Fatalf("document names = %v", doc)
 	}
 }

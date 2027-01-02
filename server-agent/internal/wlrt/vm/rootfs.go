@@ -452,7 +452,7 @@ func (r *prepRun) boot(ctx context.Context, img ocipull.Image, tmp string) error
 	if err := os.MkdirAll(sd, 0o700); err != nil {
 		return err
 	}
-	share, err := r.shareBlobs(img)
+	share, err := r.shareBlobs(ctx, img)
 	if err != nil {
 		return err
 	}
@@ -494,7 +494,7 @@ func (r *prepRun) boot(ctx context.Context, img ocipull.Image, tmp string) error
 // never sees the rest of the blob store (other images, pulled with other
 // definitions' credentials). A missing blob is left out: the guest then
 // fails that layer as before. The run dir's removal removes the share.
-func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
+func (r *prepRun) shareBlobs(ctx context.Context, img ocipull.Image) (string, error) {
 	share := filepath.Join(r.rd, "blobs")
 	dst := filepath.Join(share, "sha256")
 	if err := os.RemoveAll(share); err != nil {
@@ -508,7 +508,7 @@ func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
 		if !ok {
 			return "", prepFailed()
 		}
-		err := linkOrCopy(r.c.link, r.c.puller.BlobPath(l.Digest), filepath.Join(dst, h))
+		err := linkOrCopy(ctx, r.c.link, r.c.puller.BlobPath(l.Digest), filepath.Join(dst, h))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrExist) {
 			return "", err
 		}
@@ -517,8 +517,8 @@ func (r *prepRun) shareBlobs(img ocipull.Image) (string, error) {
 }
 
 // linkOrCopy hard-links src at dst with link, or copies it (read-only) when
-// the link fails, as across filesystems.
-func linkOrCopy(link func(oldname, newname string) error, src, dst string) error {
+// the link fails, as across filesystems. The copy stops when ctx ends.
+func linkOrCopy(ctx context.Context, link func(oldname, newname string) error, src, dst string) error {
 	err := link(src, dst)
 	if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrExist) {
 		return err
@@ -532,11 +532,24 @@ func linkOrCopy(link func(oldname, newname string) error, src, dst string) error
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(out, ctxReader{ctx: ctx, r: in}); err != nil {
 		_ = out.Close()
 		return err
 	}
 	return out.Close()
+}
+
+// ctxReader reads r until ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 // converse sends hello and prepare over the control port, waits for

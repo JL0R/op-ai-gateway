@@ -485,6 +485,30 @@ func (_d *APIWithTracing) ApplicationClusterCandidates(ctx context.Context, t1 a
 	return _d.API.ApplicationClusterCandidates(ctx, t1, s1, s2, s3)
 }
 
+func (_d *APIWithTracing) ApplyQueuedImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ApplyQueuedImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ApplyQueuedImageSwitches(ctx, t1)
+}
+
+func (_d *APIWithTracing) ApplyWorkloadImageSwitch(ctx context.Context, t1 auth.Token, i1 ImageSwitchRequest) (wa1 []WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ApplyWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ApplyWorkloadImageSwitch(ctx, t1, i1)
+}
+
 func (_d *APIWithTracing) AreaAccess(ctx context.Context, s1 string) (a1 AreaAccess, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AreaAccess")
 	defer span.End()
@@ -620,6 +644,18 @@ func (_d *APIWithTracing) AuthorizeWorkloadContainer(ctx context.Context, t1 aut
 func (_d *APIWithTracing) AutoRefreshVendorAccountUsage(s1 string) {
 	_d.API.AutoRefreshVendorAccountUsage(s1)
 	return
+}
+
+func (_d *APIWithTracing) AutoSwitchWorkloadImages(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.AutoSwitchWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.AutoSwitchWorkloadImages(ctx, t1)
 }
 
 func (_d *APIWithTracing) BeginOAuthAuthorization(ctx context.Context, o1 OAuthAuthorizeQuery) (s1 string, err error) {
@@ -1014,6 +1050,18 @@ func (_d *APIWithTracing) CompleteVendorAccountConnect(ctx context.Context, t1 a
 		}
 	}()
 	return _d.API.CompleteVendorAccountConnect(ctx, t1, s1, s2)
+}
+
+func (_d *APIWithTracing) ConfirmIdleImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ConfirmIdleImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ConfirmIdleImageSwitches(ctx, t1)
 }
 
 func (_d *APIWithTracing) ConnectVendorAccountImport(ctx context.Context, t1 auth.Token, s1 string, c2 ConnectVendorAccountImportRequest) (v1 VendorAccountDTO, err error) {
@@ -1848,6 +1896,18 @@ func (_d *APIWithTracing) DetachProjectToken(ctx context.Context, t1 auth.Token,
 	return _d.API.DetachProjectToken(ctx, t1, s1, s2)
 }
 
+func (_d *APIWithTracing) DetectWorkloadImageStalls(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DetectWorkloadImageStalls")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DetectWorkloadImageStalls(ctx, t1)
+}
+
 func (_d *APIWithTracing) DismissServerGPUVendorNote(ctx context.Context, t1 auth.Token, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DismissServerGPUVendorNote")
 	defer span.End()
@@ -1858,6 +1918,18 @@ func (_d *APIWithTracing) DismissServerGPUVendorNote(ctx context.Context, t1 aut
 		}
 	}()
 	return _d.API.DismissServerGPUVendorNote(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) DismissWorkloadImageProblem(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.DismissWorkloadImageProblem")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.DismissWorkloadImageProblem(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) DisplayNames(ctx context.Context, sa1 []string) (m1 map[string]string) {
@@ -2060,6 +2132,18 @@ func (_d *APIWithTracing) FilesSettings(ctx context.Context) (f1 FilesSettings, 
 		}
 	}()
 	return _d.API.FilesSettings(ctx)
+}
+
+func (_d *APIWithTracing) ForceWorkloadImageSwitch(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ForceWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ForceWorkloadImageSwitch(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) GatewayCARotationPendingServers(ctx context.Context) (ca1 []CertificateServerRefDTO) {
@@ -2360,6 +2444,18 @@ func (_d *APIWithTracing) HandOverFileProjectsOf(ctx context.Context, s1 string)
 		}
 	}()
 	return _d.API.HandOverFileProjectsOf(ctx, s1)
+}
+
+func (_d *APIWithTracing) HealWorkloadImageDrift(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.HealWorkloadImageDrift")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.HealWorkloadImageDrift(ctx, t1)
 }
 
 func (_d *APIWithTracing) HealthCheckIntervalSeconds(ctx context.Context) (i1 int) {
@@ -3277,6 +3373,18 @@ func (_d *APIWithTracing) NoteInstalledPackagesReported(s1 string, t1 time.Time)
 	return
 }
 
+func (_d *APIWithTracing) NoteReferenceImageImport(ctx context.Context, s1 string, e1 error, t1 time.Time) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.NoteReferenceImageImport")
+	defer span.End()
+	_d.API.NoteReferenceImageImport(ctx, s1, e1, t1)
+	return
+}
+
+func (_d *APIWithTracing) NoteReferenceManifestInvalid(t1 time.Time) {
+	_d.API.NoteReferenceManifestInvalid(t1)
+	return
+}
+
 func (_d *APIWithTracing) NoteUploadChunk(s1 string, t1 time.Time) {
 	_d.API.NoteUploadChunk(s1, t1)
 	return
@@ -3377,6 +3485,18 @@ func (_d *APIWithTracing) PersistOAuthClient(ctx context.Context, o1 routing.OAu
 	return _d.API.PersistOAuthClient(ctx, o1)
 }
 
+func (_d *APIWithTracing) PlanReferenceImageImports(ctx context.Context, r1 ReferenceImageManifest, t1 time.Time) (ra1 []ReferenceImageImport, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PlanReferenceImageImports")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PlanReferenceImageImports(ctx, r1, t1)
+}
+
 func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1 auth.Token, s1 string) (b1 bool, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PollVendorAccountDeviceConnect")
 	defer span.End()
@@ -3387,6 +3507,18 @@ func (_d *APIWithTracing) PollVendorAccountDeviceConnect(ctx context.Context, t1
 		}
 	}()
 	return _d.API.PollVendorAccountDeviceConnect(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) PreCopyWorkloadImages(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PreCopyWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PreCopyWorkloadImages(ctx, t1)
 }
 
 func (_d *APIWithTracing) PrepareAgentStart(ctx context.Context, t1 auth.Token, a1 AgentStartInput) (a2 AgentStartPlan, err error) {
@@ -3423,6 +3555,18 @@ func (_d *APIWithTracing) PrepareChatRun(ctx context.Context, t1 auth.Token, s1 
 		}
 	}()
 	return _d.API.PrepareChatRun(ctx, t1, s1, p1)
+}
+
+func (_d *APIWithTracing) PreviewWorkloadImageSwitch(ctx context.Context, t1 auth.Token, i1 ImageSwitchRequest) (ia1 []ImageSwitchPreviewDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.PreviewWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.PreviewWorkloadImageSwitch(ctx, t1, i1)
 }
 
 func (_d *APIWithTracing) PriceListModels(ctx context.Context, t1 auth.Token) (pa1 []PriceListModelDTO, err error) {
@@ -3737,6 +3881,18 @@ func (_d *APIWithTracing) RecordTransferReport(ctx context.Context, s1 string, a
 	return _d.API.RecordTransferReport(ctx, s1, a1)
 }
 
+func (_d *APIWithTracing) ReferenceImportUploadTarget(ctx context.Context, s1 string, s2 string) (s3 StorageListenerTarget, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ReferenceImportUploadTarget")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.ReferenceImportUploadTarget(ctx, s1, s2)
+}
+
 func (_d *APIWithTracing) RefreshOAuthToken(ctx context.Context, o1 OAuthTokenRequest) (o2 OAuthTokenResponse, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RefreshOAuthToken")
 	defer span.End()
@@ -3999,6 +4155,18 @@ func (_d *APIWithTracing) RequestMirrorCacheListing(ctx context.Context, t1 auth
 		}
 	}()
 	return _d.API.RequestMirrorCacheListing(ctx, t1, s1, m1)
+}
+
+func (_d *APIWithTracing) RequestReferenceImageImport(ctx context.Context, t1 auth.Token) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RequestReferenceImageImport")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RequestReferenceImageImport(ctx, t1)
 }
 
 func (_d *APIWithTracing) RequestVendorUsagePull(s1 string) {
@@ -4282,6 +4450,18 @@ func (_d *APIWithTracing) RespondInvitation(ctx context.Context, t1 auth.Token, 
 	return _d.API.RespondInvitation(ctx, t1, s1, b1)
 }
 
+func (_d *APIWithTracing) RetryWorkloadImageProblem(ctx context.Context, t1 auth.Token, s1 string) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RetryWorkloadImageProblem")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RetryWorkloadImageProblem(ctx, t1, s1)
+}
+
 func (_d *APIWithTracing) RevokeAgentSessionAreas(ctx context.Context, s1 string) (err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RevokeAgentSessionAreas")
 	defer span.End()
@@ -4340,6 +4520,30 @@ func (_d *APIWithTracing) RevokeRunToken(ctx context.Context, s1 string) (err er
 		}
 	}()
 	return _d.API.RevokeRunToken(ctx, s1)
+}
+
+func (_d *APIWithTracing) RollBackFailedImageSwitches(ctx context.Context, t1 time.Time) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RollBackFailedImageSwitches")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RollBackFailedImageSwitches(ctx, t1)
+}
+
+func (_d *APIWithTracing) RollbackWorkloadImageSwitch(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageSwitchDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.RollbackWorkloadImageSwitch")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.RollbackWorkloadImageSwitch(ctx, t1, s1)
 }
 
 func (_d *APIWithTracing) RotateCertificateCA(ctx context.Context, t1 auth.Token) (err error) {
@@ -5092,6 +5296,18 @@ func (_d *APIWithTracing) SetStoragePackageExcluded(ctx context.Context, t1 auth
 	return _d.API.SetStoragePackageExcluded(ctx, t1, s1, s2, b1)
 }
 
+func (_d *APIWithTracing) SetStorageServerWorkloadImages(ctx context.Context, t1 auth.Token, s1 string, b1 bool) (err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetStorageServerWorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SetStorageServerWorkloadImages(ctx, t1, s1, b1)
+}
+
 func (_d *APIWithTracing) SetUserLimits(ctx context.Context, t1 auth.Token, s1 string, l1 LimitConfigDTO) (u1 UserLimitsDTO, err error) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SetUserLimits")
 	defer span.End()
@@ -5282,6 +5498,18 @@ func (_d *APIWithTracing) SetWorkloadKinds(ctx context.Context, t1 auth.Token, s
 		}
 	}()
 	return _d.API.SetWorkloadKinds(ctx, t1, s1, wa1)
+}
+
+func (_d *APIWithTracing) SettleReferenceImageImports(ctx context.Context, t1 time.Time) (ra1 []ReferenceImageImport, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.SettleReferenceImageImports")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.SettleReferenceImageImports(ctx, t1)
 }
 
 func (_d *APIWithTracing) StartMirrorPrefill(ctx context.Context, t1 auth.Token, s1 string) (m1 MirrorPrefillRunDTO, err error) {
@@ -6055,6 +6283,78 @@ func (_d *APIWithTracing) WorkloadContainerEnergy(ctx context.Context, t1 auth.T
 		}
 	}()
 	return _d.API.WorkloadContainerEnergy(ctx, t1, s1, i1)
+}
+
+func (_d *APIWithTracing) WorkloadImage(ctx context.Context, t1 auth.Token, s1 string) (w1 WorkloadImageDetailDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImage")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImage(ctx, t1, s1)
+}
+
+func (_d *APIWithTracing) WorkloadImageChoices(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageChoiceDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageChoices")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageChoices(ctx, t1)
+}
+
+func (_d *APIWithTracing) WorkloadImageImports(ctx context.Context, t1 auth.Token) (w1 WorkloadImageImportsDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageImports")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageImports(ctx, t1)
+}
+
+func (_d *APIWithTracing) WorkloadImageProblems(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageProblemDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageProblems")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageProblems(ctx, t1)
+}
+
+func (_d *APIWithTracing) WorkloadImageRollout(ctx context.Context, t1 auth.Token, s1 string, s2 string, i1 ImageRolloutRequest, b1 bool) (ia1 []ImageRolloutTargetDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImageRollout")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImageRollout(ctx, t1, s1, s2, i1, b1)
+}
+
+func (_d *APIWithTracing) WorkloadImages(ctx context.Context, t1 auth.Token) (wa1 []WorkloadImageDTO, err error) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.WorkloadImages")
+	defer span.End()
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+	}()
+	return _d.API.WorkloadImages(ctx, t1)
 }
 
 func (_d *APIWithTracing) WorkloadInstanceLost(ctx context.Context, serverID string, containerID string) (b1 bool) {

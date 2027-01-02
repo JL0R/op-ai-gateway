@@ -4,12 +4,13 @@
 import { type Fetcher, request, requestNoContent } from './transport';
 import type { AgentSession } from './agentsModule';
 import type { WorkloadContainerState, WorkloadIsolation } from './workloadContainers';
+import type { WorkloadImageFields } from './workloadImages';
 
 export type AgentApproval = 'agent' | 'auto_reject';
 
 // The container definition behind a template, shown to whoever manages it
 // (portal.AgentTemplateContainerDTO). The registry credential is write-only.
-export type AgentTemplateContainer = {
+export type AgentTemplateContainer = WorkloadImageFields & {
   server_id: string;
   server_name: string;
   image: string;
@@ -106,6 +107,9 @@ export type AgentTemplateRequest = {
   registry_auth?: string | null;
   // Omitted keeps the stored isolation on update (container on create).
   isolation?: WorkloadIsolation;
+  // Omitted keeps the stored setting on update; on create it defaults to on for a
+  // catalog image.
+  image_auto_update?: boolean;
 };
 
 // A workload server a personal template may be created on (id and name only).

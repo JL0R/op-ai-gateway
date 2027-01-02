@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,9 +49,12 @@ const NetworkPrefix = "op-wl-"
 
 // Reason classes carried by *Error.
 const (
-	ReasonUnreachable       = "docker_unreachable"
-	ReasonNoAccess          = "docker_no_access"
-	ReasonImagePullFailed   = "image_pull_failed"
+	ReasonUnreachable     = "docker_unreachable"
+	ReasonNoAccess        = "docker_no_access"
+	ReasonImagePullFailed = "image_pull_failed"
+	// ReasonImageLoadFailed: POST /images/load answered 200 but its message
+	// stream carried an error, or was unreadable.
+	ReasonImageLoadFailed   = "image_load_failed"
 	ReasonLimitsUnsupported = "limits_unsupported"
 	ReasonNotFound          = "not_found"
 	ReasonDaemonError       = "docker_error"
@@ -341,7 +345,9 @@ func (c *Client) negotiate(ctx context.Context) (string, error) {
 
 // do sends one request to the negotiated API version and returns the
 // response; transport failures are classified (and drop the negotiated
-// version), ctx errors pass through.
+// version), ctx errors pass through. A body that is an io.Reader is streamed
+// as it is (send) and can be sent once only: a refused version then fails
+// the call with docker_error, and the next call negotiates afresh.
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
 	v, err := c.apiVersion(ctx)
 	if err != nil {
@@ -364,6 +370,9 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, hdr 
 	// longer overlaps fails this very call with docker_api_unsupported.
 	_ = resp.Body.Close()
 	c.forgetVersion()
+	if _, streamed := body.(io.Reader); streamed {
+		return nil, fail(ReasonDaemonError)
+	}
 	nv, err := c.apiVersion(ctx)
 	if err != nil {
 		return nil, err
@@ -390,10 +399,15 @@ func versionRefused(resp *http.Response) (bool, *http.Response) {
 	return strings.Contains(strings.ToLower(string(peek)), "client version"), resp
 }
 
-// send sends one request to path as it is (no version prefix).
+// send sends one request to path as it is (no version prefix). A body that
+// is an io.Reader is streamed as a tar (application/x-tar); any other non-nil
+// body is sent as JSON.
 func (c *Client) send(ctx context.Context, method, path string, q url.Values, hdr http.Header, body any) (*http.Response, error) {
 	var rd io.Reader
-	if body != nil {
+	contentType := "application/json"
+	if r, streamed := body.(io.Reader); streamed {
+		rd, contentType = r, "application/x-tar"
+	} else if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return nil, fail(ReasonDaemonError)
@@ -406,7 +420,7 @@ func (c *Client) send(ctx context.Context, method, path string, q url.Values, hd
 		return nil, fail(ReasonDaemonError)
 	}
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 	for k, v := range hdr {
 		req.Header[k] = v
@@ -1011,6 +1025,150 @@ func (c *Client) Stats(ctx context.Context, id string) (Stats, error) {
 		mem -= cache
 	}
 	return Stats{CPUTotalNanos: raw.CPU.Usage.Total, MemoryBytes: mem}, nil
+}
+
+// containerdSnapshotter is the DriverStatus value of a daemon that uses the
+// containerd image store.
+const containerdSnapshotter = "io.containerd.snapshotter.v1"
+
+// DaemonInfo is the part of GET /info the image store needs.
+type DaemonInfo struct {
+	// ContainerdStore: the daemon keeps images in the containerd image
+	// store (the default of fresh Docker 29 installs); otherwise the
+	// classic graph-driver store.
+	ContainerdStore bool
+	DockerRootDir   string
+}
+
+// Info reads the daemon's image store and data root (GET /info). The
+// containerd store is recognised by a DriverStatus value of
+// io.containerd.snapshotter.v1.
+func (c *Client) Info(ctx context.Context) (DaemonInfo, error) {
+	var raw struct {
+		DockerRootDir string     `json:"DockerRootDir"`
+		DriverStatus  [][]string `json:"DriverStatus"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/info"}, &raw, http.StatusOK); err != nil {
+		return DaemonInfo{}, err
+	}
+	info := DaemonInfo{DockerRootDir: raw.DockerRootDir}
+	for _, pair := range raw.DriverStatus {
+		for _, v := range pair {
+			if v == containerdSnapshotter {
+				info.ContainerdStore = true
+			}
+		}
+	}
+	return info, nil
+}
+
+// LoadImage streams tar (a docker-archive or an OCI layout) to
+// POST /images/load?quiet=1 and reads the daemon's message stream to its
+// end. The daemon can answer 200 and carry a failure only in that stream
+// ({"errorDetail":…,"error":…}): such a message, or a stream that is not
+// JSON, fails with image_load_failed. A failure is logged as one fixed line
+// with the HTTP status and a reason class (http_error, stream_error,
+// stream_unreadable, timeout); the daemon's words, which can carry paths,
+// are neither logged nor returned. There is no deadline of its own: the
+// caller bounds the load with ctx.
+func (c *Client) LoadImage(ctx context.Context, tar io.Reader) error {
+	resp, err := c.do(ctx, http.MethodPost, "/images/load", url.Values{"quiet": {"1"}}, nil, tar)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			logLoadFailure(0, "timeout")
+		}
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		logLoadFailure(resp.StatusCode, "http_error")
+		return statusErr(resp, false)
+	}
+	return readLoadStream(ctx, resp)
+}
+
+// readLoadStream reads the message stream of an image load answer to its
+// end (see LoadImage).
+func readLoadStream(ctx context.Context, resp *http.Response) error {
+	dec := json.NewDecoder(io.LimitReader(resp.Body, maxJSONBody))
+	for {
+		var msg struct {
+			Error       string          `json:"error"`
+			ErrorDetail json.RawMessage `json:"errorDetail"`
+		}
+		err := dec.Decode(&msg)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return loadStreamUnreadable(ctx, resp.StatusCode)
+		}
+		if msg.Error != "" || (len(msg.ErrorDetail) > 0 && string(msg.ErrorDetail) != "null") {
+			logLoadFailure(resp.StatusCode, "stream_error")
+			return fail(ReasonImageLoadFailed)
+		}
+	}
+}
+
+// loadStreamUnreadable is the error of a load stream that could not be read
+// (status is the HTTP status): the context's own error when it ended, else
+// image_load_failed.
+func loadStreamUnreadable(ctx context.Context, status int) error {
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			logLoadFailure(status, "timeout")
+		}
+		return ctx.Err()
+	}
+	logLoadFailure(status, "stream_unreadable")
+	return fail(ReasonImageLoadFailed)
+}
+
+// logLoadFailure writes the one log line of a failed load: the HTTP status
+// (0 when there was no answer) and the reason class, never daemon text.
+func logLoadFailure(status int, reason string) {
+	slog.Warn("docker: the image load failed", "http_status", status, "reason", reason)
+}
+
+// ImageInfo is the part of an image inspect the image store needs.
+type ImageInfo struct {
+	// ID is the image ID: the config digest in the classic store, the
+	// manifest (or index) digest in the containerd store.
+	ID string
+	// ConfigDigest is the ID when the inspect answer shows a classic-store
+	// image (graph driver data present, and no repo digest naming the ID),
+	// and empty otherwise: the containerd store's inspect carries no config
+	// digest, and its repo digests name the ID itself (Task 13 live runs).
+	ConfigDigest string
+	// RepoTags are the image's repository tags.
+	RepoTags []string
+}
+
+// InspectImage inspects the image ref (a name, name:tag or ID) with
+// GET /images/{ref}/json. An absent image is ReasonNotFound.
+func (c *Client) InspectImage(ctx context.Context, ref string) (ImageInfo, error) {
+	var raw struct {
+		ID          string   `json:"Id"`
+		RepoTags    []string `json:"RepoTags"`
+		RepoDigests []string `json:"RepoDigests"`
+		GraphDriver struct {
+			Data map[string]string `json:"Data"`
+		} `json:"GraphDriver"`
+	}
+	if err := c.getJSON(ctx, jsonRequest{method: http.MethodGet, path: "/images/" + ref + "/json"}, &raw, http.StatusOK); err != nil {
+		return ImageInfo{}, err
+	}
+	info := ImageInfo{ID: raw.ID, RepoTags: raw.RepoTags}
+	namesID := false
+	for _, d := range raw.RepoDigests {
+		if _, digest, ok := strings.Cut(d, "@"); ok && digest == raw.ID {
+			namesID = true
+		}
+	}
+	if len(raw.GraphDriver.Data) > 0 && !namesID {
+		info.ConfigDigest = raw.ID
+	}
+	return info, nil
 }
 
 // RemoveImage removes an image by reference or id.

@@ -248,6 +248,7 @@ const de = {
   tokenCreatedName: 'Codex Portal Token',
   oneTimeSecret: 'Einmaliger Token',
   copied: 'Kopiert!',
+  copyFailed: 'Kopieren nicht möglich. Kopiere den Text von Hand.',
   tokenListTitle: 'Token-Liste',
   usageIntro: 'Letzte Gateway-Anfragen mit Token-, Server- und Latenz-Metadaten.',
   usageTableTitle: 'Usage Metadaten',
@@ -971,6 +972,321 @@ const de = {
     'Docker-Container einmal definieren und auf einem Workload-Server ausführen. Das Gateway reicht Anfragen unter /containers/<Slug>/ an den Container weiter.',
   workloadContainersListTitle: 'Container-Liste',
   workloadContainersEmpty: 'Noch keine Container definiert.',
+  workloadImages: 'Workload-Images',
+  workloadImagesIntro:
+    'Container-Images, die auf Storage-Servern als geprüfte OCI-Archive liegen. Jede Version hat eine feste Referenz, die du in einer Container-Definition als Image einträgst; der Workload-Server lädt sie direkt vom Storage-Server, nie aus einer Registry.',
+  workloadImagesListTitle: 'Images',
+  workloadImagesEmpty: 'Noch keine Images vorhanden. Lade ein Image-Archiv hoch, um zu beginnen.',
+  workloadImagesColImage: 'Image',
+  workloadImagesColLatest: 'Neueste Version',
+  workloadImagesColPlatforms: 'Plattformen',
+  workloadImagesColInUse: 'In Verwendung',
+  workloadImagesColVersions: 'Versionen',
+  workloadImagesNoLatest: 'Keine fertige Version',
+  workloadImagesOpen: 'Details öffnen',
+  workloadImagesBack: 'Zurück zur Liste',
+  workloadImageUploadAction: 'Image hochladen',
+  workloadImageDetailTitle: (name: string) => `Versionen von ${name}`,
+  workloadImageNoVersions: 'Dieses Image hat keine sichtbaren Versionen mehr.',
+  workloadImageVersionPending: 'Noch ohne Metadaten (wird verarbeitet oder fehlgeschlagen)',
+  workloadImageLabelLabel: 'Bezeichnung',
+  workloadImageOriginLabel: 'Herkunft',
+  workloadImageOriginUpload: 'Upload',
+  workloadImageOriginBuild: 'Referenz-Build',
+  workloadImageCopyReference: 'Referenz kopieren',
+  workloadImagePlatformsLabel: 'Plattformen',
+  workloadImageStorageLabel: 'Storage-Server',
+  workloadImageUsedByLabel: 'Verwendet von',
+  workloadImageNotUsed: 'Keine deiner Container-Definitionen nutzt diese Version.',
+  workloadImageLayers: (n: number) => `${n} Layer`,
+  workloadImageUploadTitle: 'Image hochladen',
+  workloadImageUploadServer: 'Storage-Server',
+  workloadImageUploadNoServers:
+    'Kein Storage-Server, den du verwaltest, kann Images speichern. Der Agent muss storage_images unterstützen; aktualisiere ihn gegebenenfalls.',
+  workloadImageUploadName: 'Image-Name',
+  workloadImageUploadNameHelp:
+    'Kleinbuchstaben, Ziffern, Punkt, Unterstrich und Bindestrich; maximal 63 Zeichen.',
+  workloadImageUploadVersion: 'Version',
+  workloadImageUploadChoose: 'Archiv wählen (.tar)',
+  workloadImageUploadFileHelp:
+    'Ein OCI-Layout als .tar, zum Beispiel aus „docker save“ oder „skopeo copy … oci-archive:“.',
+  workloadImageUploadErrVersion: 'Die Version ist ungültig.',
+  workloadImageUploadJobUnknown:
+    'Der Zustand des Upload-Auftrags ließ sich nicht lesen. Prüfe die Auftragsliste des Storage-Servers; der Auftrag läuft weiter.',
+  workloadImageUploadErrFile: 'Wähle ein nicht leeres .tar-Archiv.',
+  workloadImageUploadStart: 'Hochladen',
+  workloadImageUploadCancel: 'Upload abbrechen',
+  workloadImageUploadClose: 'Schließen',
+  workloadImageUploadProcessing: 'Upload abgeschlossen, der Storage-Server prüft das Image …',
+  workloadImageUploadDone: 'Das Image ist hochgeladen und geprüft.',
+  workloadImageUploadFailed: 'Das Image wurde abgelehnt.',
+  workloadImageRolloutAction: 'Ausrollen',
+  workloadImageRolloutTitle: (name: string, version: string) =>
+    `${name} ${version} auf Workload-Server ausrollen`,
+  workloadImageRolloutIntro:
+    'Wähle die Workload-Server, auf die diese Version kopiert werden soll. Die Vorschau zeigt vorab, welche Server sie annehmen.',
+  workloadImageRolloutNoServers: 'Du verwaltest keinen Workload-Server.',
+  workloadImageRolloutServers: 'Workload-Server',
+  workloadImageRolloutLimit: (n: number) => `Höchstens ${n} Server pro Ausrollen.`,
+  workloadImageRolloutPreview: 'Vorschau',
+  workloadImageRolloutColServer: 'Server',
+  workloadImageRolloutColPlatform: 'Plattform',
+  workloadImageRolloutColSize: 'Größe',
+  workloadImageRolloutColVerdict: 'Ergebnis',
+  workloadImageRolloutUnknownPlatform: 'unbekannt',
+  workloadImageRolloutEligible: 'Bereit zum Ausrollen',
+  workloadImageRolloutRemedyAllow: (entry: string) =>
+    `Trage ${entry} in workload_docker_allowed_images des ServerAgents ein.`,
+  workloadImageRolloutCopyEntry: 'Freigabe-Eintrag kopieren',
+  workloadImageRolloutNothingEligible: 'Kein Server kann dieses Image gerade annehmen.',
+  workloadImageRolloutConfirm: 'Ausrollen',
+  workloadImageRolloutBack: 'Zurück',
+  workloadImageRolloutClose: 'Schließen',
+  workloadImageRolloutQueuedCount: (n: number) =>
+    n === 1 ? 'Eine Kopie ist eingeplant.' : `${n} Kopien sind eingeplant.`,
+  workloadImageRolloutQueued: 'Kopie eingeplant',
+  workloadImageMatrixTitle: 'Versionen auf Workload-Servern',
+  workloadImageMatrixVersion: 'Version',
+  workloadImageMatrixNoServers: 'Noch keine Version liegt auf einem Workload-Server.',
+  workloadImageStateQueued: 'Eingeplant',
+  workloadImageStateCopying: 'Wird kopiert',
+  workloadImageStateVerifying: 'Wird geprüft',
+  workloadImageStateImporting: 'Wird importiert',
+  workloadImageStatePreparing: 'Wird vorbereitet',
+  workloadImageStateReady: 'Bereit',
+  workloadImageStateFailed: 'Fehlgeschlagen',
+  workloadImageStateMissing: 'Fehlt',
+  workloadImageStateStalled: 'Stockt',
+  workloadImagePickerNone: 'Eigene Referenz eingeben',
+  workloadImagePickerImage: 'Katalog-Image',
+  workloadImagePickerVersion: 'Version',
+  workloadImagePickerLatest: (version: string) => `${version} (neueste)`,
+  workloadImagePickerHelp:
+    'Wähle ein Image und eine Version aus dem Katalog; die Referenz unten wird entsprechend gesetzt. Du kannst sie weiterhin selbst eintragen.',
+  workloadImageAutoUpdateLabel: 'Automatisch auf neue Versionen wechseln',
+  workloadImageAutoUpdateHelp:
+    'Wechselt die Definition auf die neueste Katalog-Version, sobald sie auf dem Server bereit ist und keine Sitzung oder Instanz mehr läuft.',
+  workloadImageAutoUpdateOn: 'Automatische Updates an',
+  workloadImageAutoUpdateOff: 'Automatische Updates aus',
+  workloadImageNewVersionBadge: (latest: string) => `Neue Version ${latest}`,
+  workloadImageNewVersionHint: (current: string, latest: string) => `${current} → ${latest}`,
+  workloadImageNewVersionNotReady: 'Wird zuerst auf den Server kopiert.',
+  workloadImageSwitchAction: 'Wechseln',
+  workloadImageMoveAction: (name: string) => `Auf das Katalog-Image ${name} umstellen`,
+  workloadImageMoveBadge: (name: string) => `Im Katalog: ${name}`,
+  workloadImageMoveButton: 'Umstellen',
+  workloadImageMoveHelp: (latest: string) =>
+    `Dieses Registry-Image gibt es im Katalog; die Definition wechselt auf Version ${latest}.`,
+  workloadImageSwitchTitle: (name: string) => `${name}: Version wechseln`,
+  workloadImageSwitchIntro:
+    'Ein bestätigter Wechsel gilt sofort und beendet die laufenden Sitzungen oder Instanzen der Definition. Nur Definitionen mit Auto-Update warten, bis sie im Leerlauf sind. Eine Version, die noch nicht auf dem Server liegt, wird zuerst kopiert; der Wechsel wartet auf die Kopie, und bei einer Agent-Definition wartet er danach auch, bis ihre Sitzungen beendet sind.',
+  workloadImageSwitchColDefinition: 'Definition',
+  workloadImageSwitchColServer: 'Server',
+  workloadImageSwitchColChange: 'Wechsel',
+  workloadImageSwitchColStatus: 'Status',
+  workloadImageSwitchUnknownVersion: 'Registry-Referenz',
+  workloadImageSwitchReady: 'Bereit',
+  workloadImageSwitchWaitsCopy: 'Wartet auf die Kopie',
+  workloadImageSwitchLiveEnds: (instances: number) =>
+    `Beendet jetzt ${instances} laufende Instanz(en)`,
+  workloadImageSwitchLiveSessionsEnd: (sessions: number) =>
+    `Beendet ${sessions} laufende Sitzung(en) sofort`,
+  workloadImageSwitchNoLive: 'Keine laufende Arbeit',
+  workloadImageSwitchNothing: 'Keine Definition kann diese Version annehmen.',
+  workloadImageSwitchConfirm: 'Wechseln',
+  workloadImageSwitchClose: 'Schließen',
+  workloadImageSwitchStateApplied: 'Angewendet',
+  workloadImageSwitchStateQueued: 'Eingeplant, wartet auf die Kopie',
+  workloadImageSwitchStateWaitingIdle: 'Wartet, bis keine Sitzung oder Instanz mehr läuft',
+  workloadImageSwitchStateFailed: 'Fehlgeschlagen',
+  workloadImageSwitchStateRolledBack: 'Zurückgerollt',
+  workloadImageSwitchStateSuperseded: 'Durch einen neueren Wechsel ersetzt',
+  workloadImageSwitchStateCancelled: 'Abgebrochen',
+  workloadImageSwitchForce: 'Jetzt wechseln',
+  workloadImageSwitchForceConfirm: 'Ja, jetzt wechseln und laufende Arbeit beenden',
+  workloadImageSwitchForceHint:
+    'Beendet die laufenden Sitzungen und Instanzen der Definition sofort.',
+  workloadImageSwitchDone: (n: number) =>
+    n === 1 ? 'Ein Wechsel ist erfasst.' : `${n} Wechsel sind erfasst.`,
+  workloadImageSwitchNoneRecorded: 'Es wurde kein Wechsel erfasst.',
+  workloadImageSwitchAutoUpdate:
+    'Auto-Update einschalten (Definitionen folgen künftig neuen Versionen)',
+  workloadImageSwitchAll: (version: string) => `Alle auf ${version} wechseln`,
+  workloadImageSwitchAllLabel: (name: string, version: string) =>
+    `${name}: alle Definitionen von ${version} auf die neueste Version wechseln`,
+  workloadImageSaveFirst:
+    'Speichere zuerst die Änderungen am Formular, bevor du das Image wechselst.',
+  workloadImageAutoUpdateToggle: (name: string) => `Auto-Update für ${name}`,
+  workloadImageAutoUpdateNotChanged:
+    'Das Auto-Update wurde nicht geändert: der Server hat die Definition übersprungen.',
+  workloadImageBuiltAt: 'Gebaut',
+  workloadImageGitRevision: 'Git-Revision',
+  workloadImageManifestDigest: 'Manifest',
+  workloadImageConfigDigest: 'Config',
+  workloadImageRollbackAction: 'Zurückrollen',
+  workloadImageRollbackTitle: 'Wechsel zurückrollen',
+  workloadImageRollbackIntro: (from: string, to: string) =>
+    `Die Definition geht von ${to} zurück auf ${from}.`,
+  workloadImageRollbackConfirm: 'Zurückrollen',
+  systemWorkloadImagesRetentionLabel: 'Aufbewahrte Image-Versionen',
+  systemWorkloadImagesRetentionHelp:
+    'Wie viele fertige Versionen jedes Workload-Images der Storage-Server behält; ältere, ungenutzte Versionen werden entfernt. 1 bis 100, Standard 3.',
+  workloadImageStorageTitle: 'Image-Storage-Server',
+  workloadImageStorageIntro:
+    'Auf diese Storage-Server importiert das Gateway die mitgelieferten Referenz-Images. Ohne Markierung nimmt es den einzigen Storage-Server, falls es genau einen gibt.',
+  workloadImageStorageColServer: 'Storage-Server',
+  workloadImageStorageColToggle: 'Workload-Images',
+  workloadImageStorageColDefault: 'Standard',
+  workloadImageStorageToggleLabel: (name: string) => `Workload-Images auf ${name}`,
+  workloadImageStorageDefault: 'Standardmäßig verwendet',
+  workloadImageStorageChoose:
+    'Wähle einen Storage-Server für Workload-Images: Markiere mindestens einen Server, sonst importiert das Gateway die Referenz-Images nirgends hin.',
+  workloadImageImportTitle: 'Referenz-Images',
+  workloadImageImportIntro:
+    'Nach einem Gateway-Update liegen gebaute Referenz-Images bereit. Das Gateway lädt sie auf die Image-Storage-Server hoch.',
+  workloadImageImportNow: 'Jetzt importieren',
+  workloadImageImportStarted: 'Der Import wurde gestartet.',
+  workloadImageImportAutoOff:
+    'Der automatische Import ist aus. Neue Referenz-Images kommen nur über „Jetzt importieren“ auf die Server.',
+  workloadImageImportBuild: (builtAt: string, revision: string) =>
+    revision ? `Build vom ${builtAt}, Git-Revision ${revision}` : `Build vom ${builtAt}`,
+  workloadImageImportNoBuild: 'Das Gateway hat noch keinen Referenz-Build gelesen.',
+  workloadImageImportStale:
+    'Gezeigt wird der letzte gültige Build; er kann vom aktuellen Stand abweichen.',
+  workloadImageImportColVersion: 'Version',
+  workloadImageImportColDigest: 'Digest',
+  workloadImageImportStateImported: 'Bereit',
+  workloadImageImportStateImporting: 'Wird importiert',
+  workloadImageImportStateFailed: 'Fehlgeschlagen',
+  workloadImageImportStatePending: 'Wartet auf Import',
+  workloadImageImportNextAttempt: (when: string) => `Nächster Versuch: ${when}`,
+  workloadImageImportBuildFailed: (reason: string) => `Build fehlgeschlagen: ${reason}`,
+  systemWorkloadImagesAutoImportLabel: 'Referenz-Images automatisch importieren',
+  systemWorkloadImagesAutoImportHelp:
+    'Nach einem Gateway-Update lädt das Gateway die Referenz-Images selbst auf die Image-Storage-Server. Aus: nur per „Jetzt importieren“.',
+  errorWorkloadImageNoReferenceBuild: 'Das Gateway hat noch keinen Referenz-Build gelesen.',
+  errorWorkloadImageReferenceBuildInvalid:
+    'Die Build-Beschreibung der Referenz-Images ist unlesbar oder ungültig.',
+  errorImageNoStorageServer:
+    'Kein Storage-Server nimmt die Referenz-Images: Markiere einen als Image-Storage-Server.',
+  errorImageStorageImagesUnsupported:
+    'Der ServerAgent des Image-Storage-Servers kann keine Images speichern. Aktualisiere ihn.',
+  errorImageCopyStalled: 'Die Image-Kopie kam seit 10 Minuten nicht voran und wurde abgebrochen.',
+  errorImageDriftRetriesExhausted:
+    'Das Image fehlt auf dem Server, obwohl es mehrfach automatisch neu kopiert wurde.',
+  errorImageSwitchWaitingIdle:
+    'Der Wechsel wartet seit über 24 Stunden darauf, dass die Definition frei wird.',
+  errorImageNewerVersionAvailable:
+    'Es gibt eine neuere Version, die Definition läuft noch auf einer älteren.',
+  errorWorkloadImageRetryRefused:
+    'Der Server lehnt die Kopie ab. Behebe die Ursache und versuche es erneut.',
+  errorWorkloadImageProblemNotFound: 'Dieses Problem gibt es nicht mehr.',
+  errorWorkloadImageProblemNoAction: 'Dieses Problem bietet die Aktion nicht an.',
+  workloadImageProblemsTitle: 'Probleme',
+  workloadImageProblemsNone: 'Keine offenen Probleme.',
+  workloadImageProblemsCount: (n: number) => (n === 1 ? '1 Problem' : `${n} Probleme`),
+  workloadImageProblemsInfoTitle: (n: number) => `Hinweise (${n})`,
+  workloadImageProblemRetry: 'Erneut versuchen',
+  workloadImageProblemSwitchNow: 'Jetzt wechseln',
+  workloadImageProblemDismiss: 'Ausblenden',
+  workloadImageProblemRemedy: 'Abhilfe',
+  workloadImageProblemLoadFailed: 'Die Probleme konnten nicht geladen werden.',
+  workloadImagesColStatus: 'Status',
+  workloadImageNoProblems: 'In Ordnung',
+  workloadImageRemedyServerOffline: 'Bringe den ServerAgent des Servers online.',
+  workloadImageRemedyAgentTooOld: 'Aktualisiere den ServerAgent des Servers auf 0.43.0 oder neuer.',
+  workloadImageRemedyKindNotConfigured:
+    'Gib dem ServerAgent des Servers ein Image-Verzeichnis, für das Docker oder die VM-Art nutzbar ist.',
+  workloadImageRemedyNoPlatform: 'Lade einen Build des Images für die Plattform des Servers hoch.',
+  workloadImageRemedyNoSpace: 'Schaffe Platz auf dem Volume des Image-Verzeichnisses des Servers.',
+  workloadImageRemedyNoSource:
+    'Richte einen Storage-Server ein, der die Version hält und vom Server erreichbar ist.',
+  workloadImageRemedyCopyStalled:
+    'Prüfe den Netzwerkweg zwischen Storage-Server und Server und versuche es dann erneut.',
+  workloadImageRemedyDriftExhausted:
+    'Finde heraus, warum der Server das Image verliert (von Hand gelöscht, Image-Speicher geleert), und versuche es dann erneut.',
+  workloadImageRemedySwitchWaitingIdle:
+    'Wechsle jetzt (das beendet die laufende Arbeit der Definition) oder warte, bis sie frei ist.',
+  workloadImageRemedyNewerVersionAvailable:
+    'Stelle die Definition auf die neueste Version um oder schalte ihr Auto-Update ein.',
+  workloadImageRemedyReferenceBuildInvalid:
+    'Baue die Referenz-Images neu oder repariere das Build-Manifest.',
+  workloadImageRemedyImportEntryInvalid: 'Baue die Referenz-Images neu.',
+  workloadImageRemedyStorageImagesUnsupported:
+    'Aktualisiere den ServerAgent des Image-Storage-Servers auf 0.43.0 oder neuer.',
+  workloadImageRemedyNotAllowed: (entry: string) =>
+    `Trage ${entry} in workload_docker_allowed_images des Servers ein.`,
+  workloadImageRemedyKindBuildError:
+    'Prüfe das Build-Log des Gateway-Updates und baue die Referenz-Images neu.',
+  workloadImageRemedyKindImportFailed:
+    'Behebe die Ursache auf dem Image-Storage-Server und importiere dann jetzt.',
+  workloadImageRemedyKindCopyFailed:
+    'Prüfe den Kopier-Job auf dem Storage-Server und den Image-Speicher des Servers und versuche es dann erneut.',
+  workloadImageRemedyKindAutoRollback:
+    'Die Definition läuft wieder auf der früheren Version. Finde heraus, warum die neue nicht startete, bevor du von Hand auf sie wechselst.',
+  workloadImageRemedyKindPredictedRefusal:
+    'Behebe die Ursache auf dem Server; der nächste Vorab-Kopierlauf kopiert die Version.',
+  workloadImageRemedyKindSwitchBlocked:
+    'Der Wechsel wartet auf eine Version, die den Server nicht erreicht: behebe die Ursache oder wechsle die Definition auf eine andere Version.',
+  workloadImageRemedyKindNoImageStorage:
+    'Lege einen Storage-Server an (mit nur einem gehen die Referenz-Images dorthin) oder markiere einen Storage-Server als Image-Storage-Server.',
+  workloadImageProblemsBadge: (n: number) =>
+    n === 1 ? '1 offenes Problem' : `${n} offene Probleme`,
+  workloadImageProblemNextAttempt: (when: string) => `Nächster Versuch: ${when}`,
+  errorSystemSmtpKeyRequired:
+    'Für den E-Mail-Versand fehlt der Schlüssel zur Verschlüsselung der Zugangsdaten.',
+  errorImportStreamFailed: 'Das Image ließ sich nicht an den Storage-Server übertragen.',
+  errorImportEntryInvalid: 'Der Eintrag des Referenz-Builds ist ungültig oder nicht lesbar.',
+  errorImportStartFailed: 'Der Import konnte nicht gestartet werden.',
+  errorImportDigestMismatch: 'Das Image stimmt nicht mit dem Digest des Referenz-Builds überein.',
+  errorWorkloadImagesRetentionInvalid:
+    'Die Anzahl aufbewahrter Versionen muss zwischen 1 und 100 liegen.',
+  storageCatalogImages: 'Images',
+  storageKindImage: 'Image',
+  errorStorageImageInvalid:
+    'Die Image-Angaben sind ungültig. Prüfe Name, Version und das Archivformat.',
+  errorStorageImagesUnsupported:
+    'Der Agent dieses Storage-Servers kann keine Container-Images speichern. Aktualisiere den Agent.',
+  errorImageDuplicate:
+    'Dieses Image ist bereits vorhanden und wurde nicht erneut gespeichert. Verwende die vorhandene Version.',
+  errorWorkloadImageRolloutInvalid:
+    'Die Auswahl der Workload-Server ist ungültig. Wähle einen bis 32 Server aus und versuche es erneut.',
+  errorWorkloadImageNotFound:
+    'Dieses Image gibt es nicht oder du darfst keine Version davon sehen.',
+  errorWorkloadImageSwitchInvalid:
+    'Die Auswahl für den Wechsel ist ungültig. Wähle eine bis 64 Definitionen und eine vorhandene Version.',
+  errorWorkloadImageSwitchNotFound: 'Diesen Wechsel gibt es nicht oder du darfst ihn nicht sehen.',
+  errorWorkloadImageSwitchNotWaiting:
+    'Der Wechsel wartet nicht mehr auf eine freie Definition. Lade die Ansicht neu.',
+  errorWorkloadImageRollbackNotLatest:
+    'Nur der letzte angewendete Wechsel einer Definition, der noch gilt, lässt sich zurückrollen.',
+  errorImageNotReadyOnServer: 'Das Image liegt noch nicht auf dem Workload-Server',
+  errorWorkloadImageRequestFailed:
+    'Die Workload-Images konnten nicht geladen werden. Versuche es erneut.',
+  errorContainerImageReferenceInvalid:
+    'Die Image-Referenz ist ungültig. Für ein Image vom Storage-Server kopiere die Referenz aus der Workload-Images-Ansicht unverändert.',
+  errorImageArchiveCorrupt:
+    'Das Archiv ist beschädigt oder kein gültiges Tar. Exportiere das Image erneut und lade es noch einmal hoch.',
+  errorImageBlobMissing:
+    'Im Archiv fehlt eine Datei, auf die das Image verweist. Exportiere das Image vollständig erneut.',
+  errorImageDigestMismatch:
+    'Der Inhalt einer Datei im Archiv passt nicht zu ihrem Digest. Das Archiv ist beschädigt; exportiere es erneut.',
+  errorImageForeignLayer:
+    'Das Image verweist auf Layer, die von anderswo geladen werden müssten. Baue es ohne fremde Layer, sodass alle Layer im Archiv liegen.',
+  errorImageManifestInvalid:
+    'Das Manifest des Images ist ungültig. Baue das Image neu und exportiere es als OCI-Archiv.',
+  errorImageMediaType:
+    'Das Archiv enthält einen Medientyp, der nicht unterstützt wird. Verwende ein OCI- oder Docker-v2-Image mit gzip- oder unkomprimierten Layern.',
+  errorImageNoPlatform:
+    'Das Archiv enthält keine Variante für linux/amd64 oder linux/arm64. Baue das Image für mindestens eine dieser Plattformen.',
+  errorImagePlatformDuplicate:
+    'Das Archiv enthält dieselbe Plattform mehrfach. Baue es so, dass jede Plattform nur einmal vorkommt.',
+  errorImageTooLarge:
+    'Das Image ist größer als erlaubt. Verkleinere es, zum Beispiel mit einem schlankeren Basis-Image.',
+  errorImageTooManyBlobs:
+    'Das Image besteht aus zu vielen Dateien. Fasse Layer zusammen und exportiere es erneut.',
+  errorImageUnexpectedEntry:
+    'Das Archiv enthält einen Eintrag, der in einem OCI-Layout nicht vorkommen darf. Exportiere das Image als OCI-Archiv.',
   workloadContainerCreate: 'Container anlegen',
   workloadContainerEditTitle: 'Container bearbeiten',
   workloadContainerNameLabel: 'Name',
@@ -4575,6 +4891,8 @@ const de = {
   serverPerfDiskKindStorageAreas: 'Dateibereiche (Storage)',
   serverPerfDiskKindInstallBinaries: 'Binaries (Installation)',
   serverPerfDiskKindInstallModels: 'Modelle (Installation)',
+  serverPerfDiskKindWorkloadImages: 'Images (Workload)',
+  serverPerfDiskKindDockerRoot: 'Docker-Verzeichnis',
   serverAvailability: 'Verfügbarkeit',
   availabilityHealthTimeline: 'Server-Verfügbarkeit',
   availabilityAgentTimeline: 'ServerAgent-Meldungen',
@@ -5941,6 +6259,8 @@ const de = {
   storageJobPhaseExtracting: 'Entpackt',
   storageJobPhaseInstalling: 'Installiert',
   storageJobPhaseScripting: 'Installationsskript läuft',
+  storageJobPhaseImporting: 'Importiert in Docker',
+  storageJobPhasePreparing: 'Bereitet das Image vor',
   storageJobShowScriptLog: 'Skript-Log anzeigen',
   storageJobHideScriptLog: 'Skript-Log ausblenden',
   storageActionCatalog: 'Pakete',
@@ -6005,6 +6325,20 @@ const de = {
   errorCopyNoNetworkPath:
     'Es gibt keinen sicheren Netzwerkpfad zwischen Storage-Server und KI-Server (NetBird oder TLS)',
   errorCopySpaceUnknown: 'Der freie Platz auf dem KI-Server ist nicht bekannt',
+  errorImageServerOffline:
+    'Der Workload-Server ist nicht erreichbar (sein ServerAgent ist offline)',
+  errorImageNotAllowed:
+    'Der Agent des Workload-Servers erlaubt dieses Image nicht; der Name fehlt in workload_docker_allowed_images',
+  errorImageNoSource:
+    'Kein fertiges Exemplar des Images auf einem Storage-Server hat einen Netzwerkweg zu diesem Server',
+  errorImageImportFailed: 'Der Workload-Server konnte das Image nicht in Docker importieren',
+  errorImageImportMismatch:
+    'Das importierte Image stimmt nicht mit dem erwarteten Digest überein; Docker hat es verworfen',
+  errorImageImportTimeout: 'Der Import des Images in Docker hat zu lange gedauert',
+  errorImageDockerStoreUnsupported:
+    'Der Docker-Image-Store dieses Servers unterstützt den Import mit Identitätsprüfung nicht',
+  errorImagePrepareFailed: 'Der Workload-Server konnte das Image nicht für den Start vorbereiten',
+  errorImagePrepareTimeout: 'Die Vorbereitung des Images hat zu lange gedauert',
   errorCopySpaceInsufficient: 'Auf dem KI-Server ist nicht genug Platz frei',
   errorCopyAlreadyRunning: 'Dieses Paket wird bereits auf den KI-Server kopiert',
   errorStorageCopyFailed: 'Der Kopierjob konnte nicht angelegt werden',
@@ -6107,6 +6441,8 @@ const de = {
     'Wartet darauf, dass das gemeinsame Paket, von dem es abhängt, installiert wird',
   errorInstallLedgerUnavailable:
     'Das Installationsverzeichnis des KI-Servers ist nicht lesbar; es wurde nichts gelöscht',
+  errorInstallImageNotDeletable:
+    'Ein Image lässt sich nicht als Dokument löschen; der Image-Speicher entfernt es, wenn keine Definition es mehr nutzt',
   errorStorageInstalledPackagesUnsupported:
     'Der Agent dieses KI-Servers meldet keine installierten Pakete',
   errorStorageInstalledVerifyUnsupported:
@@ -7521,6 +7857,7 @@ const en: PortalMessages = {
   tokenCreatedName: 'Codex Portal Token',
   oneTimeSecret: 'One-time token',
   copied: 'Copied!',
+  copyFailed: 'Copying is not possible. Copy the text by hand.',
   tokenListTitle: 'Token list',
   usageIntro: 'Recent gateway requests with token, server, and latency metadata.',
   usageTableTitle: 'Usage metadata',
@@ -8023,6 +8360,309 @@ const en: PortalMessages = {
     'Define Docker containers once and run them on a workload server. The gateway forwards requests under /containers/<slug>/ to the container.',
   workloadContainersListTitle: 'Container list',
   workloadContainersEmpty: 'No containers defined yet.',
+  workloadImages: 'Workload images',
+  workloadImagesIntro:
+    'Container images held on storage servers as verified OCI archives. Every version has a pinned reference you enter as the image of a container definition; the workload server fetches it straight from the storage server, never from a registry.',
+  workloadImagesListTitle: 'Images',
+  workloadImagesEmpty: 'No images yet. Upload an image archive to get started.',
+  workloadImagesColImage: 'Image',
+  workloadImagesColLatest: 'Latest',
+  workloadImagesColPlatforms: 'Platforms',
+  workloadImagesColInUse: 'In use',
+  workloadImagesColVersions: 'Versions',
+  workloadImagesNoLatest: 'No ready version',
+  workloadImagesOpen: 'Open details',
+  workloadImagesBack: 'Back to the list',
+  workloadImageUploadAction: 'Upload image',
+  workloadImageDetailTitle: (name: string) => `Versions of ${name}`,
+  workloadImageNoVersions: 'This image has no visible versions any more.',
+  workloadImageVersionPending: 'No metadata yet (still processing or failed)',
+  workloadImageLabelLabel: 'Label',
+  workloadImageOriginLabel: 'Origin',
+  workloadImageOriginUpload: 'Upload',
+  workloadImageOriginBuild: 'Reference build',
+  workloadImageCopyReference: 'Copy reference',
+  workloadImagePlatformsLabel: 'Platforms',
+  workloadImageStorageLabel: 'Storage servers',
+  workloadImageUsedByLabel: 'Used by',
+  workloadImageNotUsed: 'None of your container definitions uses this version.',
+  workloadImageLayers: (n: number) => `${n} layers`,
+  workloadImageUploadTitle: 'Upload an image',
+  workloadImageUploadServer: 'Storage server',
+  workloadImageUploadNoServers:
+    'None of the storage servers you manage can hold images. The agent must support storage_images; update it if needed.',
+  workloadImageUploadName: 'Image name',
+  workloadImageUploadNameHelp:
+    'Lowercase letters, digits, dot, underscore and hyphen; at most 63 characters.',
+  workloadImageUploadVersion: 'Version',
+  workloadImageUploadChoose: 'Choose archive (.tar)',
+  workloadImageUploadFileHelp:
+    'An OCI layout as a .tar, for example from "docker save" or "skopeo copy ... oci-archive:".',
+  workloadImageUploadErrVersion: 'The version is not valid.',
+  workloadImageUploadJobUnknown:
+    "The state of the upload job could not be read. Check the storage server's job list; the job keeps running.",
+  workloadImageUploadErrFile: 'Choose a non-empty .tar archive.',
+  workloadImageUploadStart: 'Upload',
+  workloadImageUploadCancel: 'Cancel upload',
+  workloadImageUploadClose: 'Close',
+  workloadImageUploadProcessing: 'Upload finished, the storage server is verifying the image ...',
+  workloadImageUploadDone: 'The image is uploaded and verified.',
+  workloadImageUploadFailed: 'The image was rejected.',
+  workloadImageRolloutAction: 'Roll out',
+  workloadImageRolloutTitle: (name: string, version: string) =>
+    `Roll out ${name} ${version} to workload servers`,
+  workloadImageRolloutIntro:
+    'Choose the workload servers this version is copied to. The preview shows up front which servers will take it.',
+  workloadImageRolloutNoServers: 'You manage no workload server.',
+  workloadImageRolloutServers: 'Workload servers',
+  workloadImageRolloutLimit: (n: number) => `At most ${n} servers per rollout.`,
+  workloadImageRolloutPreview: 'Preview',
+  workloadImageRolloutColServer: 'Server',
+  workloadImageRolloutColPlatform: 'Platform',
+  workloadImageRolloutColSize: 'Size',
+  workloadImageRolloutColVerdict: 'Verdict',
+  workloadImageRolloutUnknownPlatform: 'unknown',
+  workloadImageRolloutEligible: 'Ready to roll out',
+  workloadImageRolloutRemedyAllow: (entry: string) =>
+    `Add ${entry} to the ServerAgent's workload_docker_allowed_images.`,
+  workloadImageRolloutCopyEntry: 'Copy allowlist entry',
+  workloadImageRolloutNothingEligible: 'No server can take this image right now.',
+  workloadImageRolloutConfirm: 'Roll out',
+  workloadImageRolloutBack: 'Back',
+  workloadImageRolloutClose: 'Close',
+  workloadImageRolloutQueuedCount: (n: number) =>
+    n === 1 ? 'One copy is queued.' : `${n} copies are queued.`,
+  workloadImageRolloutQueued: 'Copy queued',
+  workloadImageMatrixTitle: 'Versions on workload servers',
+  workloadImageMatrixVersion: 'Version',
+  workloadImageMatrixNoServers: 'No version is on a workload server yet.',
+  workloadImageStateQueued: 'Queued',
+  workloadImageStateCopying: 'Copying',
+  workloadImageStateVerifying: 'Verifying',
+  workloadImageStateImporting: 'Importing',
+  workloadImageStatePreparing: 'Preparing',
+  workloadImageStateReady: 'Ready',
+  workloadImageStateFailed: 'Failed',
+  workloadImageStateMissing: 'Missing',
+  workloadImageStateStalled: 'Stalled',
+  workloadImagePickerNone: 'Enter your own reference',
+  workloadImagePickerImage: 'Catalog image',
+  workloadImagePickerVersion: 'Version',
+  workloadImagePickerLatest: (version: string) => `${version} (latest)`,
+  workloadImagePickerHelp:
+    'Pick an image and a version from the catalog; the reference below is set accordingly. You can still type one yourself.',
+  workloadImageAutoUpdateLabel: 'Switch to new versions automatically',
+  workloadImageAutoUpdateHelp:
+    'Moves the definition to the latest catalog version once it is ready on the server and no session or instance is running.',
+  workloadImageAutoUpdateOn: 'Auto-update on',
+  workloadImageAutoUpdateOff: 'Auto-update off',
+  workloadImageNewVersionBadge: (latest: string) => `New version ${latest}`,
+  workloadImageNewVersionHint: (current: string, latest: string) => `${current} → ${latest}`,
+  workloadImageNewVersionNotReady: 'Copied to the server first.',
+  workloadImageSwitchAction: 'Switch',
+  workloadImageMoveAction: (name: string) => `Move to the catalog image ${name}`,
+  workloadImageMoveBadge: (name: string) => `In the catalog: ${name}`,
+  workloadImageMoveButton: 'Move',
+  workloadImageMoveHelp: (latest: string) =>
+    `The catalog has this registry image; the definition moves to version ${latest}.`,
+  workloadImageSwitchTitle: (name: string) => `${name}: switch version`,
+  workloadImageSwitchIntro:
+    "A confirmed switch applies at once and ends the definition's live sessions or instances. Only definitions with auto-update wait until they are idle. A version not yet on the server is copied first, and the switch waits for the copy; for an agent definition it then also waits for its sessions to end.",
+  workloadImageSwitchColDefinition: 'Definition',
+  workloadImageSwitchColServer: 'Server',
+  workloadImageSwitchColChange: 'Switch',
+  workloadImageSwitchColStatus: 'Status',
+  workloadImageSwitchUnknownVersion: 'registry reference',
+  workloadImageSwitchReady: 'Ready',
+  workloadImageSwitchWaitsCopy: 'Waits for the copy',
+  workloadImageSwitchLiveEnds: (instances: number) => `Ends ${instances} live instance(s) now`,
+  workloadImageSwitchLiveSessionsEnd: (sessions: number) => `Ends ${sessions} live session(s) now`,
+  workloadImageSwitchNoLive: 'No live work',
+  workloadImageSwitchNothing: 'No definition can take this version.',
+  workloadImageSwitchConfirm: 'Switch',
+  workloadImageSwitchClose: 'Close',
+  workloadImageSwitchStateApplied: 'Applied',
+  workloadImageSwitchStateQueued: 'Queued, waits for the copy',
+  workloadImageSwitchStateWaitingIdle: 'Waits until no session or instance is running',
+  workloadImageSwitchStateFailed: 'Failed',
+  workloadImageSwitchStateRolledBack: 'Rolled back',
+  workloadImageSwitchStateSuperseded: 'Replaced by a newer switch',
+  workloadImageSwitchStateCancelled: 'Cancelled',
+  workloadImageSwitchForce: 'Switch now',
+  workloadImageSwitchForceConfirm: 'Yes, switch now and end the live work',
+  workloadImageSwitchForceHint: "Ends the definition's live sessions and instances at once.",
+  workloadImageSwitchDone: (n: number) =>
+    n === 1 ? 'One switch is recorded.' : `${n} switches are recorded.`,
+  workloadImageSwitchNoneRecorded: 'No switch was recorded.',
+  workloadImageSwitchAutoUpdate:
+    'Turn on auto-update (the definitions follow new versions from now on)',
+  workloadImageSwitchAll: (version: string) => `Switch all to ${version}`,
+  workloadImageSwitchAllLabel: (name: string, version: string) =>
+    `${name}: switch every definition on ${version} to the latest version`,
+  workloadImageSaveFirst: 'Save the form changes first, then switch the image.',
+  workloadImageAutoUpdateToggle: (name: string) => `Auto-update for ${name}`,
+  workloadImageAutoUpdateNotChanged:
+    'Auto-update was not changed: the server skipped the definition.',
+  workloadImageBuiltAt: 'Built',
+  workloadImageGitRevision: 'Git revision',
+  workloadImageManifestDigest: 'Manifest',
+  workloadImageConfigDigest: 'Config',
+  workloadImageRollbackAction: 'Roll back',
+  workloadImageRollbackTitle: 'Roll back the switch',
+  workloadImageRollbackIntro: (from: string, to: string) =>
+    `The definition goes back from ${to} to ${from}.`,
+  workloadImageRollbackConfirm: 'Roll back',
+  systemWorkloadImagesRetentionLabel: 'Image versions kept',
+  systemWorkloadImagesRetentionHelp:
+    'How many ready versions of each workload image a storage server keeps; older versions that nothing uses are removed. 1 to 100, default 3.',
+  workloadImageStorageTitle: 'Image storage servers',
+  workloadImageStorageIntro:
+    'The gateway imports the shipped reference images onto these storage servers. With none marked it uses the only storage server, if there is exactly one.',
+  workloadImageStorageColServer: 'Storage server',
+  workloadImageStorageColToggle: 'Workload images',
+  workloadImageStorageColDefault: 'Default',
+  workloadImageStorageToggleLabel: (name: string) => `Workload images on ${name}`,
+  workloadImageStorageDefault: 'Used by default',
+  workloadImageStorageChoose:
+    'Choose a storage server for workload images: mark at least one server, or the gateway imports the reference images nowhere.',
+  workloadImageImportTitle: 'Reference images',
+  workloadImageImportIntro:
+    'After a gateway update, built reference images are ready. The gateway uploads them onto the image storage servers.',
+  workloadImageImportNow: 'Import now',
+  workloadImageImportStarted: 'The import has started.',
+  workloadImageImportAutoOff:
+    'Automatic import is off. New reference images reach the servers only through "Import now".',
+  workloadImageImportBuild: (builtAt: string, revision: string) =>
+    revision ? `Build from ${builtAt}, git revision ${revision}` : `Build from ${builtAt}`,
+  workloadImageImportNoBuild: 'The gateway has not read a reference build yet.',
+  workloadImageImportStale: 'The last valid build is shown; it may differ from the current state.',
+  workloadImageImportColVersion: 'Version',
+  workloadImageImportColDigest: 'Digest',
+  workloadImageImportStateImported: 'Ready',
+  workloadImageImportStateImporting: 'Importing',
+  workloadImageImportStateFailed: 'Failed',
+  workloadImageImportStatePending: 'Waiting for import',
+  workloadImageImportNextAttempt: (when: string) => `Next attempt: ${when}`,
+  workloadImageImportBuildFailed: (reason: string) => `Build failed: ${reason}`,
+  systemWorkloadImagesAutoImportLabel: 'Import reference images automatically',
+  systemWorkloadImagesAutoImportHelp:
+    'After a gateway update the gateway uploads the reference images onto the image storage servers itself. Off: only through "Import now".',
+  errorWorkloadImageNoReferenceBuild: 'The gateway has not read a reference build yet.',
+  errorWorkloadImageReferenceBuildInvalid:
+    'The build description of the reference images is unreadable or invalid.',
+  errorImageNoStorageServer:
+    'No storage server takes the reference images: mark one as the image storage server.',
+  errorImageStorageImagesUnsupported:
+    "The image storage server's ServerAgent cannot store images. Upgrade it.",
+  errorImageCopyStalled: 'The image copy made no progress for 10 minutes and was cancelled.',
+  errorImageDriftRetriesExhausted:
+    'The image is missing on the server although it was copied again several times.',
+  errorImageSwitchWaitingIdle:
+    'The switch has been waiting for the definition to become idle for over 24 hours.',
+  errorImageNewerVersionAvailable:
+    'A newer version exists; the definition still runs an older one.',
+  errorWorkloadImageRetryRefused: 'The server refuses the copy. Fix the cause and try again.',
+  errorWorkloadImageProblemNotFound: 'This problem no longer exists.',
+  errorWorkloadImageProblemNoAction: 'This problem does not offer that action.',
+  workloadImageProblemsTitle: 'Problems',
+  workloadImageProblemsNone: 'No open problems.',
+  workloadImageProblemsCount: (n: number) => (n === 1 ? '1 problem' : `${n} problems`),
+  workloadImageProblemsInfoTitle: (n: number) => `Notices (${n})`,
+  workloadImageProblemRetry: 'Retry',
+  workloadImageProblemSwitchNow: 'Switch now',
+  workloadImageProblemDismiss: 'Dismiss',
+  workloadImageProblemRemedy: 'Remedy',
+  workloadImageProblemLoadFailed: 'The problems could not be loaded.',
+  workloadImagesColStatus: 'Status',
+  workloadImageNoProblems: 'OK',
+  workloadImageRemedyServerOffline: "Bring the server's ServerAgent online.",
+  workloadImageRemedyAgentTooOld: "Update the server's ServerAgent to 0.43.0 or later.",
+  workloadImageRemedyKindNotConfigured:
+    "Give the server's ServerAgent an image root with Docker or the VM kind usable.",
+  workloadImageRemedyNoPlatform: "Upload a build of the image for the server's platform.",
+  workloadImageRemedyNoSpace: "Free space on the volume of the server's image root.",
+  workloadImageRemedyNoSource:
+    'Make a storage server that holds the version reachable from the server.',
+  workloadImageRemedyCopyStalled:
+    'Check the network path between the storage server and the server, then retry.',
+  workloadImageRemedyDriftExhausted:
+    'Find out why the server loses the image (pruned by hand, a wiped image store), then retry.',
+  workloadImageRemedySwitchWaitingIdle:
+    'Switch now, which ends the live work of the definition, or wait until it is idle.',
+  workloadImageRemedyNewerVersionAvailable:
+    'Switch the definition to the latest version, or turn its auto-update on.',
+  workloadImageRemedyReferenceBuildInvalid:
+    'Rebuild the reference images or repair the build manifest.',
+  workloadImageRemedyImportEntryInvalid: 'Rebuild the reference images.',
+  workloadImageRemedyStorageImagesUnsupported:
+    "Update the image storage server's ServerAgent to 0.43.0 or later.",
+  workloadImageRemedyNotAllowed: (entry: string) =>
+    `Add ${entry} to the server's workload_docker_allowed_images.`,
+  workloadImageRemedyKindBuildError:
+    'Check the build log of the gateway update and rebuild the reference images.',
+  workloadImageRemedyKindImportFailed:
+    'Fix the cause on the image storage server, then import now.',
+  workloadImageRemedyKindCopyFailed:
+    "Check the copy job on the storage server and the server's image store, then retry.",
+  workloadImageRemedyKindAutoRollback:
+    'The definition runs the earlier version again; find out why the new one failed to start before switching to it by hand.',
+  workloadImageRemedyKindPredictedRefusal:
+    'Fix the cause on the server; the next pre-copy pass copies the version.',
+  workloadImageRemedyKindSwitchBlocked:
+    'The switch waits for a version that does not reach the server: fix the cause, or switch the definition to another version.',
+  workloadImageRemedyKindNoImageStorage:
+    'Add a storage server (with a single one the reference images go there), or mark one storage server as the image storage server.',
+  workloadImageProblemsBadge: (n: number) => (n === 1 ? '1 open problem' : `${n} open problems`),
+  workloadImageProblemNextAttempt: (when: string) => `Next attempt: ${when}`,
+  errorSystemSmtpKeyRequired: 'The key that encrypts the mail credentials is missing.',
+  errorImportStreamFailed: 'The image could not be transferred to the storage server.',
+  errorImportEntryInvalid: 'The reference build entry is invalid or unreadable.',
+  errorImportStartFailed: 'The import could not be started.',
+  errorImportDigestMismatch: 'The image does not match the digest of the reference build.',
+  errorWorkloadImagesRetentionInvalid: 'The number of versions to keep must be between 1 and 100.',
+  storageCatalogImages: 'Images',
+  storageKindImage: 'Image',
+  errorStorageImageInvalid:
+    'The image details are not valid. Check the name, the version and the archive format.',
+  errorStorageImagesUnsupported:
+    'The agent of this storage server cannot store container images. Update the agent.',
+  errorImageDuplicate:
+    'This image already exists and was not stored again. Use the existing version.',
+  errorWorkloadImageRolloutInvalid:
+    'The selection of workload servers is not valid. Choose one to 32 servers and try again.',
+  errorWorkloadImageNotFound: 'This image does not exist, or you may not see any version of it.',
+  errorWorkloadImageSwitchInvalid:
+    'The selection for the switch is not valid. Choose one to 64 definitions and an existing version.',
+  errorWorkloadImageSwitchNotFound: 'This switch does not exist, or you may not see it.',
+  errorWorkloadImageSwitchNotWaiting:
+    'The switch is no longer waiting for an idle definition. Reload the view.',
+  errorWorkloadImageRollbackNotLatest:
+    "Only a definition's latest applied switch that is still in effect can be rolled back.",
+  errorImageNotReadyOnServer: 'The image is not on the workload server yet',
+  errorWorkloadImageRequestFailed: 'The workload images could not be loaded. Try again.',
+  errorContainerImageReferenceInvalid:
+    'The image reference is not valid. For an image from a storage server, copy the reference unchanged from the Workload images view.',
+  errorImageArchiveCorrupt:
+    'The archive is damaged or not a valid tar. Export the image again and upload it again.',
+  errorImageBlobMissing:
+    'The archive lacks a file the image refers to. Export the complete image again.',
+  errorImageDigestMismatch:
+    'The content of a file in the archive does not match its digest. The archive is damaged; export it again.',
+  errorImageForeignLayer:
+    'The image refers to layers that would have to be downloaded from elsewhere. Build it without foreign layers so that every layer is inside the archive.',
+  errorImageManifestInvalid:
+    'The image manifest is not valid. Rebuild the image and export it as an OCI archive.',
+  errorImageMediaType:
+    'The archive contains an unsupported media type. Use an OCI or Docker v2 image with gzip or uncompressed layers.',
+  errorImageNoPlatform:
+    'The archive holds no variant for linux/amd64 or linux/arm64. Build the image for at least one of those platforms.',
+  errorImagePlatformDuplicate:
+    'The archive contains the same platform more than once. Build it so that every platform appears only once.',
+  errorImageTooLarge:
+    'The image is larger than allowed. Make it smaller, for example with a slimmer base image.',
+  errorImageTooManyBlobs: 'The image consists of too many files. Merge layers and export it again.',
+  errorImageUnexpectedEntry:
+    'The archive contains an entry that does not belong in an OCI layout. Export the image as an OCI archive.',
   workloadContainerCreate: 'Create container',
   workloadContainerEditTitle: 'Edit container',
   workloadContainerNameLabel: 'Name',
@@ -11450,6 +12090,8 @@ const en: PortalMessages = {
   serverPerfDiskKindStorageAreas: 'File areas (storage)',
   serverPerfDiskKindInstallBinaries: 'Binaries (installation)',
   serverPerfDiskKindInstallModels: 'Models (installation)',
+  serverPerfDiskKindWorkloadImages: 'Images (workload)',
+  serverPerfDiskKindDockerRoot: 'Docker root',
   serverAvailability: 'Availability',
   availabilityHealthTimeline: 'Server availability',
   availabilityAgentTimeline: 'ServerAgent reporting',
@@ -12785,6 +13427,8 @@ const en: PortalMessages = {
   storageJobPhaseExtracting: 'Extracting',
   storageJobPhaseInstalling: 'Installing',
   storageJobPhaseScripting: 'Running install script',
+  storageJobPhaseImporting: 'Importing into Docker',
+  storageJobPhasePreparing: 'Preparing the image',
   storageJobShowScriptLog: 'Show script log',
   storageJobHideScriptLog: 'Hide script log',
   storageActionCatalog: 'Packages',
@@ -12847,6 +13491,19 @@ const en: PortalMessages = {
   errorCopyNoNetworkPath:
     'There is no secure network path between the storage server and the AI server (NetBird or TLS)',
   errorCopySpaceUnknown: 'The free space on the AI server is not known',
+  errorImageServerOffline: 'The workload server is not reachable (its ServerAgent is offline)',
+  errorImageNotAllowed:
+    "The workload server's agent does not allow this image; its name is missing from workload_docker_allowed_images",
+  errorImageNoSource:
+    'No ready copy of the image on a storage server has a network path to this server',
+  errorImageImportFailed: 'The workload server could not import the image into Docker',
+  errorImageImportMismatch:
+    'The imported image does not match the expected digest; Docker discarded it',
+  errorImageImportTimeout: 'Importing the image into Docker took too long',
+  errorImageDockerStoreUnsupported:
+    "This server's Docker image store does not support an import with an identity check",
+  errorImagePrepareFailed: 'The workload server could not prepare the image for startup',
+  errorImagePrepareTimeout: 'Preparing the image took too long',
   errorCopySpaceInsufficient: 'The AI server does not have enough free space',
   errorCopyAlreadyRunning: 'This package is already being copied to the AI server',
   errorStorageCopyFailed: 'The copy job could not be created',
@@ -12940,6 +13597,8 @@ const en: PortalMessages = {
   errorInstallDependencyPending: 'Waiting for the shared package it depends on to be installed',
   errorInstallLedgerUnavailable:
     "The AI server's install ledger is not readable; nothing was deleted",
+  errorInstallImageNotDeletable:
+    'An image cannot be deleted as a document; the image store removes it when no definition uses it',
   errorStorageInstalledPackagesUnsupported:
     "This AI server's agent does not report installed packages",
   errorStorageInstalledVerifyUnsupported:

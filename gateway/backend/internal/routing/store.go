@@ -308,6 +308,12 @@ type AIServer struct {
 	// needs the storage role). Default false. Written by CreateAIServer and
 	// UpdateAIServer like the other booleans. Routing never reads it.
 	FilesAllowed bool
+	// StorageWorkloadImages (migration 176) marks a storage server the gateway
+	// imports the reference workload images onto (an image storage server).
+	// Default false. Written by CreateAIServer and afterwards only by
+	// SetServerStorageWorkloadImages, never by UpdateAIServer. Routing never
+	// reads it.
+	StorageWorkloadImages bool
 	// RPCMemberEnabled offers the server as an automatic llama.cpp RPC
 	// cluster member (migration 103).
 	RPCMemberEnabled bool
@@ -750,7 +756,7 @@ type TelemetrySample struct {
 
 // DiskSample is one volume of a telemetry sample. Dirs holds only the wire kind
 // names (storage_binaries, storage_models, install_binaries, install_models,
-// storage_mirror, storage_areas), never paths. Volume is the mount point / drive, or
+// storage_mirror, storage_areas, workload_images, docker_root), never paths. Volume is the mount point / drive, or
 // "unresolved:<kind>" when the agent could not resolve it.
 // ReadBytes/WriteBytes are cumulative device counters (nil = unknown);
 // consumers derive rates.
@@ -1605,6 +1611,10 @@ type ServerStore interface {
 	// telemetry heartbeat, so a sample cannot write back a row it read before
 	// a concurrent portal save. An unknown id is ErrNotFound.
 	UpdateServerLastSeen(ctx context.Context, id string, lastSeenAt, updatedAt time.Time) error
+	// SetServerStorageWorkloadImages writes the server's
+	// storage_workload_images mark (the only writer besides CreateAIServer).
+	// An unknown server is ErrNotFound.
+	SetServerStorageWorkloadImages(ctx context.Context, serverID string, enabled bool) error
 	AIServerByID(ctx context.Context, id string) (AIServer, error)
 	AIServers(ctx context.Context) ([]AIServer, error)
 	SetServerHealth(ctx context.Context, serverID, health string) error
@@ -4040,6 +4050,7 @@ type Store interface {
 	ServerRolesStore
 	WorkloadKindsStore
 	WorkloadContainerStore
+	WorkloadImageSwitchStore
 	McpServerStore
 	AgentStore
 	VaultStore

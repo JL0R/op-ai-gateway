@@ -95,6 +95,7 @@ func (m *MemoryStore) SetStoragePackageReady(_ context.Context, id string, c Sto
 	p.Files = sortStorageFiles(c.Files)
 	p.EntriesJSON, p.SizeBytes, p.UnpackedBytes = c.EntriesJSON, c.SizeBytes, c.UnpackedBytes
 	p.DescriptorJSON, p.Platform = c.DescriptorJSON, c.Platform
+	p.ImageJSON = c.ImageJSON
 	p.UpdatedAt = time.Now().UTC()
 	m.storagePackages[id] = p
 	if m.storageContents[id] == nil {

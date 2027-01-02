@@ -102,6 +102,11 @@ const sinceAreaStore = "0.40.0"
 // (workload_areas_dir, agent instances with synced area working copies).
 const sinceAreaSync = "0.41.0"
 
+// sinceStorageImages is the release that shipped workload images as storage
+// packages (the package kind image: an OCI archive upload installed as a
+// verified OCI image layout).
+const sinceStorageImages = "0.43.0"
+
 // Features is the append-only registry of every named capability this agent
 // binary ships. Adding an entry REQUIRES a MINOR version bump to Version in
 // the same change -- TestFeatureRegistry (features_test.go) enforces this by
@@ -797,6 +802,46 @@ var Features = []Feature{
 	//
 	// Since is 0.42.0 (the VM isolation bump).
 	{Name: FeatureWorkloadVM, Since: sinceWorkloadVM},
+	// storage_images: this storage server accepts upload jobs of the package
+	// kind image -- one OCI archive (image.tar, archive format oci) that it
+	// validates and installs as a canonical OCI image layout below
+	// <binaries>/.images/<name>/<version>/, its blobs in the content store,
+	// and reports the image's index digest and platforms in the job result
+	// (transfer.JobResult.Image). Declared unconditionally like
+	// storage_github: whether a binaries directory is configured travels in
+	// Sample.Storage. The gateway sends image uploads only to an agent
+	// declaring this name.
+	//
+	// Since is 0.43.0 (the workload image deploy bump).
+	{Name: FeatureStorageImages, Since: sinceStorageImages},
+	// workload_images: this workload server takes image copies -- a copy
+	// job of the package kind image pulls its own platform's blobs into
+	// workload_image_dir, installs them as a verified OCI image layout and
+	// hands it to the image store, which imports it into Docker (with an
+	// identity check) or prepares it for the VM -- starts an entry on
+	// op-images.invalid/<name>@<index digest> from that store and never
+	// pulls it (image_not_delivered), keeps the document's held_images,
+	// collects what nothing names any more, and reports the image status
+	// (Sample.Workload.Images) and Docker's data root (disk kind
+	// docker_root). Declared unconditionally, like workload_docker: whether
+	// the host has an image root travels in Sample.Install. The gateway
+	// sends image copies and held_images only to an agent declaring this
+	// name.
+	//
+	// Since is 0.43.0 (the workload image deploy bump).
+	{Name: FeatureWorkloadImages, Since: sinceStorageImages},
+	// workload_image_apply_when_idle: this workload server honours a
+	// container entry's apply "when_idle" -- a new spec hash takes effect
+	// at once only on a container that is not running, starting or
+	// pulling; otherwise the container keeps its old spec until its first
+	// quiet moment (no call, pin or waiter), and its status reports
+	// switch_pending meanwhile (for a per_user definition: while an
+	// instance still runs the old spec). Declared unconditionally, like
+	// workload_images. The gateway sends apply only to an agent declaring
+	// this name.
+	//
+	// Since is 0.43.0 (the workload image deploy bump).
+	{Name: FeatureWorkloadImageApplyWhenIdle, Since: sinceStorageImages},
 }
 
 // FeatureAreaStore names the area_store feature (see its registry entry).
@@ -815,6 +860,20 @@ const FeatureWorkloadVolumes = "workload_volumes"
 
 // FeatureWorkloadVM names the workload_vm feature (see its registry entry).
 const FeatureWorkloadVM = "workload_vm"
+
+// FeatureStorageImages names the storage_images feature (see its registry
+// entry): image packages installed as verified OCI image layouts.
+const FeatureStorageImages = "storage_images"
+
+// FeatureWorkloadImages names the workload_images feature (see its
+// registry entry): image copies, delivered-image starts and the image
+// status.
+const FeatureWorkloadImages = "workload_images"
+
+// FeatureWorkloadImageApplyWhenIdle names the workload_image_apply_when_idle
+// feature (see its registry entry): a new spec applied only when the
+// container is idle, and switch_pending in its status.
+const FeatureWorkloadImageApplyWhenIdle = "workload_image_apply_when_idle"
 
 // FeatureStorageVersions names the storage_versions feature (see its
 // registry entry): versioned models, binary variants and platforms.

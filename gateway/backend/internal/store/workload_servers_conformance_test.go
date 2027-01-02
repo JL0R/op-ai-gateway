@@ -197,3 +197,48 @@ func TestSetServerWorkloadIsolation(t *testing.T) {
 		}
 	})
 }
+
+// TestSetServerStorageWorkloadImages pins the image storage mark: false by
+// default, written only by SetServerStorageWorkloadImages (UpdateAIServer
+// keeps it), read back by every list reader, an unknown server is
+// ErrNotFound.
+func TestSetServerStorageWorkloadImages(t *testing.T) {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	forEachRoutingStore(t, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		srv := seedNarrowWriterServer(ctx, t, s, now)
+		if got, err := s.AIServerByID(ctx, srv.ID); err != nil || got.StorageWorkloadImages {
+			t.Fatalf("default = %v, %v; want false", got.StorageWorkloadImages, err)
+		}
+		if err := s.SetServerStorageWorkloadImages(ctx, srv.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.AIServerByID(ctx, srv.ID)
+		if err != nil || !got.StorageWorkloadImages {
+			t.Fatalf("mark = %v, %v; want true", got.StorageWorkloadImages, err)
+		}
+		if got.Name != srv.Name || got.NetbirdIP != srv.NetbirdIP || got.WorkloadRouterPort != srv.WorkloadRouterPort {
+			t.Fatalf("the narrow writer touched other columns: %+v", got)
+		}
+		list, err := s.AIServers(ctx)
+		if err != nil || len(list) != 1 || !list[0].StorageWorkloadImages {
+			t.Fatalf("list = %+v, %v; want the mark", list, err)
+		}
+		got.Name, got.StorageWorkloadImages = "renamed", false
+		if err := s.UpdateAIServer(ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.AIServerByID(ctx, srv.ID); got.Name != "renamed" || !got.StorageWorkloadImages {
+			t.Fatalf("UpdateAIServer changed the mark: %v", got.StorageWorkloadImages)
+		}
+		if err := s.SetServerStorageWorkloadImages(ctx, srv.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ = s.AIServerByID(ctx, srv.ID); got.StorageWorkloadImages {
+			t.Fatal("mark = true; want false")
+		}
+		if err := s.SetServerStorageWorkloadImages(ctx, "srv_nope", true); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unknown server = %v, want ErrNotFound", err)
+		}
+	})
+}

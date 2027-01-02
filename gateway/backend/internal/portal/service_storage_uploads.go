@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"op-ai-gateway/internal/auth"
@@ -51,6 +52,11 @@ const (
 	// makes the package's key equal to another package's: the new package is
 	// removed from the storage server like any rejected ingest.
 	StorageErrPlatformConflict = "archive.platform_conflict"
+	// StorageErrImageDuplicate fails an image ingest whose image (its index
+	// digest) another ready image package of the same name on the same
+	// storage server already holds: the new package is removed from the
+	// storage server like any rejected ingest.
+	StorageErrImageDuplicate = "image.duplicate"
 )
 
 // Disk-telemetry directory kinds a storage package lands in.
@@ -91,10 +97,21 @@ var (
 	// ErrStorageAgentUnreachable is a storage listener that is not
 	// listening or whose port is unknown.
 	ErrStorageAgentUnreachable = errors.New("storage.agent_unreachable")
+	// ErrStorageImageUnsupported is an image upload onto a storage server
+	// whose agent does not declare storage_images.
+	ErrStorageImageUnsupported = errors.New("storage.images_unsupported")
+	// ErrStorageImageInvalid is an image upload request that fails
+	// validation; the wrapped message is a fixed text naming the cause.
+	ErrStorageImageInvalid = errors.New("storage.image_invalid")
 )
 
 func storageUploadInvalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrStorageUploadInvalid, fmt.Sprintf(format, args...))
+}
+
+// storageImageInvalid is an ErrStorageImageInvalid with its fixed reason.
+func storageImageInvalid(reason string) error {
+	return fmt.Errorf("%w: %s", ErrStorageImageInvalid, reason)
 }
 
 // CreateStorageUploadRequest asks for a browser upload into a storage server.
@@ -114,6 +131,11 @@ type CreateStorageUploadRequest struct {
 	// Shared makes the package a shared package other packages can depend on.
 	Shared bool                `json:"shared"`
 	Files  []UploadFileRequest `json:"files"`
+	// Reference marks an image upload of a reference build (the gateway's
+	// own import, never a request): its settle records origin
+	// reference_build with the build's time and revision. Only an image
+	// keeps it.
+	Reference *StorageImageReference `json:"-"`
 }
 
 // UploadFileRequest is one file of an upload. ExpectedSHA256 is optional (64
@@ -176,21 +198,24 @@ func storageArchiveExt(format string) string {
 }
 
 // normalizeStorageUpload validates req and returns it in its stored form: a
-// binary's single file named <version><ext> by the server. Kind, names,
-// files, sizes and hashes follow the agent's own validation exactly.
+// binary's single file named <version><ext> by the server, an image's
+// image.tar. Kind, names, files, sizes and hashes follow the agent's own
+// validation exactly.
 func normalizeStorageUpload(req CreateStorageUploadRequest) (CreateStorageUploadRequest, error) {
 	out := CreateStorageUploadRequest{Kind: req.Kind, Category: req.Category, Name: req.Name, Version: req.Version, Variant: req.Variant, Platform: req.Platform, ArchiveFormat: req.ArchiveFormat, Shared: req.Shared}
-	if !routing.ValidStorageSegment(req.Name) {
-		return out, storageUploadInvalid("name must be a safe segment")
-	}
 	var err error
-	switch req.Kind {
-	case routing.StorageKindBinary:
+	switch {
+	case req.Kind == routing.StorageKindImage:
+		// An image name has rules of its own (normalizeImageUpload).
+		err = normalizeImageUpload(req, &out)
+	case !routing.ValidStorageSegment(req.Name):
+		err = storageUploadInvalid("name must be a safe segment")
+	case req.Kind == routing.StorageKindBinary:
 		err = normalizeBinaryUpload(req, &out)
-	case routing.StorageKindModel:
+	case req.Kind == routing.StorageKindModel:
 		err = normalizeModelUpload(req, &out)
 	default:
-		err = storageUploadInvalid("kind must be binary or model")
+		err = storageUploadInvalid("kind must be binary, model or image")
 	}
 	if err != nil {
 		return out, err
@@ -236,6 +261,54 @@ func normalizeBinaryUpload(req CreateStorageUploadRequest, out *CreateStorageUpl
 		return storageUploadInvalid("the version or variant is too long for the archive file name")
 	}
 	out.Files = []UploadFileRequest{f}
+	return nil
+}
+
+// storageImageArchiveRel is the rel_path of an image upload's one file, the
+// OCI archive (the agent's imageArchiveRel).
+const storageImageArchiveRel = "image.tar"
+
+// maxStorageImageArchiveBytes is the largest image archive the storage agent
+// reads (its ociimage.DefaultLimits.MaxTotalBytes).
+const maxStorageImageArchiveBytes = int64(64) << 30
+
+// Bounds of the agent-reported strings an image package's metadata keeps
+// (imageMetaOversize): a result beyond them is a mismatch, never truncated.
+const (
+	maxStorageImageLabels       = 64
+	maxStorageImageLabelKey     = 256
+	maxStorageImageLabelValue   = 4 << 10
+	maxStorageImageCreated      = 64
+	maxStorageImageVersionLabel = 128
+)
+
+// storageImagePlatforms are the platforms an image package may carry.
+var storageImagePlatforms = []string{"linux/amd64", "linux/arm64"}
+
+// normalizeImageUpload validates an image upload and sets out's single file,
+// the OCI archive named image.tar by the server: a valid image name, a
+// version that is a safe segment, no category, variant or platform (an image
+// carries its platforms), archive format oci and exactly one file. Each
+// refusal is ErrStorageImageInvalid with a fixed reason.
+func normalizeImageUpload(req CreateStorageUploadRequest, out *CreateStorageUploadRequest) error {
+	switch {
+	case !routing.ValidImageName(req.Name):
+		return storageImageInvalid("the image name must be 1 to 63 lower-case letters, digits, '.', '_' or '-', starting with a letter or digit")
+	case !routing.ValidStorageSegment(req.Version):
+		return storageImageInvalid("an image needs a version that is a safe segment")
+	case req.Category != "" || req.Variant != "" || req.Platform != "":
+		return storageImageInvalid("an image has no category, variant or platform")
+	case req.ArchiveFormat != routing.StorageArchiveOCI:
+		return storageImageInvalid("the archive format of an image must be oci")
+	case len(req.Files) != 1:
+		return storageImageInvalid("an image is exactly one OCI archive file")
+	case req.Files[0].Size > maxStorageImageArchiveBytes:
+		return storageImageInvalid("an image archive is at most 64 GiB")
+	}
+	f := req.Files[0]
+	f.RelPath = storageImageArchiveRel
+	out.Files = []UploadFileRequest{f}
+	out.Reference = req.Reference
 	return nil
 }
 
@@ -342,13 +415,17 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	if err != nil {
 		return StorageUploadDTO{}, err
 	}
+	if up.Kind == routing.StorageKindImage && !s.agentHas(srv.ID, AgentFeatureStorageImages) {
+		return StorageUploadDTO{}, ErrStorageImageUnsupported
+	}
 	if err := s.checkStorageVersions(srv.ID, routing.StoragePackage{Kind: up.Kind, Version: up.Version, Variant: up.Variant, Platform: up.Platform}); err != nil {
 		return StorageUploadDTO{}, err
 	}
 	st := s.storageStatus(ctx, srv)
 	dirKind := storageDirModels
 	hasDir := st.ModelsDir
-	if up.Kind == routing.StorageKindBinary {
+	if up.Kind == routing.StorageKindBinary || up.Kind == routing.StorageKindImage {
+		// An image's layout lives below the binaries directory.
 		dirKind, hasDir = storageDirBinaries, st.BinariesDir
 	}
 	if !st.Effective || !hasDir {
@@ -363,7 +440,13 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	for _, f := range up.Files {
 		total += f.Size
 	}
-	if err := s.checkStorageSpace(ctx, srv.ID, dirKind, total); err != nil {
+	need := total
+	if up.Kind == routing.StorageKindImage {
+		// The agent writes the image's layout in staging next to the
+		// archive, so it reserves the archive's size twice.
+		need = 2 * total
+	}
+	if err := s.checkStorageSpace(ctx, srv.ID, dirKind, need); err != nil {
 		return StorageUploadDTO{}, err
 	}
 	if _, err := s.storageListenerEndpoint(ctx, srv, st); err != nil {
@@ -388,6 +471,7 @@ func (s *Service) CreateStorageUpload(ctx context.Context, principal auth.Token,
 	snap := StorageJobSnapshot{
 		ID: pkg.ID, Kind: pkg.Kind, Category: pkg.Category, Name: pkg.Name, Version: pkg.Version,
 		Variant: pkg.Variant, Platform: pkg.Platform, ArchiveFormat: pkg.ArchiveFormat, Files: make([]StorageSnapshotFile, 0, len(up.Files)), Shared: pkg.Shared,
+		Reference: up.Reference,
 	}
 	for _, f := range up.Files {
 		pkg.Files = append(pkg.Files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size})
@@ -730,9 +814,12 @@ func judgeIngestRejection(job routing.StorageJob, out storageOutcome, mismatchCo
 // verified it): exactly the snapshot's files with their sizes, a
 // lowercase hex SHA-256 each, equal to the expected hash where the snapshot
 // has one (the operator's for an upload, the listing's LFS hash for an
-// import). A match makes the package ready with the reported files (a binary
-// also keeps the reported entries and unpacked size); a failure or a
-// cancellation fails it with the job's error code.
+// import). An image is checked against its reported image instead
+// (imageResultMismatch). A match makes the package ready with the reported
+// files (a binary also keeps the reported entries and unpacked size, an
+// image its metadata); a failure or a cancellation fails it with the job's
+// error code. A settled result may still be refused (ingestRefusal: an
+// image another version already holds), which removes it like a mismatch.
 //
 // A mismatch fails the job with mismatchCode, but the agent has already
 // installed the files and written its manifest, so the package must not stay
@@ -769,15 +856,23 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		}
 	}
 	var err error
+	retainImage := ""
 	if !rejected {
-		err = s.settleIngestPackageLocked(ctx, job, out)
-		if errors.Is(err, routing.ErrStoragePackageExists) {
+		retainImage, err = s.settleIngestPackageLocked(ctx, job, out)
+		var refusal *ingestRefusal
+		switch {
+		case errors.Is(err, routing.ErrStoragePackageExists):
 			// The reported platform made the key equal to another package's:
 			// the files are installed, so the ingest fails closed like any
 			// rejected result.
 			slog.Warn("storage ingest: the reported platform collides with another package", "job_id", job.ID)
 			rejectCode = StorageErrPlatformConflict
 			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: rejectCode, ErrorMessage: "the package's platform matches another package of the same name, version and variant"}
+			rejected, err = true, nil
+		case errors.As(err, &refusal):
+			slog.Warn("storage ingest: the result is refused", "job_id", job.ID, "code", refusal.code)
+			rejectCode = refusal.code
+			out = storageOutcome{State: routing.StorageJobFailed, ErrorCode: refusal.code, ErrorMessage: refusal.msg}
 			rejected, err = true, nil
 		}
 	}
@@ -792,6 +887,13 @@ func (s *Service) recordIngestOutcome(ctx context.Context, job routing.StorageJo
 		return err
 	}
 	s.transferDocumentChanged(job.SourceServerID)
+	if retainImage != "" && !rejected {
+		// The retention deletes take catalogMu themselves.
+		s.retainWorkloadImages(context.WithoutCancel(ctx), job.SourceServerID, retainImage)
+		// A new catalog version changes the image_names and the held
+		// images of every agent that receives workload images.
+		s.imageCatalogChanged(context.WithoutCancel(ctx))
+	}
 	return nil
 }
 
@@ -819,34 +921,37 @@ func (s *Service) lateIngestRacedLocked(ctx context.Context, job routing.Storage
 
 // settleIngestPackageLocked gives the package of a settling upload or import
 // its state. A job that is already terminal (a cancel won the race) and a
-// package that is gone or no longer ingesting are left alone. Call with
-// catalogMu held.
-func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) error {
+// package that is gone or no longer ingesting are left alone. retainImage
+// is the name of an image package it made ready: the caller runs the image
+// retention of that name (retainWorkloadImages) once catalogMu is released
+// and the job is finished. Call with catalogMu held.
+func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.StorageJob, out storageOutcome) (retainImage string, err error) {
 	pkg, ok, err := s.ingestPackageToSettleLocked(ctx, job)
 	if err != nil || !ok {
-		return err
+		return "", err
 	}
 	if out.State != routing.StorageJobDone {
-		code := out.ErrorCode
-		if code == "" {
-			code = storageErrJobFailed
-			if out.State == routing.StorageJobCancelled {
-				code = StorageErrJobCancelled
-			}
-		}
-		return s.failIngestPackage(ctx, pkg, code)
+		return "", s.failIngestPackage(ctx, pkg, unsettledIngestCode(out))
 	}
 	hfPaths := map[string]string{}
+	var reference *StorageImageReference
 	if snap, ok := parseStorageSnapshot(job); ok {
 		for _, f := range snap.HFFiles {
 			hfPaths[f.RelPath] = f.Path
 		}
+		reference = snap.Reference
 	}
 	files := make([]routing.StoragePackageFile, 0, len(out.Result.Files))
 	var size int64
 	for _, f := range out.Result.Files {
 		files = append(files, routing.StoragePackageFile{RelPath: f.RelPath, Size: f.Size, SHA256: f.SHA256, HFPath: hfPaths[f.RelPath]})
 		size += f.Size
+	}
+	if pkg.Kind == routing.StorageKindImage {
+		if err := s.settleImagePackageLocked(ctx, pkg, out.Result.Image, reference, files, size); err != nil {
+			return "", err
+		}
+		return pkg.Name, nil
 	}
 	entries, unpacked := "", int64(0)
 	descriptorJSON, platform := "", pkg.Platform
@@ -859,7 +964,7 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 			platform = descPlatform
 		}
 	}
-	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
+	return "", s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
 		Files:          files,
 		EntriesJSON:    entries,
 		DescriptorJSON: descriptorJSON,
@@ -867,6 +972,87 @@ func (s *Service) settleIngestPackageLocked(ctx context.Context, job routing.Sto
 		SizeBytes:      size,
 		UnpackedBytes:  unpacked,
 	})
+}
+
+// unsettledIngestCode is the error code of an ingest job that did not end
+// done: the outcome's own, else job-cancelled or job-failed by its state.
+func unsettledIngestCode(out storageOutcome) string {
+	if out.ErrorCode != "" {
+		return out.ErrorCode
+	}
+	if out.State == routing.StorageJobCancelled {
+		return StorageErrJobCancelled
+	}
+	return storageErrJobFailed
+}
+
+// ingestRefusal is a done ingest result settleIngestPackageLocked refuses
+// with code and a fixed message: the files are installed, so the ingest
+// fails closed like any rejected result (removeRejectedIngestLocked).
+type ingestRefusal struct {
+	code, msg string
+}
+
+func (r *ingestRefusal) Error() string { return r.code + ": " + r.msg }
+
+// storageImageVersionLabel is the config label an image package's
+// VersionLabel is taken from.
+const storageImageVersionLabel = "org.opencontainers.image.version"
+
+// settleImagePackageLocked makes an ingested image package ready with its
+// layout files and the image's metadata (origin upload, the version label of
+// its first platform; with ref, origin reference_build with the build's time
+// and git revision, and an index digest other than ref's is refused with
+// import.digest_mismatch). An image another ready image package of the same
+// name on the same server already holds (the same index digest) is refused
+// with image.duplicate, naming that package's version (a validated
+// segment). Call with catalogMu held.
+func (s *Service) settleImagePackageLocked(ctx context.Context, pkg routing.StoragePackage, img *AgentImageResultDTO, ref *StorageImageReference, files []routing.StoragePackageFile, size int64) error {
+	meta := storageImageMetaOf(img)
+	if ref != nil {
+		if ref.IndexDigest != "" && meta.IndexDigest != ref.IndexDigest {
+			return &ingestRefusal{code: ReferenceImportDigestMismatch, msg: "the image's index digest is not the one the build manifest names"}
+		}
+		builtAt := ref.BuiltAt.UTC()
+		meta.Origin, meta.BuiltAt, meta.GitRevision = routing.StorageImageOriginReferenceBuild, &builtAt, ref.GitRevision
+	}
+	pkgs, err := s.routes.StoragePackagesByServer(ctx, pkg.ServerID)
+	if err != nil {
+		return err
+	}
+	for _, p := range pkgs {
+		if p.ID == pkg.ID || p.Kind != routing.StorageKindImage || p.Name != pkg.Name || p.State != routing.StoragePackageReady {
+			continue
+		}
+		if m, ok := routing.ParseStorageImageMeta(p.ImageJSON); ok && m.IndexDigest == meta.IndexDigest {
+			return &ingestRefusal{code: StorageErrImageDuplicate, msg: "identical to version " + p.Version}
+		}
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	return s.routes.SetStoragePackageReady(ctx, pkg.ID, routing.StoragePackageContent{
+		Files: files, ImageJSON: string(raw), SizeBytes: size,
+	})
+}
+
+// storageImageMetaOf is the stored metadata of an uploaded image.
+func storageImageMetaOf(img *AgentImageResultDTO) routing.StorageImageMeta {
+	meta := routing.StorageImageMeta{
+		IndexDigest: img.IndexDigest, IndexSize: img.IndexSize, Origin: routing.StorageImageOriginUpload,
+		Platforms: make([]routing.StorageImagePlatform, 0, len(img.Platforms)),
+	}
+	for _, p := range img.Platforms {
+		meta.Platforms = append(meta.Platforms, routing.StorageImagePlatform{
+			Platform: p.Platform, ManifestDigest: p.ManifestDigest, ConfigDigest: p.ConfigDigest,
+			Bytes: p.Bytes, Layers: p.Layers, Labels: maps.Clone(p.Labels), Created: p.Created,
+		})
+	}
+	if len(img.Platforms) > 0 {
+		meta.VersionLabel = img.Platforms[0].Labels[storageImageVersionLabel]
+	}
+	return meta
 }
 
 // failIngestPackage fails an ingesting package with code and drops the
@@ -992,7 +1178,8 @@ func (s *Service) removeRejectedIngestLocked(ctx context.Context, job routing.St
 }
 
 // ingestResultMismatch compares a done upload's or import's reported files
-// with the job's snapshot; it returns "" when they match, else the reason.
+// with the job's snapshot (an image's with its reported image); it returns
+// "" when they match, else the reason.
 func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) string {
 	snap, ok := parseStorageSnapshot(job)
 	if !ok {
@@ -1000,6 +1187,11 @@ func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) s
 	}
 	if res == nil {
 		return "the agent reported no files"
+	}
+	if snap.Kind == routing.StorageKindImage {
+		// The agent installs the archive as a layout: its files are not the
+		// uploaded one.
+		return imageResultMismatch(res)
 	}
 	if len(res.Files) != len(snap.Files) {
 		return "the agent reported a different number of files"
@@ -1009,6 +1201,135 @@ func ingestResultMismatch(job routing.StorageJob, res *AgentTransferJobResult) s
 		want[f.RelPath] = f
 	}
 	return ingestFilesMismatch(res.Files, want)
+}
+
+// Files of an image package's OCI layout besides its blobs.
+const (
+	storageImageLayoutFile = "oci-layout"
+	storageImageIndexFile  = "index.json"
+	storageImageBlobsDir   = "blobs/sha256/"
+)
+
+// imageResultMismatch checks a done image upload's result ("" when it
+// holds): an image with platforms (linux/amd64 or linux/arm64, their
+// labels, creation time and version label within the metadata's bounds),
+// and its layout files -- oci-layout,
+// index.json and blobs/sha256/<hex> blobs whose SHA-256 is their hex --
+// with the index blob (of the reported size) and every platform's manifest
+// and config among the blobs. The layers are known only by their count, and
+// platforms may share a layer (a manifest may even list one twice), so the
+// remaining blobs are only bounded: at least one when a platform has
+// layers, at most as many as all platforms have.
+func imageResultMismatch(res *AgentTransferJobResult) string {
+	img := res.Image
+	switch {
+	case img == nil:
+		return "the agent reported no image"
+	case len(img.Platforms) == 0:
+		return "the agent reported an image without platforms"
+	}
+	blobs, msg := imageLayoutBlobs(res.Files)
+	if msg != "" {
+		return msg
+	}
+	if size, ok := blobs[img.IndexDigest]; !ok || size != img.IndexSize {
+		return "the image's index is not in the reported layout"
+	}
+	named := map[string]struct{}{img.IndexDigest: {}}
+	maxLayers, sumLayers := 0, 0
+	for _, p := range img.Platforms {
+		if msg := imagePlatformMismatch(p, blobs, named); msg != "" {
+			return msg
+		}
+		maxLayers, sumLayers = max(maxLayers, p.Layers), sumLayers+p.Layers
+	}
+	if layers := len(blobs) - len(named); layers > sumLayers || (maxLayers > 0 && layers == 0) {
+		return "the reported layout's blobs are not the image's layers"
+	}
+	return ""
+}
+
+// imagePlatformMismatch checks one reported platform ("" when it holds): a
+// supported platform within the metadata's bounds whose manifest and config
+// are among the blobs, which it adds to named.
+func imagePlatformMismatch(p AgentImagePlatformDTO, blobs map[string]int64, named map[string]struct{}) string {
+	if !slices.Contains(storageImagePlatforms, p.Platform) {
+		return "the agent reported an image platform other than linux/amd64 or linux/arm64"
+	}
+	if msg := imagePlatformOversize(p); msg != "" {
+		return msg
+	}
+	for _, d := range []string{p.ManifestDigest, p.ConfigDigest} {
+		if _, ok := blobs[d]; !ok {
+			return "a manifest or config of the image is not in the reported layout"
+		}
+		named[d] = struct{}{}
+	}
+	return ""
+}
+
+// imagePlatformOversize checks the strings of a reported platform the
+// metadata keeps against their bounds ("" when they fit): the labels
+// (count, key and value length), the creation time and the version label.
+func imagePlatformOversize(p AgentImagePlatformDTO) string {
+	if len(p.Labels) > maxStorageImageLabels {
+		return "the agent reported more image labels than the gateway keeps"
+	}
+	for k, v := range p.Labels {
+		if len(k) > maxStorageImageLabelKey || len(v) > maxStorageImageLabelValue {
+			return "the agent reported an image label longer than the gateway keeps"
+		}
+	}
+	if len(p.Created) > maxStorageImageCreated {
+		return "the agent reported an image creation time longer than the gateway keeps"
+	}
+	if len(p.Labels[storageImageVersionLabel]) > maxStorageImageVersionLabel {
+		return "the agent reported an image version label longer than the gateway keeps"
+	}
+	return ""
+}
+
+// imageLayoutBlobs checks the reported files of an image layout and returns
+// its blobs by digest (sha256:<hex>) with their sizes, or the mismatch.
+func imageLayoutBlobs(files []AgentFileSpecDTO) (map[string]int64, string) {
+	blobs := make(map[string]int64, len(files))
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if _, dup := seen[f.RelPath]; dup {
+			return nil, "the agent reported a file twice"
+		}
+		seen[f.RelPath] = struct{}{}
+		if !validStorageSHA256(f.SHA256) {
+			return nil, "the agent reported an invalid SHA-256"
+		}
+		if f.RelPath == storageImageLayoutFile || f.RelPath == storageImageIndexFile {
+			continue
+		}
+		hex, msg := layoutBlobHex(f)
+		if msg != "" {
+			return nil, msg
+		}
+		blobs["sha256:"+hex] = f.Size
+	}
+	for _, rel := range []string{storageImageLayoutFile, storageImageIndexFile} {
+		if _, ok := seen[rel]; !ok {
+			return nil, "the reported image layout has no oci-layout or index.json"
+		}
+	}
+	return blobs, ""
+}
+
+// layoutBlobHex returns the hex a reported blob file is named by, or the
+// mismatch when it lies outside blobs/sha256 or its SHA-256 is not its name.
+func layoutBlobHex(f AgentFileSpecDTO) (string, string) {
+	hex, ok := strings.CutPrefix(f.RelPath, storageImageBlobsDir)
+	if !ok || !validStorageSHA256(hex) {
+		return "", "the agent reported a file outside the image layout"
+	}
+	if f.SHA256 != hex {
+		return "", "the agent reported a blob whose SHA-256 is not its name"
+	}
+	return hex, ""
 }
 
 // ingestFilesMismatch compares the reported files with the wanted ones and

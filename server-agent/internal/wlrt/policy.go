@@ -19,6 +19,15 @@ const DefaultPidsLimit int64 = 512
 const (
 	ReasonImageDigestRequired = "image_digest_required"
 	ReasonImageNotAllowed     = "image_not_allowed"
+	// ReasonImageNotDelivered: a storage-delivered image
+	// (op-images.invalid/...) the image store does not hold in Docker. It
+	// is never pulled; the entry backs off until a copy delivers it.
+	ReasonImageNotDelivered = "image_not_delivered"
+	// ReasonImageRefInvalid: an image on the reserved host that is not a
+	// canonical storage-delivered reference (op-images.invalid/<name>@
+	// sha256:<hex>): another spelling of the host (case, a port), or a
+	// malformed name or digest. It never runs and is never pulled.
+	ReasonImageRefInvalid = "image_ref_invalid"
 )
 
 // ContainerSpec is one container of the gateway's workload document
@@ -62,7 +71,17 @@ type ContainerSpec struct {
 	// container; also when unset) or IsolationVM (a VM of the vm backend).
 	// The gateway hashes it into SpecHash.
 	Isolation string `json:"isolation,omitempty"`
+	// Apply is when a new spec hash takes effect: "" at once (a container
+	// up or coming up under the old spec restarts), ApplyWhenIdle only in
+	// the container's first quiet moment (no call, pin or waiter). Not part
+	// of SpecHash.
+	Apply string `json:"apply,omitempty"`
 }
+
+// ApplyWhenIdle is the Apply value that holds a new spec back until the
+// container is quiet: meanwhile it keeps running the old one and its status
+// reports switch_pending.
+const ApplyWhenIdle = "when_idle"
 
 // isolation is the spec's isolation kind; unset is IsolationContainer.
 func (s ContainerSpec) isolation() string {

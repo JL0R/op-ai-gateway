@@ -258,9 +258,13 @@ func TestNewNeedsPullerOrSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, ok := b.src.(*ociSource)
-	if !ok || src.puller != p || src.cache != b.cache || b.cache.puller != p {
-		t.Fatalf("source = %#v, want the OCI source on the Puller and the backend's cache", b.src)
+	disk, ok := b.src.(*diskSource)
+	if !ok {
+		t.Fatalf("source = %#v, want the disk source around the OCI source", b.src)
+	}
+	src := disk.oci
+	if src.puller != p || src.cache != b.cache || b.cache.puller != p {
+		t.Fatalf("source = %#v, want the OCI source on the Puller and the backend's cache", src)
 	}
 }
 

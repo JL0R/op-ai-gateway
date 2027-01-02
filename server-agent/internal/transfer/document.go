@@ -44,6 +44,11 @@ const (
 	// PhaseScripting: a binary package's install script runs at its final
 	// path (after installing, before done).
 	PhaseScripting = "scripting"
+	// PhaseImporting and PhasePreparing are the phases of an image copy after
+	// its bytes arrived: the image is loaded into the local Docker store
+	// (importing) and its layers are made ready to run (preparing).
+	PhaseImporting = "importing"
+	PhasePreparing = "preparing"
 	PhaseDone      = "done"
 	PhaseFailed    = "failed"
 	PhaseCancelled = "cancelled"
@@ -340,6 +345,20 @@ type CopyJob struct {
 	// only because a dependant needs it: the target removes such a package
 	// again once its last dependant is deleted.
 	AsDependency bool `json:"as_dependency,omitempty"`
+	// Image is the platform of an image package this copy delivers; set
+	// exactly for Package.Kind "image". The copy fetches only that
+	// platform's manifest, config and layer blobs.
+	Image *ImageCopy `json:"image,omitempty"`
+}
+
+// ImageCopy names the one platform variant of an image package a copy
+// delivers. Bytes is the platform's manifest, config and layer bytes.
+type ImageCopy struct {
+	IndexDigest    string `json:"index_digest"`
+	Platform       string `json:"platform"` // "linux/amd64" | "linux/arm64"
+	ManifestDigest string `json:"manifest_digest"`
+	ConfigDigest   string `json:"config_digest"`
+	Bytes          int64  `json:"bytes"`
 }
 
 // DependencyRef names a shared package by its key and its package digest
@@ -719,6 +738,29 @@ type JobResult struct {
 	// Packages are the packages an extract job changed or created, with
 	// their files as they are now.
 	Packages []PackageResult `json:"packages,omitempty"`
+	// Image describes an installed image package (kind image): its
+	// canonical index and its platforms. Files then lists the OCI layout.
+	Image *ImageResult `json:"image,omitempty"`
+}
+
+// ImageResult is what a storage server read from an image package's OCI
+// archive: the digest and size of the canonical image index it wrote, and
+// each accepted platform, sorted by platform.
+type ImageResult struct {
+	IndexDigest string          `json:"index_digest"`
+	IndexSize   int64           `json:"index_size"`
+	Platforms   []ImagePlatform `json:"platforms"`
+}
+
+// ImagePlatform is one platform of an image package.
+type ImagePlatform struct {
+	Platform       string            `json:"platform"` // "linux/amd64"
+	ManifestDigest string            `json:"manifest_digest"`
+	ConfigDigest   string            `json:"config_digest"`
+	Bytes          int64             `json:"bytes"`
+	Layers         int               `json:"layers"`
+	Labels         map[string]string `json:"labels,omitempty"`
+	Created        string            `json:"created,omitempty"`
 }
 
 // PackageResult is one package of an extract job's result: its files and,

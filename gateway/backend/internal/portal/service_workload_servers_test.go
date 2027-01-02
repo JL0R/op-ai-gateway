@@ -558,3 +558,122 @@ func TestWorkloadInstancesRunning(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveContainerInstances(t *testing.T) {
+	inst := func(states ...string) *WorkloadContainerStatus {
+		st := &WorkloadContainerStatus{State: "running"}
+		for _, s := range states {
+			st.Instances = append(st.Instances, WorkloadInstanceStatus{State: s})
+		}
+		return st
+	}
+	for _, tc := range []struct {
+		name string
+		st   *WorkloadContainerStatus
+		want int
+	}{
+		{"nil", nil, 0},
+		{"instanced mixed states", inst("running", "starting", "pulling", "stopped", "crashed"), 3},
+		{"non-instanced running", &WorkloadContainerStatus{State: "running"}, 1},
+		{"non-instanced stopped", &WorkloadContainerStatus{State: "stopped"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := liveContainerInstances(tc.st); got != tc.want {
+				t.Fatalf("liveContainerInstances = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseWorkloadCapsImages: the image status keeps the valid entries and
+// verdicts; an invalid reference, an unknown state, a repeated image and a
+// bad verdict name are each dropped alone, and the running image of a
+// container is read.
+func TestParseWorkloadCapsImages(t *testing.T) {
+	ref := func(c string) string { return routing.ImageReference("agent-codex", "sha256:"+strings.Repeat(c, 64)) }
+	raw := `{"docker":{"allowed":true,"available":true},
+		"containers":[{"id":"ctr_1","state":"running","running_image":"` + ref("a") + `"}],
+		"images":{"store":"containerd","entries":[
+			{"image":"` + ref("a") + `","state":"present"},
+			{"image":"` + ref("b") + `","state":"failed","code":"image.import_mismatch"},
+			{"image":"registry.example.test/app@sha256:` + strings.Repeat("c", 64) + `","state":"present"},
+			{"image":"op-images.invalid/Bad@sha256:` + strings.Repeat("c", 64) + `","state":"present"},
+			{"image":"` + ref("d") + `","state":"flying"},
+			{"image":"` + ref("a") + `","state":"missing"},
+			{"image":"` + ref("e") + `","state":"importing","code":"/etc/passwd"},
+			"junk",
+			{"image":"` + ref("f") + `","state":"preparing"}],
+		"verdicts":[{"name":"agent-codex","allowed":true},{"name":"Bad Name","allowed":true},{"name":"other","allowed":false},{"name":"agent-codex","allowed":false},7]}}`
+	caps, ok := ParseWorkloadCaps(json.RawMessage(raw))
+	if !ok || caps.Images == nil {
+		t.Fatalf("caps = %+v ok=%v", caps, ok)
+	}
+	want := []WorkloadImageEntry{
+		{Image: ref("a"), State: "present"},
+		{Image: ref("b"), State: "failed", Code: "image.import_mismatch"},
+		{Image: ref("e"), State: "importing"},
+		{Image: ref("f"), State: "preparing"},
+	}
+	if !reflect.DeepEqual(caps.Images.Entries, want) {
+		t.Fatalf("entries = %+v", caps.Images.Entries)
+	}
+	if !reflect.DeepEqual(caps.Images.Verdicts, map[string]bool{"agent-codex": true, "other": false}) {
+		t.Fatalf("verdicts = %+v", caps.Images.Verdicts)
+	}
+	if caps.Images.Store != "containerd" {
+		t.Fatalf("store = %q", caps.Images.Store)
+	}
+	if len(caps.Containers) != 1 || caps.Containers[0].RunningImage != ref("a") {
+		t.Fatalf("containers = %+v", caps.Containers)
+	}
+	cp := cloneWorkloadCaps(caps)
+	if !reflect.DeepEqual(cp.Images, caps.Images) || cp.Images == caps.Images {
+		t.Fatalf("clone = %+v", cp.Images)
+	}
+	cp.Images.Verdicts["other"] = true
+	cp.Images.Entries[0].State = "missing"
+	if caps.Images.Verdicts["other"] || caps.Images.Entries[0].State != "present" {
+		t.Fatal("the clone shares the image status")
+	}
+
+	// An unknown store reads as none; a wrong-typed block loses only itself;
+	// no block is nil.
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"images":{"store":"zfs","entries":[],"verdicts":[]}}`)); !ok || caps.Images == nil || caps.Images.Store != "" {
+		t.Fatalf("unknown store: %+v ok=%v", caps, ok)
+	}
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true},"images":"nope","containers":[{"id":"c1","state":"running"}]}`)); !ok || caps.Images != nil || len(caps.Containers) != 1 {
+		t.Fatalf("wrong-typed images: %+v ok=%v", caps, ok)
+	}
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"docker":{"allowed":true}}`)); !ok || caps.Images != nil {
+		t.Fatalf("no images: %+v ok=%v", caps, ok)
+	}
+	// A wrong-typed field of the block loses only itself.
+	entry := `{"image":"` + ref("a") + `","state":"present"}`
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"images":{"store":5,"verdicts":{},"entries":[` + entry + `]}}`)); !ok || caps.Images == nil ||
+		len(caps.Images.Entries) != 1 || len(caps.Images.Verdicts) != 0 || caps.Images.Store != "" {
+		t.Fatalf("wrong-typed store and verdicts: %+v ok=%v", caps.Images, ok)
+	}
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"images":{"store":"classic","entries":"nope","verdicts":[{"name":"agent-codex","allowed":true}]}}`)); !ok || caps.Images == nil ||
+		len(caps.Images.Entries) != 0 || !caps.Images.Verdicts["agent-codex"] || caps.Images.Store != "classic" {
+		t.Fatalf("wrong-typed entries: %+v ok=%v", caps.Images, ok)
+	}
+	// An overlong or non-printable running image loses only itself.
+	long := strings.Repeat("x", 300)
+	if caps, ok := ParseWorkloadCaps(json.RawMessage(`{"containers":[{"id":"c1","state":"running","running_image":"` + long + `"}]}`)); !ok || len(caps.Containers) != 1 || caps.Containers[0].RunningImage != "" {
+		t.Fatalf("overlong running image: %+v ok=%v", caps, ok)
+	}
+
+	// At most 256 entries are kept.
+	var many strings.Builder
+	many.WriteString(`{"images":{"entries":[`)
+	for i := range 300 {
+		if i > 0 {
+			many.WriteString(",")
+		}
+		many.WriteString(`{"image":"` + routing.ImageReference("img-"+strconv.Itoa(i), "sha256:"+strings.Repeat("a", 64)) + `","state":"present"}`)
+	}
+	many.WriteString(`],"verdicts":[]}}`)
+	if capped, ok := ParseWorkloadCaps(json.RawMessage(many.String())); !ok || capped.Images == nil || len(capped.Images.Entries) != 256 {
+		t.Fatalf("cap: ok=%v %+v", ok, capped)
+	}
+}

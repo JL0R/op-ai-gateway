@@ -222,6 +222,35 @@ type WorkloadCaps struct {
 	// RequireVM is the local policy "containers only run in VMs"
 	// (workload_require_vm).
 	RequireVM bool `json:"require_vm,omitempty"`
+	// Images is the status of the storage-delivered workload images held on
+	// this host. Absent without the image feature.
+	Images *WorkloadImages `json:"images,omitempty"`
+}
+
+// WorkloadImages is the image status of a workload host: one entry per held
+// image reference, the allowlist verdict per image name, and the Docker image
+// store in use.
+type WorkloadImages struct {
+	Entries  []WorkloadImageEntry   `json:"entries"`
+	Verdicts []WorkloadImageVerdict `json:"verdicts"`
+	// Store is "classic" or "containerd"; "" when there is no Docker.
+	Store string `json:"store,omitempty"`
+}
+
+// WorkloadImageEntry is one held image reference. State is present,
+// importing, preparing, missing or failed; Code is a stable failure code,
+// never daemon text.
+type WorkloadImageEntry struct {
+	Image string `json:"image"`
+	State string `json:"state"`
+	Code  string `json:"code,omitempty"`
+}
+
+// WorkloadImageVerdict is whether the agent-local allowlist
+// (workload_docker_allowed_images) admits an image name.
+type WorkloadImageVerdict struct {
+	Name    string `json:"name"`
+	Allowed bool   `json:"allowed"`
 }
 
 // WorkloadContainerStatus is one workload container as the agent runs it.
@@ -255,6 +284,12 @@ type WorkloadContainerStatus struct {
 	// agent definition, in
 	// key order. Absent for every other container.
 	Instances []WorkloadInstanceStatus `json:"instances,omitempty"`
+	// RunningImage is the image reference the container currently runs (set
+	// whenever it holds a container, whether or not the reference equals
+	// the applied document's); SwitchPending marks a switch to the
+	// document's image waiting for an idle moment.
+	RunningImage  string `json:"running_image,omitempty"`
+	SwitchPending bool   `json:"switch_pending,omitempty"`
 }
 
 // WorkloadInstanceStatus is one per-user instance: its key (the hex the
@@ -309,6 +344,9 @@ type InstallCaps struct {
 	// distro (last_status) and the root's total and free bytes from the last
 	// ok statfs (kept while it is stopped, absent before the first).
 	Targets []InstallTarget `json:"targets,omitempty"`
+	// ImagesDir is whether an install images directory is configured, so
+	// the agent can receive workload images.
+	ImagesDir bool `json:"images_dir,omitempty"`
 }
 
 // InstallTarget is one copy target of an agent (InstallCaps.Targets).
@@ -495,6 +533,8 @@ const (
 	DiskKindInstallBinaries = "install_binaries"
 	DiskKindInstallModels   = "install_models"
 	DiskKindStorageMirror   = "storage_mirror"
+	DiskKindWorkloadImages  = "workload_images"
+	DiskKindDockerRoot      = "docker_root"
 )
 
 // Disk is one volume holding at least one configured directory. Dirs lists

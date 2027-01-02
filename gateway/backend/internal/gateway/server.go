@@ -328,11 +328,21 @@ type ServerDeps struct {
 	// document: portal.Service.SetWorkloadContainerDocumentChangedHook, called
 	// once by cmd/gateway with the Server's PushWorkloadDocument.
 	SetWorkloadDocumentChangedHook func(func(serverID string))
+	// SetStorageJobProgressLookup is portal.Service.SetStorageJobProgressLookup,
+	// handed forward by cmd/gateway: New calls it with the Server's storage
+	// progress registry, so the portal reads the live phase and bytes of a
+	// running copy (the Workload images matrix). nil for a Server built
+	// without cmd/gateway.
+	SetStorageJobProgressLookup func(func(jobID string) (portal.StorageJobProgressDTO, bool))
 	// SetAgentInstancesDroppedHook is the same conduit for a definition write
 	// that drops an agent container's live instances:
 	// portal.Service.SetAgentInstancesDroppedHook, called once by cmd/gateway
 	// with the Server's EndAgentSessionsInstanceLost.
 	SetAgentInstancesDroppedHook func(func(containerID string, deleted bool))
+	// SetAgentIdleSwitchGate is the same conduit for the idle gate of an
+	// agent definition's image switch: portal.Service.SetAgentIdleSwitchGate,
+	// called once by cmd/gateway with the Server's AgentSwitchWhenIdle.
+	SetAgentIdleSwitchGate func(func(containerID string, apply func() error) (bool, error))
 	// SetWorkloadInstanceGoneHook is the same conduit for a workload
 	// server's report that a container stopped running there:
 	// portal.Service.SetWorkloadInstanceGoneHook, called once by cmd/gateway
@@ -1055,6 +1065,9 @@ type Server struct {
 	// first use (storageListenerClient), or set beforehand by a test.
 	storageListenerOnce sync.Once
 	storageListener     *storageListenerClient
+	// refImages is the reference image manifest poller and its one running
+	// import (workload_image_import.go); usable at its zero value.
+	refImages referenceImagePoller
 
 	// The brokers (git_broker.go, http_broker.go). brokerMaxBytes caps one
 	// request body and one response body (0 = defaultBrokerMaxBytes);
@@ -1601,6 +1614,9 @@ func New(deps ServerDeps) *Server {
 		}, defaultClusterTimings())
 	}
 	s.routes()
+	if deps.SetStorageJobProgressLookup != nil {
+		deps.SetStorageJobProgressLookup(s.storageProgress.Get)
+	}
 	if deps.Portal != nil {
 		s.mcpDirectory = deps.Portal
 		s.mcpSealer = deps.Portal
@@ -2179,6 +2195,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/portal/workload-servers", s.handlePortalWorkloadServers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers, s.handlePortalWorkloadContainers)
 	s.mux.HandleFunc(pathPortalWorkloadContainers+"/", s.handlePortalWorkloadContainerItem)
+	s.mux.HandleFunc(pathPortalWorkloadImages, s.handlePortalWorkloadImages)
+	s.mux.HandleFunc(pathPortalWorkloadImages+"/", s.handlePortalWorkloadImageItem)
+	s.mux.HandleFunc(pathPortalWorkloadImageChoices, s.handlePortalWorkloadImageChoices)
+	s.mux.HandleFunc(pathPortalWorkloadImageImports, s.handlePortalWorkloadImageImports)
+	s.mux.HandleFunc(pathPortalWorkloadImageProblems, s.handlePortalWorkloadImageProblems)
+	s.mux.HandleFunc(pathPortalWorkloadImageProblems+"/", s.handlePortalWorkloadImageProblemAction)
 	s.mux.HandleFunc("/api/portal/storage-servers/", s.handlePortalStorageServerItem)
 	s.mux.HandleFunc("/api/portal/mirror/", s.handlePortalMirror)
 	s.mux.HandleFunc("/api/portal/storage-jobs/", s.handlePortalStorageJobItem)

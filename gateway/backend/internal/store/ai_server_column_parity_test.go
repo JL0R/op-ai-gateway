@@ -14,10 +14,10 @@ import (
 
 // aiServerParityRows is how many ai_servers rows the column-parity fixture
 // seeds, and it is a computed minimum, not a round number: the select list
-// carries NINE bool columns, and two same-typed columns are only
+// carries TWELVE bool columns, and two same-typed columns are only
 // distinguishable by value if they differ in at least one seeded row, so each
 // bool column needs its own DISTINCT pattern across the rows. With r rows
-// there are 2^r patterns, so r must satisfy 2^r - 1 >= 9 (all-false is not a usable pattern) — four rows.
+// there are 2^r patterns, so r must satisfy 2^r - 1 >= 12 (all-false is not a usable pattern) — four rows.
 //
 // One row cannot work at all (every bool would have to hold the same value as
 // its neighbours), and two rows cover only 4 of the 6 columns' worth of
@@ -30,20 +30,20 @@ const aiServerParityRows = 4
 // aiServerParityBools is the bit-pattern table, one row per bool column in
 // SELECT-LIST order (netbird_enabled, netbird_connected, netbird_peer_managed,
 // netbird_allow_ping, netbird_ping_exclude, managed_runtime_only, lan_bind_only,
-// rpc_member_enabled, gpu_vendor_note, user_agents_allowed, files_allowed) and one
-// column per seeded server.
+// rpc_member_enabled, gpu_vendor_note, user_agents_allowed, files_allowed,
+// storage_workload_images) and one column per seeded server.
 //
 // Two properties are load-bearing and both are asserted by
 // TestAIServerParityFixtureDistinguishesEverySameTypedPair below, so this
 // table cannot silently degrade:
 //
 //   - every PAIR of rows differs in at least one column, so a swap of any two
-//     of the eleven bool columns changes an observable value in at least one
+//     of the twelve bool columns changes an observable value in at least one
 //     seeded server;
 //   - every row is true in at least one column, so a column dropped from a
 //     reader's select list (coming back as the false zero value) still shows
 //     up as a mismatch somewhere.
-var aiServerParityBools = [11][aiServerParityRows]bool{
+var aiServerParityBools = [12][aiServerParityRows]bool{
 	{true, true, false, false},  // netbird_enabled
 	{true, false, true, false},  // netbird_connected
 	{true, false, false, false}, // netbird_peer_managed
@@ -55,6 +55,7 @@ var aiServerParityBools = [11][aiServerParityRows]bool{
 	{false, true, false, true},  // gpu_vendor_note
 	{true, false, false, true},  // user_agents_allowed
 	{false, false, true, true},  // files_allowed
+	{true, true, false, true},   // storage_workload_images
 }
 
 // aiServerParityOverrides is the same table for the three 3-state override
@@ -98,7 +99,7 @@ var aiServerParityBoolNames = []string{
 	"netbird_enabled", "netbird_connected", "netbird_peer_managed",
 	"netbird_allow_ping", "netbird_ping_exclude", "managed_runtime_only",
 	"lan_bind_only", "rpc_member_enabled", "gpu_vendor_note", "user_agents_allowed",
-	"files_allowed",
+	"files_allowed", "storage_workload_images",
 }
 
 // TestConformanceAIServerReadersAgreeOnEveryColumn closes a PRE-EXISTING
@@ -132,7 +133,7 @@ var aiServerParityBoolNames = []string{
 //
 // So: the fields that CAN hold a distinct value per row (strings, ints,
 // floats, times) do, and each is varied per row as well, so a reader that
-// returns the wrong ROW is caught too. The eleven bools and three override
+// returns the wrong ROW is caught too. The twelve bools and three override
 // strings carry the bit-pattern tables above, sized so that every pair of
 // same-typed columns differs in at least one of the seeded servers.
 // Together that makes a swapped pair in any one reader's list observable
@@ -189,8 +190,9 @@ func TestConformanceAIServerReadersAgreeOnEveryColumn(t *testing.T) {
 				RPCAllowedHeadGroups: `["ugrp_head_` + idx + `"]`,
 				GPULegacyVendor:      aiServerParityLegacyVendors[i], GPUVendorNote: aiServerParityBools[8][i],
 				UserAgentsAllowed: aiServerParityBools[9][i], FilesAllowed: aiServerParityBools[10][i],
-				WorkloadIsolation: aiServerParityWorkloadIsolations[i],
-				LANSource:         aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
+				StorageWorkloadImages: aiServerParityBools[11][i],
+				WorkloadIsolation:     aiServerParityWorkloadIsolations[i],
+				LANSource:             aiServerParityLANSources[i], LANInterfaceID: "lan-if-" + idx,
 				LANInterfaces:      `[{"id":"lan-if-` + idx + `","name":"eth` + idx + `","ipv4":["192.0.2.` + strconv.Itoa(30+i) + `"]}]`,
 				Roles:              []string{routing.ServerRoleAI, routing.ServerRoleStorage},
 				WorkloadRouterPort: 8790 + i, WorkloadRouterToken: "enc:router-token-" + idx,

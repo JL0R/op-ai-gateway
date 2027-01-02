@@ -16,9 +16,16 @@ import (
 const (
 	KindBinary = "binary"
 	KindModel  = "model"
+	// KindImage is a workload image: an OCI image layout below the binaries
+	// root, uploaded as one OCI archive (FormatOCI).
+	KindImage = "image"
 
 	FormatZip   = "zip"
 	FormatTarGz = "tar.gz"
+	// FormatOCI is the tar of an OCI image layout (docker buildx
+	// --output type=oci, docker save of Docker 25+). It is no binary archive
+	// format: ArchiveExt has no suffix for it.
+	FormatOCI = "oci"
 )
 
 // Package platforms of an op-package.json descriptor.

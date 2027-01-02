@@ -266,24 +266,38 @@ func (s *Service) CancelStorageJob(ctx context.Context, principal auth.Token, jo
 		// disk.
 		return ErrStoragePackageBusy
 	}
+	return s.endStorageJob(ctx, job, routing.StorageJobCancelled, "", "")
+}
+
+// endStorageJob ends the queued or running job before its agent does: as
+// cancelled (CancelStorageJob, or a stalled image copy about to be retried)
+// or as failed with code and msg (a stalled retry). A cancelled package gets
+// its post-cancel state; either way the job's servers release their queued
+// jobs and their documents are republished, so the agent drops the job. A
+// job that ended meanwhile is ErrStorageJobFinished.
+func (s *Service) endStorageJob(ctx context.Context, job routing.StorageJob, state, code, msg string) error {
 	// A running copy may still finish on its agent: retention keeps its
 	// package as installed until an inventory settles it.
 	s.noteCopyGivenUp(job)
 	s.storage.catalogMu.Lock()
-	if err := s.routes.FinishStorageJob(ctx, job.ID, routing.StorageJobCancelled, s.clock().UTC(), "", "", ""); err != nil {
+	if err := s.routes.FinishStorageJob(ctx, job.ID, state, s.clock().UTC(), code, msg, ""); err != nil {
 		s.storage.catalogMu.Unlock()
 		return err
 	}
 	s.forgetUploadChunk(job.ID)
-	pkgErr := s.settleCancelledPackage(ctx, job)
+	var pkgErr error
+	if state == routing.StorageJobCancelled {
+		pkgErr = s.settleCancelledPackage(ctx, job)
+	}
 	s.storage.catalogMu.Unlock()
-	// A cancelled import or copy frees a slot for a queued one.
+	// An ended import or copy frees a slot for a queued one.
 	for _, id := range jobServerIDs(job) {
 		if err := s.releaseQueuedStorageJobs(context.WithoutCancel(ctx), id); err != nil {
 			slog.Warn("storage cancel: releasing queued jobs failed", "server_id", id, "err", err)
 		}
 		s.transferDocumentChanged(id)
 	}
+	s.imageCopyEnded(job)
 	return pkgErr
 }
 

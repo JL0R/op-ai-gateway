@@ -22,6 +22,7 @@ import {
   FolderOpen,
   HardDrive,
   KeyRound,
+  Layers,
   Vault as VaultIcon,
   LayoutDashboard,
   MessageSquare,
@@ -53,6 +54,7 @@ import { ModelGroupSection } from './ModelGroupSection';
 import { ServerList } from './ServerList';
 import { MirrorView } from './MirrorView';
 import { WorkloadContainersView } from './WorkloadContainersView';
+import { WorkloadImagesView } from './WorkloadImagesView';
 import { WorkloadContainerLogs } from './WorkloadContainerLogs';
 import { McpConnectionsView } from './McpConnectionsView';
 import { McpServersView } from './McpServersView';
@@ -151,6 +153,8 @@ export type ViewRenderCtx = ViewGateCtx & {
   fileProjectInviteToken: string | null;
   onFileProjectInviteHandled: () => void;
   onNavigate: (view: View) => void;
+  // The workload image problems changed (an action in the panel): re-read the nav badge.
+  onWorkloadImageProblemsChanged: () => void;
 };
 
 export type ViewEntry = {
@@ -383,6 +387,22 @@ export const viewRegistry: Record<View, ViewEntry> = {
         renderLogs={(container, onClose) => (
           <WorkloadContainerLogs t={ctx.t} api={ctx.api} container={container} onClose={onClose} />
         )}
+      />
+    ),
+  },
+  // Container images held on storage servers and deployed to workload servers
+  // by a pinned reference: needs both modules.
+  workloadImages: {
+    id: 'workloadImages',
+    labelKey: 'workloadImages',
+    href: '/workload-images',
+    icon: Layers,
+    gate: (ctx) => ctx.workloadEnabled && ctx.storageEnabled,
+    render: (ctx) => (
+      <WorkloadImagesView
+        t={ctx.t}
+        api={ctx.api}
+        onProblemsChanged={ctx.onWorkloadImageProblemsChanged}
       />
     ),
   },

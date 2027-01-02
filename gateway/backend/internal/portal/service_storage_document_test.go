@@ -1258,3 +1258,44 @@ func TestAgentDocumentCarriesVariantAndPlatform(t *testing.T) {
 		t.Fatalf("round trip = %+v", back)
 	}
 }
+
+// TestValidTransferPhaseImage: an image copy reports importing (the Docker
+// load) and preparing (the VM rootfs) after its bytes arrived; both are past
+// the pull.
+func TestValidTransferPhaseImage(t *testing.T) {
+	for _, p := range []string{"importing", "preparing"} {
+		if !ValidTransferPhase(p) {
+			t.Fatalf("%s is refused", p)
+		}
+		if !copyPastPull(p) {
+			t.Fatalf("%s is not past the pull", p)
+		}
+	}
+	if copyPastPull("transferring") || copyPastPull("verifying") {
+		t.Fatal("a pulling phase counts as past the pull")
+	}
+}
+
+// TestAgentCopyJobImageWireShape: the image of a copy entry carries the
+// agent's keys (transfer.ImageCopy) and is absent for every other copy.
+func TestAgentCopyJobImageWireShape(t *testing.T) {
+	raw, err := json.Marshal(AgentImageCopyDTO{IndexDigest: "sha256:i", Platform: "linux/amd64", ManifestDigest: "sha256:m", ConfigDigest: "sha256:c", Bytes: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"index_digest":"sha256:i","platform":"linux/amd64","manifest_digest":"sha256:m","config_digest":"sha256:c","bytes":42}`; string(raw) != want {
+		t.Fatalf("image = %s", raw)
+	}
+	plain, _ := json.Marshal(AgentCopyJobDTO{})
+	if strings.Contains(string(plain), `"image"`) {
+		t.Fatalf("a copy without an image carries the key: %s", plain)
+	}
+	caps, _ := json.Marshal(InstallCaps{ImagesDir: true})
+	if !strings.Contains(string(caps), `"images_dir":true`) {
+		t.Fatalf("install caps = %s", caps)
+	}
+	var back InstallCaps
+	if err := json.Unmarshal([]byte(`{"binaries_dir":true,"images_dir":true}`), &back); err != nil || !back.ImagesDir {
+		t.Fatalf("decoded install caps = %+v %v", back, err)
+	}
+}
