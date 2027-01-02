@@ -5,6 +5,7 @@ package portal
 
 import (
 	"encoding/json"
+	"errors"
 	"op-ai-gateway/internal/auth"
 	"op-ai-gateway/internal/routing"
 	"testing"
@@ -81,6 +82,37 @@ func TestMarkAgentResumeSetsDivider(t *testing.T) {
 	}
 	if len(got) != len(orig)+1 {
 		t.Fatalf("fields = %d, want %d", len(got), len(orig)+1)
+	}
+}
+
+// TestMarkAgentResumeModes: none is written like state and transcript; any
+// other mode (load_failed, empty, unknown) is refused and leaves the divider.
+func TestMarkAgentResumeModes(t *testing.T) {
+	e := newAreaEnv(t)
+	dividerChat(t, e)
+	owner := auth.Token{UserID: "usr_a"}
+	sid := "ags_00000000000000000000000000000002"
+	for _, mode := range []string{routing.AgentResumeLoadFailed, "", "memory"} {
+		before := chatMessages(t, e, "chat_a")
+		if err := e.svc.MarkAgentResume(e.ctx, owner, "chat_a", sid, mode); !errors.Is(err, ErrAgentResumeModeInvalid) {
+			t.Fatalf("mode %q: err = %v, want ErrAgentResumeModeInvalid", mode, err)
+		}
+		after := chatMessages(t, e, "chat_a")
+		for i := range before {
+			if string(after[i]) != string(before[i]) {
+				t.Fatalf("mode %q changed message %d: %s", mode, i, after[i])
+			}
+		}
+	}
+	if err := e.svc.MarkAgentResume(e.ctx, owner, "chat_a", sid, routing.AgentResumeNone); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(chatMessages(t, e, "chat_a")[1], &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got["agent_resume"]) != `"none"` {
+		t.Fatalf("agent_resume = %s, want none", got["agent_resume"])
 	}
 }
 

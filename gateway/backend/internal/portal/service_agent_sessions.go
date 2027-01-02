@@ -378,8 +378,9 @@ const (
 
 // agentRepoEnv places the session's repository in the shared area: one clone under
 // /workspace<owner all root>/repos/<name> (owner all root: /project/<name> for a
-// project chat, /me otherwise) and one worktree and branch per worktree key (the session id of a fresh session, inherited by a resumed one). It answers nil
-// (the old clone path) unless the session has a repository and the owner all root is
+// project chat, /me otherwise) and one worktree and branch per worktree key (the
+// session id of a fresh session, inherited by a resumed one). It answers nil (the
+// old clone path) unless the session has a repository and the owner all root is
 // among the areas and writable for the session. A project chat is recognized by its
 // /project/<name>/chat root.
 func agentRepoEnv(worktreeKey, repoURL string, areas []InstanceAreaDTO) map[string]string {

@@ -6,8 +6,10 @@ package portal
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"op-ai-gateway/internal/acphub"
 	"op-ai-gateway/internal/auth"
+	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/store"
 	"strings"
 	"unicode/utf8"
@@ -83,12 +85,22 @@ func (s *Service) BindAgentChat(ctx context.Context, owner auth.Token, chatID st
 	return s.saveAgentChatDoc(ctx, row, doc)
 }
 
+// ErrAgentResumeModeInvalid: MarkAgentResume got a mode the divider does not
+// show (only state, transcript and none are).
+var ErrAgentResumeModeInvalid = errors.New("agents.resume_mode_invalid")
+
 // MarkAgentResume records on the divider of session sessionID how that session
-// resumed the chat (mode is routing.AgentResumeState or AgentResumeTranscript),
-// as "agent_resume"; every other field of the divider stays as written. A chat
-// without that divider (the session was the chat's first) is left alone. The
-// access rules are those of BindAgentChat.
+// resumed the chat (mode is routing.AgentResumeState, AgentResumeTranscript or
+// AgentResumeNone; any other mode, load_failed included, is
+// ErrAgentResumeModeInvalid), as "agent_resume"; every other field of the
+// divider stays as written. A chat without that divider (the session was the
+// chat's first) is left alone. The access rules are those of BindAgentChat.
 func (s *Service) MarkAgentResume(ctx context.Context, owner auth.Token, chatID, sessionID, mode string) error {
+	switch mode {
+	case routing.AgentResumeState, routing.AgentResumeTranscript, routing.AgentResumeNone:
+	default:
+		return ErrAgentResumeModeInvalid
+	}
 	row, doc, err := s.readableAgentChatDoc(ctx, owner, chatID)
 	if err != nil {
 		return err
