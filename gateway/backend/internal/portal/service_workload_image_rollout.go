@@ -1387,13 +1387,16 @@ func (s *Service) imageJobState(j routing.StorageJob, entry WorkloadImageEntry, 
 		case entry.State == "failed":
 			st.State, st.Code = WorkloadImageStateFailed, entry.Code
 		case entry.State == transferPhaseImporting:
-			st.State = WorkloadImageStateImporting
+			// The transfer is over: every byte arrived.
+			st.State, st.BytesDone = WorkloadImageStateImporting, j.BytesTotal
 		case entry.State == transferPhasePreparing:
-			st.State = WorkloadImageStatePreparing
+			st.State, st.BytesDone = WorkloadImageStatePreparing, j.BytesTotal
 		case !v.judges(j):
-			// Not reported yet (or missing before its import began): a sample
-			// after the grace tells.
-			st.State = WorkloadImageStateImporting
+			// Not reported yet, or reported missing before its import began
+			// (the agent keeps and reports the version only once its
+			// document names it): no sample received more than
+			// imageDriftGrace after the job finished judges it yet.
+			st.State, st.BytesDone = WorkloadImageStateImporting, j.BytesTotal
 		default:
 			return WorkloadImageServerState{}, false
 		}

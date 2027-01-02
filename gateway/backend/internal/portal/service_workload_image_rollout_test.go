@@ -455,7 +455,8 @@ func TestImageServerStates(t *testing.T) {
 	// Done but not reported: no state; done and reported failed: the agent's code.
 	x.imageCopyJob(t, "sjb_gone", wl1, imageDigest("7"), routing.StorageJobDone, "", at(1))
 	x.imageCopyJob(t, "sjb_bad", wl1, imageDigest("6"), routing.StorageJobDone, "", at(1))
-	// Done and reported importing or preparing: that phase.
+	// Done and reported importing or preparing: that phase, with every
+	// byte moved (live check: a done copy read bytes_done 0).
 	x.imageCopyJob(t, "sjb_dimp", wl1, imageDigest("4"), routing.StorageJobDone, "", at(1))
 	x.imageCopyJob(t, "sjb_dprep", wl1, imageDigest("5"), routing.StorageJobDone, "", at(1))
 	// Done after wl1's newest sample: importing until the next one tells.
@@ -497,9 +498,9 @@ func TestImageServerStates(t *testing.T) {
 		"1": {State: WorkloadImageStateReady, JobID: "sjb_done", BytesDone: 100, BytesTotal: 100, Since: at(5)},
 		"8": {State: WorkloadImageStateFailed, Code: "copy.io_failed", JobID: "sjb_new", BytesTotal: 100, Since: at(7)},
 		"6": {State: WorkloadImageStateFailed, Code: "image.import_mismatch", JobID: "sjb_bad", BytesTotal: 100, Since: at(2)},
-		"4": {State: WorkloadImageStateImporting, JobID: "sjb_dimp", BytesTotal: 100, Since: at(2)},
-		"5": {State: WorkloadImageStatePreparing, JobID: "sjb_dprep", BytesTotal: 100, Since: at(2)},
-		"2": {State: WorkloadImageStateImporting, JobID: "sjb_late", BytesTotal: 100, Since: at(41)},
+		"4": {State: WorkloadImageStateImporting, JobID: "sjb_dimp", BytesDone: 100, BytesTotal: 100, Since: at(2)},
+		"5": {State: WorkloadImageStatePreparing, JobID: "sjb_dprep", BytesDone: 100, BytesTotal: 100, Since: at(2)},
+		"2": {State: WorkloadImageStateImporting, JobID: "sjb_late", BytesDone: 100, BytesTotal: 100, Since: at(41)},
 	}
 	for d, w := range want {
 		w.SourceServerID = x.st.ID
@@ -510,7 +511,7 @@ func TestImageServerStates(t *testing.T) {
 	if st, ok := states[imageServerKey{IndexDigest: imageDigest("7"), ServerID: wl1}]; ok {
 		t.Errorf("done but not reported = %+v, want no state", st)
 	}
-	wl2Done := WorkloadImageServerState{State: WorkloadImageStateImporting, JobID: "sjb_wl2d", SourceServerID: x.st.ID, BytesTotal: 100, Since: at(2)}
+	wl2Done := WorkloadImageServerState{State: WorkloadImageStateImporting, JobID: "sjb_wl2d", SourceServerID: x.st.ID, BytesDone: 100, BytesTotal: 100, Since: at(2)}
 	if got := states[imageServerKey{IndexDigest: imageDigest("3"), ServerID: x.wl2.ID}]; got != wl2Done {
 		t.Errorf("wl2 done without a sample = %+v, want %+v", got, wl2Done)
 	}
