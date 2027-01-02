@@ -85,8 +85,8 @@ type session struct {
 	startModelName string
 	// pendingContext is the chat text of a resume (ResumeSpec.Transcript). When the start
 	// ends in resume_mode transcript it goes, as one text block, before the user's blocks
-	// of each prompt sent to the agent until one turn succeeded (a turn the agent refused
-	// keeps it); any other outcome clears it at ready.
+	// of each prompt sent to the agent until the agent took a turn carrying it
+	// (turnEnded); any other outcome clears it at ready.
 	pendingContext string
 	// resumeLoading: a state resume's session/load is in flight, so a connection end is
 	// a load the agent could not do (loadFailed).
@@ -606,6 +606,7 @@ func (s *session) interruptTurn() {
 	s.turn, s.cpArmed, s.cpDirty = nil, false, false
 	s.cancelPending()
 	final.StopReason = StopInterrupted
+	s.turnEnded(final, true)
 	if !s.chat(s.ctx, "commit", final) {
 		return
 	}
@@ -708,7 +709,7 @@ func (s *session) dialStart(ctx context.Context, row routing.AgentSession, spec 
 			s.dialed = true
 			return nil
 		}); err != nil {
-			return nil, "", ErrSessionEnded
+			return nil, "", err
 		}
 		rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
 		if !errors.Is(err, ErrStateAreaLeased) {
@@ -1313,7 +1314,7 @@ func (s *session) prompt(ctx context.Context, from FrontendID, blocks []acp.Cont
 	s.setState(routing.AgentStatePrompting)
 
 	// A transcript resume's chat text goes to the agent only, before the user's blocks,
-	// until a turn carrying it succeeded (onPromptDone).
+	// until the agent took a turn carrying it (turnEnded).
 	sent := blocks
 	if s.pendingContext != "" {
 		sent = append([]acp.ContentBlock{{Type: "text", Text: s.pendingContext}}, blocks...)
@@ -1338,11 +1339,11 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 	final := *s.turn
 	s.turn, s.cpArmed, s.cpDirty = nil, false, false
 	s.cancelPending()
+	s.turnEnded(final, re != nil)
 	if re != nil {
 		final.Error = fmt.Sprintf("the agent refused the turn (%d)", re.Code)
 		raw, _ = json.Marshal(map[string]any{"error": map[string]any{"code": re.Code, "message": "the agent refused the turn"}})
 	} else {
-		s.pendingContext = "" // the agent took the turn, the chat text with it
 		var pr acp.PromptResponse
 		_ = json.Unmarshal(raw, &pr)
 		final.StopReason = pr.StopReason
@@ -1359,6 +1360,18 @@ func (s *session) onPromptDone(gen int, raw json.RawMessage, err error) {
 		return
 	}
 	s.setState(routing.AgentStateReady)
+}
+
+// turnEnded forgets a transcript resume's chat text once the agent took a turn that
+// carried it into its thread: a turn that succeeded (a cancelled one included), or one
+// that ended with an error or was interrupted after the agent sent an update for it. Only
+// a turn that failed before any update (a refusal before the agent took the prompt)
+// keeps it for the next prompt, so the thread never holds it twice. Session goroutine
+// only.
+func (s *session) turnEnded(turn ChatMessage, failed bool) {
+	if !failed || len(turn.Updates) > 0 {
+		s.pendingContext = ""
+	}
 }
 
 func (s *session) cancelTurn() error {

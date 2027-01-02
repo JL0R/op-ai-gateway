@@ -560,3 +560,37 @@ func TestStopDuringLeaseRetry(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// TestTranscriptDroppedAfterFailedTurnWithUpdates: a turn that failed after the agent
+// sent updates for it had taken the prompt, chat text included, into its thread; the next
+// prompt does not send the text again.
+func TestTranscriptDroppedAfterFailedTurnWithUpdates(t *testing.T) {
+	f := newFixture(t, nil)
+	var n atomic.Int32
+	f.relay.script = func(int) agentScript {
+		return agentScript{prompt: func(ctx context.Context, a *fakeAgent, _ acp.PromptRequest) (any, *acp.RPCError) {
+			if n.Add(1) == 1 {
+				a.update(ctx, `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"working"}}`)
+				return nil, &acp.RPCError{Code: acp.CodeInternal, Message: "upstream down"}
+			}
+			return acp.PromptResponse{StopReason: acp.StopEndTurn}, nil
+		}}
+	}
+	got, err := f.hub.Start(f.ctx, f.resumeReq(ResumeSpec{Mode: routing.AgentResumeTranscript, ResumedFrom: "ags_old", Transcript: "earlier"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := recv(t, f.relay.dialed, "dial")
+	fe := newFrontend("portal")
+	_, detach, _ := f.hub.Attach(got.ID, fe)
+	t.Cleanup(detach)
+	for i, want := range [][]string{{"earlier", "hi"}, {"again"}} {
+		if err := f.hub.Prompt(f.ctx, got.ID, fe.ID(), textBlocks(want[len(want)-1])); err != nil {
+			t.Fatal(err)
+		}
+		fe.next(t, kind(EventTurnEnd))
+		if p := promptTexts(t, a, i); !slices.Equal(p, want) {
+			t.Fatalf("prompt %d = %q, want %q", i+1, p, want)
+		}
+	}
+}
