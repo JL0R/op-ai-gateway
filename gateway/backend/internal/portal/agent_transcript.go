@@ -33,7 +33,9 @@ type transcriptMessage struct {
 // a resumed session. Reasoning, tool calls, plans, errors and session dividers
 // are left out. When the chat does not fit, the newest messages are kept and an
 // omission line is added; a single newest message that alone is too large is
-// cut at a rune boundary. It returns "" when no message qualifies.
+// cut at a rune boundary. The framing and end line are always present, so a cap
+// smaller than they are (plus the marker) is exceeded. It returns "" when no
+// message qualifies.
 func AgentTranscript(messages []json.RawMessage, capBytes int) string {
 	var paras []string
 	for _, raw := range messages {
