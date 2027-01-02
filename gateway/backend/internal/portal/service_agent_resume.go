@@ -12,8 +12,8 @@ import (
 	"slices"
 )
 
-// AgentResumePlan is how a new session continues an ended agent chat (spec
-// 5.1): Mode is routing.AgentResumeState, AgentResumeTranscript or
+// AgentResumePlan is how a new session continues an ended agent chat
+// (agent-workloads.md §4.9): Mode is routing.AgentResumeState, AgentResumeTranscript or
 // AgentResumeNone.
 type AgentResumePlan struct {
 	Mode string
@@ -46,7 +46,7 @@ func agentResumeSource(sess routing.AgentSession) bool {
 }
 
 // PlanAgentResume decides how the new session described by plan continues the
-// chat chatID, whose bound session prev has ended (spec 5.1): from the agent's
+// chat chatID, whose bound session prev has ended (agent-workloads.md §4.9): from the agent's
 // state when every condition holds, else from the chat text, else from
 // nothing. A failed lookup is an error; a row or area that is gone is a
 // condition that does not hold.
@@ -96,20 +96,9 @@ func (s *Service) agentResumeWorktreeKey(ctx context.Context, prev routing.Agent
 
 // agentResumeStateOwner returns the session that owns the live state area a
 // state resume takes over, and whether every condition of the state mode
-// holds (spec 5.1).
+// holds (agent-workloads.md §4.9).
 func (s *Service) agentResumeStateOwner(ctx context.Context, prev routing.AgentSession, plan AgentStartPlan) (string, bool, error) {
-	if !agentResumeSource(prev) || prev.ACPSessionID == "" || !prev.StateClean ||
-		plan.Template.ID != prev.TemplateID ||
-		plan.RepoURL != prev.RepoURL || plan.RepoRef != prev.RepoRef ||
-		plan.Template.StateDir == "" || plan.Template.StateDir != prev.StateDir {
-		return "", false, nil
-	}
-	for _, id := range prev.VaultEntryIDs {
-		if !slices.Contains(plan.VaultEntryIDs, id) {
-			return "", false, nil
-		}
-	}
-	if s.fileAreas == nil || s.routes == nil {
+	if !agentResumeStateMatches(prev, plan) || s.fileAreas == nil || s.routes == nil {
 		return "", false, nil
 	}
 	if err := s.areasReady(ctx); err != nil {
@@ -128,6 +117,33 @@ func (s *Service) agentResumeStateOwner(ctx context.Context, prev routing.AgentS
 	if s.agentFeatures == nil || !s.agentFeatures.Has(c.ServerID, AgentFeatureAreaSync) {
 		return "", false, nil
 	}
+	return s.liveStateAreaOwner(ctx, prev)
+}
+
+// agentResumeStateMatches reports whether the previous session and the new
+// start agree on everything a state resume needs: a resume source with an
+// agent session to load and a clean state area, the same template, repository,
+// ref and state directory, and every vault entry of the previous session
+// still granted.
+func agentResumeStateMatches(prev routing.AgentSession, plan AgentStartPlan) bool {
+	if !agentResumeSource(prev) || prev.ACPSessionID == "" || !prev.StateClean ||
+		plan.Template.ID != prev.TemplateID ||
+		plan.RepoURL != prev.RepoURL || plan.RepoRef != prev.RepoRef ||
+		plan.Template.StateDir == "" || plan.Template.StateDir != prev.StateDir {
+		return false
+	}
+	for _, id := range prev.VaultEntryIDs {
+		if !slices.Contains(plan.VaultEntryIDs, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// liveStateAreaOwner returns the first of the previous session and the session
+// it resumed from (when that was a state resume) that still has a live state
+// area; false when neither has.
+func (s *Service) liveStateAreaOwner(ctx context.Context, prev routing.AgentSession) (string, bool, error) {
 	candidates := []string{prev.ID}
 	if prev.ResumeMode == routing.AgentResumeState && prev.ResumedFrom != "" {
 		candidates = append(candidates, prev.ResumedFrom)

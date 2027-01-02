@@ -273,7 +273,7 @@ func (s *Service) agentSessionGone(ctx context.Context, id string, sw *areaSweep
 }
 
 // agentResumeKeepsState reports whether the chat of the terminal session sess
-// still needs its state area for a resume (spec 5.5): the chat binds sess
+// still needs its state area for a resume (agent-workloads.md §4.9): the chat binds sess
 // itself and sess is a resume source with an agent session to load, or the
 // chat already binds the session that resumes sess from its state (the gap
 // before the hand-over). A session that is no resume source, or has no agent

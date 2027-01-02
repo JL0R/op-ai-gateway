@@ -698,41 +698,60 @@ func (s *session) setup(row routing.AgentSession) {
 // final push not done, or its lease not run out yet) is retried with the recovery backoff
 // until stateLeaseWindow after the first refusal; the last refusal is then the answer.
 func (s *session) dialStart(ctx context.Context, row routing.AgentSession, spec InstanceSpec) (io.ReadWriteCloser, string, error) {
-	d := s.h.d
 	var deadline time.Time
 	backoff := recoverBackoffFirst
 	for {
-		if err := s.call(ctx, func() error {
-			if s.ending {
-				return ErrSessionEnded
-			}
-			s.dialed = true
-			return nil
-		}); err != nil {
+		if err := s.markDialed(ctx); err != nil {
 			return nil, "", err
 		}
-		rwc, boot, err := d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
+		rwc, boot, err := s.h.d.Relay.Dial(ctx, s.containerID, row.InstanceKey, spec)
 		if !errors.Is(err, ErrStateAreaLeased) {
 			return rwc, boot, err
 		}
 		s.post(func() { s.dialed = false })
-		if row.ResumeMode != routing.AgentResumeState {
+		if !s.waitLeaseRetry(ctx, row, err, &deadline, &backoff) {
 			return nil, "", err
 		}
-		now := d.Now()
-		if deadline.IsZero() {
-			deadline = now.Add(stateLeaseWindow)
-		}
-		left := deadline.Sub(now)
-		if left <= 0 {
-			return nil, "", err
-		}
-		s.h.log.Info("acphub: state area still leased; retrying", "session", s.id, "err", err)
-		if !s.backoffWait(ctx, min(backoff, left)) {
-			return nil, "", err
-		}
-		backoff = min(backoff*2, recoverBackoffCap)
 	}
+}
+
+// markDialed marks the session dialed on the session goroutine, or returns
+// ErrSessionEnded when it is already ending.
+func (s *session) markDialed(ctx context.Context) error {
+	return s.call(ctx, func() error {
+		if s.ending {
+			return ErrSessionEnded
+		}
+		s.dialed = true
+		return nil
+	})
+}
+
+// waitLeaseRetry decides whether a dial refused as leased is retried and, when
+// it is, waits out the backoff. Only a state resume retries, until
+// stateLeaseWindow after the first refusal (deadline, set on that refusal);
+// the backoff doubles up to recoverBackoffCap. False when the refusal is the
+// answer: another resume mode, the window spent, or the start ending during
+// the wait.
+func (s *session) waitLeaseRetry(ctx context.Context, row routing.AgentSession, err error, deadline *time.Time, backoff *time.Duration) bool {
+	if row.ResumeMode != routing.AgentResumeState {
+		return false
+	}
+	d := s.h.d
+	now := d.Now()
+	if deadline.IsZero() {
+		*deadline = now.Add(stateLeaseWindow)
+	}
+	left := deadline.Sub(now)
+	if left <= 0 {
+		return false
+	}
+	s.h.log.Info("acphub: state area still leased; retrying", "session", s.id, "err", err)
+	if !s.backoffWait(ctx, min(*backoff, left)) {
+		return false
+	}
+	*backoff = min(*backoff*2, recoverBackoffCap)
+	return true
 }
 
 // openAgentSession opens the start's agent session. A state resume loads the ended
