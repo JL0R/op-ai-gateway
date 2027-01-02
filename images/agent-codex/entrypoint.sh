@@ -237,14 +237,21 @@ if [ "$shared_repo" = 1 ]; then
 				rm -rf "${reg%/gitdir}"
 			fi
 		done
-		# The start point is resolved to a commit first, so a ref beginning with "-" is
-		# never parsed as an option; the fetched origin branch is preferred over the clone's.
-		ref=${OP_GIT_REF:-HEAD}
-		start=$(git -C "$repo_dir" rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" 2>/dev/null) \
-			|| start=$(git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "$ref^{commit}" 2>/dev/null) \
-			|| fail "cannot resolve the repository ref"
-		git_quiet -C "$repo_dir" worktree add -B "$OP_BRANCH" "$OP_WORKTREE_DIR" "$start" \
-			|| fail "cannot create the session worktree"
+		if git -C "$repo_dir" show-ref --verify --quiet "refs/heads/$OP_BRANCH"; then
+			# An ended session's branch outlives its worktree directory: it is checked out
+			# again as it is, so a resumed session finds its commits.
+			git_quiet -C "$repo_dir" worktree add "$OP_WORKTREE_DIR" "$OP_BRANCH" \
+				|| fail "cannot create the session worktree"
+		else
+			# The start point is resolved to a commit first, so a ref beginning with "-" is
+			# never parsed as an option; the fetched origin branch is preferred over the clone's.
+			ref=${OP_GIT_REF:-HEAD}
+			start=$(git -C "$repo_dir" rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" 2>/dev/null) \
+				|| start=$(git -C "$repo_dir" rev-parse --verify --quiet --end-of-options "$ref^{commit}" 2>/dev/null) \
+				|| fail "cannot resolve the repository ref"
+			git_quiet -C "$repo_dir" worktree add -B "$OP_BRANCH" "$OP_WORKTREE_DIR" "$start" \
+				|| fail "cannot create the session worktree"
+		fi
 	fi
 	cd "$OP_WORKTREE_DIR" || fail "cannot enter the session worktree"
 	agent_setup
