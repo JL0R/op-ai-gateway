@@ -289,14 +289,14 @@ describe('WorkloadImageUploadDialog verifying', () => {
     g.release();
     await new Promise((r) => setTimeout(r, 20));
     expect(cancelStorageJob).not.toHaveBeenCalled();
-    expect(listJobs(api).mock.calls.length).toBe(before);
+    expect(listJobs(api).mock.calls).toHaveLength(before);
   });
 
   it('unmounting while the bytes are still going up cancels the job', async () => {
     const { cancelStorageJob, unmount } = setup({ hangPut: true });
     await fill(new File(['abc'], 'a.tar'));
     fireEvent.click(startBtn());
-    await waitFor(() => expect(screen.getByRole('progressbar')).toBeInTheDocument());
+    expect(await screen.findByRole('progressbar')).toBeInTheDocument();
     unmount();
     await waitFor(() => expect(cancelStorageJob).toHaveBeenCalledWith('j1'));
   });

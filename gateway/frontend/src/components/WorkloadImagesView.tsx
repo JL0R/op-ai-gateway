@@ -560,7 +560,7 @@ function ImageDetail({
         </Button>
       }
     >
-      {data && data.versions.length === 0 && (
+      {data?.versions.length === 0 && (
         <Typography variant="body2">{t.workloadImageNoVersions}</Typography>
       )}
       {data && data.versions.length > 0 && <VersionMatrix t={t} versions={data.versions} />}
@@ -642,9 +642,9 @@ export function WorkloadImagesView({
   api: WorkloadImagesApi;
   // Called after an action in the problems panel (the nav badge re-reads).
   onProblemsChanged?: () => void;
-  uploadFetcher?: WorkloadImageUploadDialogProps['fetcher'];
-  uploadSleep?: WorkloadImageUploadDialogProps['sleep'];
-  pollSleep?: WorkloadImageUploadDialogProps['pollSleep'];
+  uploadFetcher?: NonNullable<WorkloadImageUploadDialogProps['fetcher']>;
+  uploadSleep?: NonNullable<WorkloadImageUploadDialogProps['sleep']>;
+  pollSleep?: NonNullable<WorkloadImageUploadDialogProps['pollSleep']>;
 }>) {
   const { showError } = useToast();
   const { data, error, reload, loading } = useResource(() => api.listWorkloadImages(), [api, t], t);

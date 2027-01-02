@@ -349,7 +349,7 @@ describe('StorageJobsSection', () => {
           sleep={() => new Promise<void>(() => undefined)}
         />,
       );
-      await waitFor(() => expect(screen.getByTestId('storage-history-job-c7')).toBeInTheDocument());
+      expect(await screen.findByTestId('storage-history-job-c7')).toBeInTheDocument();
       expect(screen.getByTestId('storage-history-job-c7')).toHaveAttribute('aria-current', 'true');
       expect(screen.getByTestId('storage-history-job-c6')).not.toHaveAttribute('aria-current');
       // The address bar changes without a remount: the highlight follows.

@@ -267,7 +267,7 @@ export type WorkloadImageProblemAction = 'retry' | 'switch_now' | 'switch' | 'di
 export interface WorkloadImageProblem {
   key: string;
   kind: string;
-  severity: 'problem' | 'info' | string;
+  severity: 'problem' | 'info' | (string & {});
   code: string;
   server_id?: string;
   server_name?: string;
