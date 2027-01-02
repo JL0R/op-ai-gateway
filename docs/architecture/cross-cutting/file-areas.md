@@ -650,7 +650,10 @@ it also catches cascades. Each pass of the files loop soft-deletes the live area
 exists: a user's areas when the user or the chat or group is gone; a project's areas when the project is
 soft-deleted (or gone) or its chat or group is; a session's state area when the session row is gone, has no chat,
 or its chat is gone, or the session ended (or failed) and its area-key hold settled, so it holds no area secrets
-any more (a live or recovering session, and an ended one whose keys are still held, keep it); a workload volume
+any more (a live or recovering session, and an ended one whose keys are still held, keep it), unless its chat keeps
+the session as its resume point: the chat binds the session and it is a resume source with an agent session id, or
+the chat binds a session that resumes it from its state ([§17](#17-the-agent-state-area-and-surviving-a-serveragent-restart),
+[Agent Workloads §4.9](agent-workloads.md#49-resume-after-an-end)); a workload volume
 area when its container is deleted, or, for a per-user volume
 (`<container id>/<user id>`), when its user is (one container read and one user read per area; switching the
 container's type or identity mode orphans nothing). Deleting a chat group through the API soft-deletes its area at
@@ -1086,7 +1089,10 @@ against `testdata/vectors.json`):
 **The repository inside the area.** With a repository and a writable owner root (`/me`, or `/project/<name>` for
 a project chat), the session's `OP_GIT_URL` repository is cloned **once** to `<owner root>/repos/<name>` and every
 session works in its own **git worktree on its own branch**: `OP_REPO_DIR`, `OP_WORKTREE_DIR`
-(`<repo>/.worktrees/<session id>`) and `OP_BRANCH` (`op/<session id>`). The clone is made in a `.opclone-*`
+(`<repo>/.worktrees/<key>`) and `OP_BRANCH` (`op/<key>`). The key is the session id, or, for a session that resumes
+an ended one on the same repository and ref whose area keys are revoked, the ended session's key, so the resumed
+session continues on the same worktree and branch ([Agent Workloads §4.9](agent-workloads.md#49-resume-after-an-end));
+the reference image checks out an existing branch without resetting it. The clone is made in a `.opclone-*`
 directory (ignored by the sync, so it is uploaded once, renamed) and moved into place only if the repository is
 still absent. The broker bearer is **not** written into the shared `.git/config`; it is exported to codex-acp
 through `GIT_CONFIG_*`, since a token in a synced file would reach every member. `gc.auto` is turned off in the
@@ -1113,7 +1119,8 @@ gets, per session, a **hidden, exclusive area**: `owner_kind` `session`, owner i
 display name "Agent state". It has **no root**: no tool, panel, listing or member ever sees it (the sync chip
 shows it only while it has a problem). It is mounted at exactly `state_dir`, synced `interval` every 30 s plus a
 final push, carries no snapshot marks, counts against the user's quota, and is soft-deleted by the sweep with the
-session's chat, or once the session ended and its area keys were revoked ([§10](#10-deletion-and-purge)). The mount policy ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself))
+session's chat, or once the session ended and its area keys were revoked and its chat does not keep it for a resume
+([§10](#10-deletion-and-purge) and the lifetime rule below). The mount policy ([ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself))
 still refuses every mount that is not a directory the ServerAgent created under `workload_areas_dir`; the state
 area's source may mount at exactly its `state_dir`.
 
@@ -1133,6 +1140,30 @@ same environment and areas after a ServerAgent restart (a new boot id) or after 
 `instance_lost`; the mark expires after 5 minutes), and runs ACP `session/load`. A session without a state area, or
 whose conditions do not hold, ends `instance_lost` as before. A live-recovery redial that reaches a new agent
 process recovers through the state area too.
+
+**Lifetime and hand-over.** An ended agent chat resumes in a new session from the agent's state by **handing the
+state area over** ([ADR-204](../09-architecture-decisions.md#adr-204--an-ended-agent-session-resumes-by-handing-its-state-area-to-the-next-session),
+[Agent Workloads §4.9](agent-workloads.md#49-resume-after-an-end)). When the instance's areas are built for a session
+with `resume_mode` `state`, the gateway moves the source session's live state area to the new session before it
+ensures the area: one conditional update of `owner_id` (`ReassignLiveFileAreaOwner`, owner kind `session`, scope
+`state`, the live row only; in every store driver). It reports whether a row moved, so a retry (the
+`instance_env_required` path) moves nothing and finds the area already owned; a new owner that already holds a live
+state area is a conflict and keeps its own. The area keeps its id, data key, content, quota accounting and
+storage server; only the owner changes, so the lease holder (`<workload server id>/<new session id>`), the area
+secret, the survival check, the sync chip and the sweep key on the new session with no further change. The
+previous holder has released the lease after its final push, or it runs out within the 30 s TTL; the new session's
+dial retries `area_leased` for up to 45 s.
+
+The sweep keeps a terminal session's state area while its chat keeps that session as its resume point: the chat
+binds the session and the session is a resume source (ended `idle`, `max_duration` or `user_stopped`, or a failed
+state resume) with an agent session id, or the chat binds a session whose `resumed_from` is this one with
+`resume_mode` `state` (the gap between binding and the hand-over, and a resume that failed before it). So kept state
+lives **as long as the chat binds it**; a deleted chat, a deleted session row (its template or its parent token
+deleted: `parent_token_id` cascades, so deleting the token deletes the chat's agent memory) or a new session that
+did not take the area over releases it to the sweep, and the 7-day purge follows. There is no chat archiving yet.
+The resume's path through the real area sync (interval sync and final push of the state directory, then a pull
+into a new instance) has not run on real hardware
+([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)).
 
 **The sync chip.** `GET /api/portal/chats/{id}/sync` returns one entry per root of the chat's live session
 (`{root, kind?, mode, path, rtt_ms, pending_local, last_push, last_pull, conflicts, paused, error}`), read from the
@@ -1418,8 +1449,9 @@ its volumes). An agent keeps reporting a container removed from the document, wh
   with `volume_lease_lost`: a lapsed lease ends the run (the backoff restarts the container once the storage
   server answers again).
 - **Not yet run on real hardware** ([#562](https://github.com/JL0R/op-ai-gateway/issues/562)): `FICLONE` on
-  btrfs/XFS, the real Docker pause, unpause and exec of the snapshot cycle, and survival across a real ServerAgent
-  restart with a real codex `session/load`. The tests drive a fake engine and the cross-process contract tests of
+  btrfs/XFS, the real Docker pause, unpause and exec of the snapshot cycle, survival across a real ServerAgent
+  restart with a real codex `session/load`, and the resume of an ended agent chat through a handed-over state
+  area ([§17](#17-the-agent-state-area-and-surviving-a-serveragent-restart)). The tests drive a fake engine and the cross-process contract tests of
   build tag `e2e_area`.
 - **A moved container's failing final push costs up to an hour and then the data.** The old server keeps
   retrying it until the area grace (1 h) while the new server is `volume_leased`; at the grace the old host deletes

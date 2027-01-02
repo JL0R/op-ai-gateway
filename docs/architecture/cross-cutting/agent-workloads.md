@@ -17,7 +17,9 @@ Decision records:
 [ADR-178](../09-architecture-decisions.md#adr-178--every-session-gets-its-own-instance-instance-stop-is-a-router-operation-and-energy-is-kept-per-instance)
 (per-session instances, instance stop and per-instance energy; amended by
 [ADR-190](../09-architecture-decisions.md#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load),
-sessions surviving a ServerAgent restart). The files an agent works on are
+sessions surviving a ServerAgent restart, and by
+[ADR-204](../09-architecture-decisions.md#adr-204--an-ended-agent-session-resumes-by-handing-its-state-area-to-the-next-session),
+an ended portal chat resuming through a hand-over of the state area). The files an agent works on are
 [File Areas §16 and §17](file-areas.md#16-agent-working-copies), under
 [ADR-186](../09-architecture-decisions.md#adr-186--the-mount-policy-allows-one-bind-mount-a-directory-the-serveragent-created-itself)
 (the one bind mount) and
@@ -175,13 +177,22 @@ clone, never argv), runs `op-codex-setup` ([the catalog step](#the-catalog-step)
   or deleted: the start fails `clone_failed` with a stderr line.
 - **Refs are never options.** The ref is bound to `--branch=` or follows `--end-of-options`, and the gateway
   refuses a ref beginning with `-` at template and start validation (`400 agents.field_invalid`).
+- **An existing branch is kept.** In the shared repository ([§10.1](#101-area-working-copies)) the entrypoint
+  enters an existing `OP_WORKTREE_DIR`. When that directory is missing but `refs/heads/$OP_BRANCH` exists (an
+  ended session's branch outlives its worktree directory), it checks the branch out as it is
+  (`git worktree add "$OP_WORKTREE_DIR" "$OP_BRANCH"`, no `-B`), so a resumed session finds its commits
+  ([§4.9](#49-resume-after-an-end)); only a missing branch is created with `-B` from the resolved start point.
 
 The relay carries stdout only. On a failed clone the entrypoint writes one JSON-RPC notification
 `{"jsonrpc":"2.0","method":"_op/startup","params":{"phase":"clone","ok":false,"reason":"…"}}` (ACP reserves
 `_`-prefixed methods for extensions; the reasons are fixed strings, never a value from the environment) and
 exits non-zero; the hub ends the session `clone_failed` with that reason. On success it writes nothing to
 stdout. Operators build and push the image and pin its digest in the local allow list. CI builds the image and
-runs a live check against it ([Development and Quality](development-and-quality.md)).
+runs a live check against it ([Development and Quality](development-and-quality.md)). Its `resume` case
+(`livecheck/resume.py`) runs a first container with a host directory as `CODEX_HOME`, one session and a prompt
+carrying a marker, then a second, new container with only that directory and another run token: it must advertise
+`loadSession`, load the first session's id, replay the marker, send the marker in the input of its next model
+request, and carry only the second token.
 
 #### The catalog step
 
@@ -226,7 +237,11 @@ calls and timers hand it closures, and it never waits on the agent connection.
 **Session row** (`agent_sessions`): `id` (`ags_` + 32 hex), `chat_id`, `user_id`, `template_id`,
 `parent_token_id`, `origin` (`portal`, `acp` or `task`), `repo_url`, `repo_ref`, `acp_session_id` (the agent's
 own id), `instance_key`, `state`, `end_reason`, `created_at`, `started_at`, `ended_at`, `last_activity_at`,
-`vault_entry_ids` (the selection at start, fixed for the session's life).
+`vault_entry_ids` (the selection at start, fixed for the session's life), and the resume fields
+([§4.9](#49-resume-after-an-end)): `resumed_from` (the ended session this one continues, `''` for a fresh one),
+`resume_mode` (`''`, `state`, `transcript`, `none` or `load_failed`), `worktree_key` (the worktree and branch the
+session works in, `''` meaning its own id), `state_dir` (the template's `state_dir` at start) and `state_clean`
+(the instance stop confirmed that the agent's state was saved).
 
 **States:** `starting`, `ready`, `prompting`, `awaiting_permission`, `ended`, `failed` (a start that never
 reached `ready`). **End reasons:** `user_stopped`, `idle`, `max_duration`, `instance_crashed`,
@@ -268,6 +283,9 @@ start's context ending meanwhile is its error. Then:
    `{type:"http", name:"gateway", url:"<public>/mcp", headers:[{name:"Authorization", value:"Bearer <run
    token>"}]}`, sent only if the agent advertises `mcpCapabilities.http` and the parent token's `mcp_access`
    is not `none`.
+   A portal start that resumes an ended chat from the agent's state sends `session/load` with the previous
+   thread instead, and may fall back to `session/new` ([§4.9](#49-resume-after-an-end)); the checks above run
+   unchanged for it.
 4. The agent's `sessionId` is stored as `acp_session_id` and the state becomes `ready`. The model is applied
    through `session/set_config_option` when the agent offers a `model` option. The start model (`settings.model`,
    below, or the chat's stored one) is sent only if the option lists it, flat or grouped; otherwise it is skipped
@@ -341,8 +359,9 @@ are dropped; **only a line over 16 MiB ends the session** (`agent_error`).
 deleted, or the module going off end a session: the hub cancels the turn, closes the relay, **stops the
 instance** (`DELETE /c/<id>/u/<key>`, [§10](#10-the-serveragent)), revokes the run token, and sets `ended`
 with the reason. The chat stays readable. A new prompt in an ended session's chat offers **a new session**
-(the run body field `new_session`): a fresh instance and clone, a divider in the chat, no history for the
-agent.
+(the run body field `new_session`): a fresh instance, a divider in the chat, and, in the portal, the
+conversation **resumed**: from the agent's own state when it can be handed over, else from the chat text
+([§4.9](#49-resume-after-an-end)). The divider says which.
 
 - **Idle** means no running turn, no attached frontend and no activity for `idle_timeout_seconds`. A running
   turn is never idle, even one long tool call with no update and no frontend (a task, a closed tab);
@@ -454,6 +473,124 @@ when the server declares `instance_last_stderr`, best effort with a 2 s deadline
 The other end paths keep their reasons (a stop, the idle timer, `max_session_seconds`, parent locked, module off,
 the spec-change `instance_lost`).
 
+### 4.9 Resume after an end
+
+A new prompt in an ended portal agent chat continues the agent's conversation instead of starting an agent that
+knows nothing while the chat shows the whole old conversation above it
+([ADR-204](../09-architecture-decisions.md#adr-204--an-ended-agent-session-resumes-by-handing-its-state-area-to-the-next-session)).
+Only the portal's `new_session` run on a chat bound to the caller's own session resumes; `/acp` `session/new` and
+task runs start fresh, and `session/load` over `/acp` of an ended session is not offered.
+
+**The plan.** `startAgentChatRun` runs `PrepareAgentStart` unchanged (a resume never gets a right the fresh start
+would not have), then `PlanAgentResume` decides from the chat's bound session (the previous one), the new start
+plan and the chat document:
+
+| Mode | When |
+|---|---|
+| `state` | Every condition holds for the **resume source**: it has an `acp_session_id`; its stop was **clean** (`state_clean`, below); the new start uses the same template, the same repository URL and ref, and a vault selection that contains every entry of the source's (the thread may hold tool output from them; `PrepareAgentStart` still checks each one is usable); the current template's `state_dir` is set and equals the one stored on the source at its start; the files and storage modules are on and the template's workload server declares `area_sync`; and the source owns a live state area |
+| `transcript` | Not `state`, and the chat holds at least one user or agent message with text |
+| `none` | Neither (an empty chat) |
+
+**The resume source** is the bound session when it ended `idle`, `max_duration` or `user_stopped`
+(`AgentEndResumable`), or when it is a `failed` start of a state resume (`resume_mode` `state`, it never reached
+`ready`): a resume that failed for a transient reason (a clone failure, a refused handshake, `area_leased` after its
+retries, a gateway restart during its start) does not cost the memory. The live state area is looked for at the
+source and, for such a failed resume, at the session it resumed (it may have failed before the hand-over). Every
+other end (`agent_error`, `instance_crashed`, `instance_lost`, `parent_locked`, …), a session whose load failed
+(`load_failed`) and a fresh start's failure are no source and get the chat-text fallback. Token and model may change
+between the two sessions; a change of template or repository rules out `state`.
+
+**A clean stop.** `state_clean` is set at the end when the instance stop was answered `204` (the router answers
+it only once the final push of the instance's working copies succeeded, [§10.1](#101-area-working-copies)), or
+when a state resume never dialed its instance, so the state it was handed stayed untouched (a dial refused as
+`area_leased` happens before the instance exists and does not count; a session recovered after a gateway restart
+counts as dialed). A stop that was not confirmed, a `404`, a `503 final_push_failed` or keys revoked only at the
+75-minute deadline leave it false: the storage may hold a state up to 30 s old whose SQLite and WAL files were
+copied at different moments, so such a session resumes from the chat text. The plan does not wait for a later
+confirmation.
+
+**The working tree.** In every mode the new session inherits the previous session's effective worktree key
+(`worktree_key`, or its id when empty) when both use the same repository URL and ref and the previous session
+holds no area keys any more (no instance of it can still sync into the shared owner root, which has no lease);
+otherwise it uses its own id. `OP_WORKTREE_DIR` is `<repo>/.worktrees/<key>` and `OP_BRANCH` `op/<key>`
+([§10.1](#101-area-working-copies)), and the reference image checks an existing branch out as it is
+([§3.1](#31-the-reference-image)), so even a transcript resume finds its working tree and commits.
+
+**The hand-over.** The new row carries `resumed_from` (the session whose state area it takes over, else the
+previous session), `resume_mode`, `worktree_key`, `state_dir` and, for `state`, the source's `acp_session_id`
+**from the launch on**: a resume that fails before `ready` still names the thread, and a gateway restart during its
+start recovers it through `session/load` like any session with an `acp_session_id` ([§4.6](#46-gateway-restart)).
+When the instance's areas are built for a session in mode `state`, the gateway first moves the source's live state
+area to the new session in one conditional store update (`ReassignLiveFileAreaOwner`: `owner_id` from the source
+to the new session, where the owner kind is `session`, the scope `state` and the area live). It is idempotent: on
+a retry the area is already the new session's; when nothing moved (the area vanished meanwhile) the session goes
+on without state and the load falls back. Everything else is the existing machinery: the lease holder becomes
+`<workload server id>/<new session id>`, the new session's area secret is minted (the source's were revoked with
+its confirmed stop), and the sweep judges the area by the new session
+([File Areas §17](file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart)). Two instances never
+write one state area: the old holder released the lease after its final push, or the lease runs out within its
+30 s TTL. A state resume's dial refused with `503 area_leased` is retried with the recovery backoff for up to
+**45 s** (the TTL plus margin) before the start ends `agent_error` like any leased start.
+
+**The load.** After `initialize` and `authenticate` a state resume sends `session/load` (or `session/resume`, as a
+recovery picks) with the source's `acp_session_id`, `cwd` and the MCP servers. The replay is suppressed exactly
+as in a recovery (config option updates are still taken): the chat already shows the history, so nothing of it is
+written or fanned out. The start model follows as on a fresh start ([§4.1](#41-start)).
+
+| Outcome | Result |
+|---|---|
+| The load succeeds | The session is `ready` on the loaded thread; `resume_mode` stays `state` |
+| The agent refuses it (an error answer, no load capability, no id to load) | A Warn log `agents: resume load refused; resuming from the chat text` with the agent's message, then `session/new` on the same connection; `resume_mode` becomes `transcript` (`none` without chat text) before the fallback runs, so a fallback that fails too is no state source either. The start does not fail |
+| The agent process or the relay ends during the load | `resume_mode` becomes `load_failed` and the session ends `agent_error` ("the agent could not load its earlier conversation"): a corrupt state can crash the agent, and a new session on the same state would likely crash again. No second instance is started within one start; the session is no resume source, so the next prompt resumes from the chat text in a fresh state area and the broken one goes to the sweep |
+
+The outcome is stored on the row with `ready`. A resumed session is a normal session from then on: it idles,
+stops, survives a ServerAgent restart through its state area
+([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)) and can itself be resumed; `s1 → s2 → s3` is a
+chain of hand-overs.
+
+**The transcript.** For `transcript`, and for `state` as the fallback of a refused load, the plan renders the
+chat's text (`AgentTranscript`): every user and agent message with non-empty text, oldest first, as `User:` and
+`Agent:` paragraphs between an English framing sentence (the agent reads it, the user never sees it) and an end
+line. Thoughts, tool calls, plans, error-only messages and dividers are left out; there is no LLM summary. The
+block is capped at **32768 bytes**: messages are taken newest first until the next one would not fit, and the line
+`(earlier messages omitted)` marks what was left out; a newest message that alone does not fit is cut at a rune
+boundary and ends `[…]`. The block goes **to the agent only**, as one text block before the user's own blocks of
+the first prompt: the chat document stores the user's message as typed, and the echo to other frontends carries
+the user's blocks only. It is forgotten once the agent took a turn carrying it (a turn that succeeded or was
+cancelled, or one that ended with an error or was interrupted after the agent sent an update for it); only a turn
+the agent refused before any update keeps it for the next prompt, so the thread never holds it twice. Any outcome
+other than `transcript` drops it at `ready`.
+
+**The divider.** `BindAgentChat` writes the divider `{"agent_session_divider": "<new id>"}` when the chat
+switches sessions, as before. Once the session is ready, the first-turn path (`agentFirstTurn`) sets
+`"agent_resume"` (`state`, `transcript` or `none`) on that divider (`MarkAgentResume`) **before** it sends the
+prompt, so no later write races the mark; a failed start leaves the divider as it is. The portal's texts are in
+[§5](#5-the-portal-chat).
+
+**How long kept state lives.** A state area stays as long as its chat keeps the session as its resume point: the
+file-area sweep keeps it while the chat binds the session and the session is a resume source with an
+`acp_session_id`, or while the chat binds a session that resumes it in mode `state` (the gap between binding and
+the hand-over, and a resume that failed before it) ([File Areas §10](file-areas.md#10-deletion-and-purge)). A
+deleted chat, a deleted session row (a deleted template, or a deleted parent token, whose deletion cascades to its
+sessions) or a new session that did not take the area over (a template switch, a transcript resume) releases it
+to the sweep, and the 7-day purge follows. There is no template setting for this: kept state counts against the
+user's area quota for as long as the chat exists, and there is no chat archiving yet.
+
+**Limits** ([Risks §11.1](../11-risks-and-technical-debt.md#111-operational-risks)):
+
+- The area-sync path of a resume (the interval sync and final push of `CODEX_HOME`, then the pull into a new
+  instance) has **not run on real hardware**. Unit tests cover every layer, and the image's live check resumes a
+  thread in a new container with only the same `CODEX_HOME` (a bind mount, not an area) and a new run token
+  ([§3.1](#31-the-reference-image)).
+- **Deleting the parent token deletes the memory.** `agent_sessions.parent_token_id` cascades (a property of run
+  tokens, unchanged): the source's row goes, the sweep then takes its state area, and the chat resumes from the
+  text only.
+- **The transcript lives in gateway memory.** A gateway restart before the agent took the first prompt of a
+  transcript resume loses it; a recovered session carries on without the earlier conversation.
+- **A crash after a refused load** but before the row was rewritten recovers the row still in mode `state`, so the
+  recovery tries the load once more; its refusal then ends the session as any refused recovery load does
+  ([§4.6](#46-gateway-restart)).
+
 ## 5. The portal chat
 
 An agent chat is a chat whose settings carry `agent_template_id`. The model selector gains an "Agents" tab
@@ -483,6 +620,13 @@ state, elapsed time, repository and ref, the config option selectors, "Stop turn
 "Stop session". "Stop turn" cancels through the run id the tab's own start returned or, for a turn another tab
 started, the active runs list; a turn without a portal run gets a notice that only stopping the session ends
 it.
+
+**An ended session.** The ended banner names the end reason and says that writing on continues the conversation
+in a new session; its button "Start a new session" opens the composer, whose prompt is sent with `new_session`
+([§4.9](#49-resume-after-an-end)). The divider between two sessions reads after its `agent_resume` mark:
+"New session · resumed with its memory" (`state`), "New session · resumed from the chat text, without its own
+memory" (`transcript`) or "New session · started without memory" (`none`); a divider without the mark (an older
+chat, a start in flight, a failed start) keeps the plain "New session". German and English are kept together in `i18n.ts`.
 
 ## 6. Run tokens
 
@@ -777,10 +921,11 @@ A session started from a chat gets the **areas** of that chat's roots as working
   tool output reaches the shared transcript, so members read what the agent read from there; only the creator
   prompts it.
 - **The repository.** With a repository and a writable owner root the entrypoint clones `OP_GIT_URL` once into
-  `OP_REPO_DIR` (`<owner root>/repos/<name>`) and works in `OP_WORKTREE_DIR` on branch `OP_BRANCH`
-  (`op/<session id>`); the broker bearer is exported to codex-acp through `GIT_CONFIG_*`, never written into the
-  shared `.git/config`, and `gc.auto` stays off (`sync.repo_gc_enabled` reports a dropped setting). Without it, or for
-  a reader, the old ephemeral clone at `/workspace/repo` is used.
+  `OP_REPO_DIR` (`<owner root>/repos/<name>`) and works in `OP_WORKTREE_DIR` (`<repo>/.worktrees/<key>`) on
+  branch `OP_BRANCH` (`op/<key>`), where the key is the session's worktree key: its own id, or the one a resumed
+  session inherited ([§4.9](#49-resume-after-an-end)); the broker bearer is exported to codex-acp through
+  `GIT_CONFIG_*`, never written into the shared `.git/config`, and `gc.auto` stays off (`sync.repo_gc_enabled`
+  reports a dropped setting). Without it, or for a reader, the old ephemeral clone at `/workspace/repo` is used.
 - **Reported state.** `GET /c/<id>/u/<key>/areas` answers the instance's copies as sync states (`404
   container.not_found` for an unknown container, with reason `instance_not_found` for an unknown instance); the
   gateway turns it into `GET /api/portal/chats/{id}/sync`.
@@ -840,6 +985,7 @@ bump are in [The catalog step](#the-catalog-step).
 | Template deleted | The sessions end `instance_lost` (queued after the delete, before the document push); their rows and tokens cascade away with the template |
 | A member leaves, is removed from or changes role in a file project, or the project is deleted | The member's agent sessions in that project end `member_removed` or `role_changed` (every member's, for a deleted project), so the area keys minted with the old access are revoked by the normal stop; the hub re-checks every 60 s, so a session the change missed (a failed lookup, a gateway restart) ends at the next sweep ([File Areas §14](file-areas.md#14-file-projects)) |
 | The agent state area's lease is lost | The copy shows `lease_lost`; the keeper regains a lease that only ran out, gives up when the epoch moved; the final push then fails and the copy is kept for the grace period ([§10.2](#102-the-state-area-and-surviving-a-serveragent-restart)) |
+| A state resume's agent cannot load the handed-over thread | A refused load falls back to `session/new` with the chat text; an agent or relay that ends during the load ends the session `agent_error` with `resume_mode` `load_failed`, and the next prompt resumes from the chat text ([§4.9](#49-resume-after-an-end)) |
 | Module turned off | Run tokens stop within the 5 s cache; sessions end `module_disabled` at the next parent check, at most 60 s later |
 
 Egress from an agent container is **unrestricted** until the planned internet gateway (#528): a released
@@ -886,7 +1032,8 @@ managers may force-stop their own templates' sessions.
 
 Routes and the full error tables are in [HTTP API Surface](../reference/api-surface.md#agent-workloads-and-the-vault)
 and [openapi.yaml](../reference/openapi.yaml); the tables are in [Data Model](../reference/data-model.md).
-Migrations 154 to 158 add the schema. The bundled nginx and the k8s edge carry `^~` locations for `/acp/`
+Migrations 154 to 158 add the schema; migration 178 adds the resume columns of `agent_sessions`
+([§4.9](#49-resume-after-an-end)). The bundled nginx and the k8s edge carry `^~` locations for `/acp/`
 (WebSocket upgrade), `/git/` and `/broker/` (unbuffered, no body cap, day-long timeouts), and a plain
 `location /vault/v1/` for the on-demand release. A gateway test reads both configs and checks that every
 run-token prefix reaches the backend, so a prefix added without an edge location fails it. The only new

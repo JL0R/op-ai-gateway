@@ -19086,6 +19086,10 @@ can live outside it.
 more area per session, counted against the user's quota, and a thread copy of up to 30 s of staleness at an abrupt
 loss. Survival has not yet been run end to end with a real ServerAgent restart and a real codex `session/load`.
 
+**Amended by [ADR-204](#adr-204--an-ended-agent-session-resumes-by-handing-its-state-area-to-the-next-session):**
+an ended session's state area can be handed over to the session that resumes its chat, and the sweep keeps it while
+the chat keeps that session as its resume point instead of dropping it once the session's keys are revoked.
+
 **Rejected:** a gateway-side copy of the thread (the gateway would hold agent state), keeping the instance alive
 across a restart (adoption force-removes agent instances today, and the stdio relay ends with the old process), and
 one shared volume for all sessions of a template (cross-session leakage, which ADR-178 rules out).
@@ -19812,3 +19816,63 @@ button).
 → [Workload Images §18](cross-cutting/workload-images.md#18-monitoring),
 [Telemetry, Usage & Observability](cross-cutting/telemetry-usage-observability.md),
 [Storage Servers](cross-cutting/storage-servers.md).
+
+## ADR-204 — An ended agent session resumes by handing its state area to the next session
+
+**Context:** an agent session ends on its idle timer, its maximum duration or the user's "Stop session". A new
+prompt in the same portal chat started a session that knew nothing, while the chat showed the whole old
+conversation above it, so the agent appeared to forget silently. The agent's thread is already kept outside the
+instance: a template with `state_dir` has a hidden state area per session
+([ADR-190](#adr-190--agent-sessions-survive-a-serveragent-restart-through-a-state-area-and-session-load)), and
+ACP `session/load` reopens a thread from it. A check against the real reference image showed that a new container
+with only the same `CODEX_HOME` and another run token loads the thread and sends the old conversation with its next
+request, also after a switch of the model.
+
+**Decision:**
+
+- **A portal `new_session` run on a chat whose bound session ended plans a resume** (`PlanAgentResume`) after
+  `PrepareAgentStart` ran unchanged: mode `state` when the previous session is a resume source (ended `idle`,
+  `max_duration` or `user_stopped`, or a failed start of a state resume), has an `acp_session_id`, stopped
+  **clean** (the instance stop answered `204`, which the router sends only after the final push, recorded as
+  `state_clean`), and the new start keeps the template, the repository URL and ref, a superset of the vault
+  selection and the same `state_dir`, on a server with files and `area_sync`, with the source's state area live.
+  Token and model may change. Otherwise mode `transcript` when the chat has text, else `none`.
+- **The state area is handed over, not copied.** When the new session's instance areas are built, one conditional
+  store update moves the source's live state area to the new session (`owner_id`, idempotent). The lease holder,
+  the area secret, restart survival, the sync chip and the sweep all key on the current session and work
+  unchanged. A dial refused as `area_leased` is retried for up to 45 s (the 30 s lease TTL plus margin).
+- **The hub loads instead of creating.** A state resume sends `session/load` with the previous `acp_session_id`,
+  the replay suppressed as in a recovery. A refused load falls back to `session/new` with the transcript
+  (`resume_mode` `transcript` or `none`); an agent that dies during the load ends the start `agent_error` with
+  `resume_mode` `load_failed`, which is no resume source, so the next prompt starts from the chat text.
+- **The fallback is text only.** The chat's user and agent message text, newest kept first within 32768 bytes,
+  goes to the agent as one extra block before the user's first prompt, never into the chat document or to other
+  frontends. No LLM summary.
+- **The working tree follows.** On the same repository and ref, once the previous session holds no area keys, the
+  new session inherits its worktree key (`worktree_key`), so `OP_WORKTREE_DIR` and `OP_BRANCH` are the old ones in
+  every mode, and the reference image checks an existing branch out without resetting it.
+- **The chat says which.** The divider gains `agent_resume` (`state`, `transcript`, `none`), set before the first
+  prompt is sent; the portal shows "resumed with its memory", "resumed from the chat text" or "started without
+  memory".
+- **The sweep keeps the state while the chat keeps the session as its resume point.** Migration 178 adds
+  `resumed_from`, `resume_mode`, `worktree_key`, `state_dir` and `state_clean` to `agent_sessions`; the session DTO
+  carries `resumed_from` and `resume_mode`. No new error code, template field or ServerAgent change.
+
+**Consequence:** continuing an agent chat continues the agent's conversation, with its full thread when the state
+can be used and with the chat text otherwise, and the divider says which; nothing the old session wrote is dropped
+silently, and no second instance ever writes one state area. Kept state lives as long as the chat binds its
+session and counts against the user's quota; there is no chat archiving yet. Deleting the parent token deletes the
+memory (the session row cascades, the sweep takes the area). The transcript lives in gateway memory, so a gateway
+restart before the agent took the first prompt loses it, and a crash between a refused load and the row's rewrite
+retries the load once. The path through the real area sync (interval sync, final push, a pull into a new instance)
+has not run on real hardware; the unit tests and the image's live check (a bind-mounted `CODEX_HOME`) cover the
+rest.
+
+**Rejected:** a state area owned by the chat (a new owner kind: every session-keyed path, lease, survival, sweep and
+sync chip would change, and live areas would need a migration, for the same behaviour); copying the old state into
+a fresh area at start (the storage server has no server-side copy, so up to the quota would stream through the
+gateway); resuming after any end (a crash or an unclean stop may leave a state whose SQLite and WAL files were
+copied at different moments); an LLM summary of the chat as the fallback (cost, latency and a second model in the
+path); resuming external `/acp` clients and task runs (they start fresh as before).
+→ [Agent Workloads §4.9](cross-cutting/agent-workloads.md#49-resume-after-an-end),
+[File Areas §17](cross-cutting/file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart).
