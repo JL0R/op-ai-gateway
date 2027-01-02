@@ -1264,3 +1264,30 @@ func TestAutoSwitchOutdatedRecoversALostAppliedRecord(t *testing.T) {
 		t.Fatalf("switches = %+v", list)
 	}
 }
+
+// TestWaitingIdleSwitchHoldsItsFromImage: a generic or MCP auto switch
+// waiting for idle has written its target, and the agent takes the new
+// spec before the confirmation; its from-image is held as rollback from
+// then, in the workload document and for retention, so the agent does not
+// collect the version a rollback returns to (live check, bug 2).
+func TestWaitingIdleSwitchHoldsItsFromImage(t *testing.T) {
+	x, sw := autoSwitchedGeneric(t, routing.WorkloadTypeGeneric)
+	if sw.FromImage != testImageRef("1") {
+		t.Fatalf("switch = %+v", sw)
+	}
+	held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl1.ID)
+	if err != nil || !slices.Contains(held, AgentHeldImageDTO{Image: testImageRef("1"), Reason: HeldReasonRollback}) {
+		t.Fatalf("held images while the switch waits = %+v, %v", held, err)
+	}
+	digests, err := x.e.svc.heldImageDigests(x.e.ctx, testImageName)
+	if err != nil || !digests[imageDigest("1")] {
+		t.Fatalf("retention holds = %v, %v", digests, err)
+	}
+	// Confirmed: the latest applied switch keeps holding it.
+	x.reportAt(x.e.now.Add(30*time.Second), WorkloadContainerStatus{ID: "wlc_gen", State: "running", Since: x.e.now.Add(20 * time.Second), RunningImage: testImageRef("9")})
+	x.confirmIdlePass(t, x.e.now.Add(time.Minute))
+	x.wantSwitchState(t, sw.ID, routing.WorkloadImageSwitchApplied)
+	if held, err := x.e.svc.heldImagesFor(x.e.ctx, x.wl1.ID); err != nil || !slices.Contains(held, AgentHeldImageDTO{Image: testImageRef("1"), Reason: HeldReasonRollback}) {
+		t.Fatalf("held images after the confirmation = %+v, %v", held, err)
+	}
+}

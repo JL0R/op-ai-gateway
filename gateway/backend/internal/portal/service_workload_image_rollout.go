@@ -174,10 +174,16 @@ func newestDoneCopies(jobs []routing.StorageJob, pinned map[string]bool, version
 }
 
 // heldSwitchImages adds the holds of the image switches to held (see
-// heldImagesIn): next for the catalog target of every open switch onto
-// serverID, rollback for the catalog reference the latest applied switch of
-// each of defs left while the definition still runs its target. A reference
-// in pinned is kept through its pin and not held again.
+// heldImagesIn): for every open (queued or waiting_idle) switch onto
+// serverID next for its catalog target and rollback for its catalog
+// from-image, and rollback for the catalog reference the latest applied
+// switch of each of defs left while the definition still runs its target.
+// So the previous version stays on the server from the moment a switch is
+// recorded for as long as it can be rolled back to: a generic or MCP switch
+// waiting for idle has written its target already, and the agent, which
+// takes the new spec before the switch is confirmed, must not collect the
+// version it replaces. A reference in pinned is kept through its pin and
+// not held again.
 func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []routing.WorkloadContainer, pinned map[string]bool, held map[AgentHeldImageDTO]bool) error {
 	hold := func(image, reason string) {
 		if name, digest, ok := routing.ParseImageReference(image); ok {
@@ -193,6 +199,9 @@ func (s *Service) heldSwitchImages(ctx context.Context, serverID string, defs []
 	for _, sw := range open {
 		if sw.ServerID == serverID {
 			hold(sw.ToImage, HeldReasonNext)
+			if sw.FromImage != sw.ToImage {
+				hold(sw.FromImage, HeldReasonRollback)
+			}
 		}
 	}
 	for _, c := range defs {
