@@ -25,6 +25,10 @@ import (
 //   - Build is the identity of an imported build, "<git revision>@<built at>".
 type imageLogFields struct {
 	Image, Version, Digest, Package, Server, Job, Switch, Definition, State, Code, Outcome, Actor, Build string
+	// Reason is why a copy was queued (an ImageCopyReason: switch,
+	// pre_copy, self_heal, rollout, ...); Code stays for fixed failure
+	// and refusal codes.
+	Reason string
 }
 
 // imageActorSystem is the actor of the automatic image steps.
@@ -39,7 +43,7 @@ type ImageLogFields = imageLogFields
 // the error behind a failed step is not logged (its text may carry a path or
 // daemon text); the tracing span of the failing call records it.
 func logImageStep(ctx context.Context, level slog.Level, step string, f imageLogFields) {
-	attrs := make([]slog.Attr, 0, 13)
+	attrs := make([]slog.Attr, 0, 14)
 	for _, kv := range [...]struct{ k, v string }{
 		{"image", f.Image},
 		{"version", f.Version},
@@ -51,6 +55,7 @@ func logImageStep(ctx context.Context, level slog.Level, step string, f imageLog
 		{"definition", f.Definition},
 		{"state", f.State},
 		{"code", f.Code},
+		{"reason", f.Reason},
 		{"outcome", f.Outcome},
 		{"actor", f.Actor},
 		{"build", f.Build},

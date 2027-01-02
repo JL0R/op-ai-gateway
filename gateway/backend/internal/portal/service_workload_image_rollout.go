@@ -687,7 +687,7 @@ func (s *Service) insertImageCopy(ctx context.Context, principal auth.Token, pla
 	if code == "" {
 		logImageStep(ctx, slog.LevelInfo, "copy queued", imageLogFields{
 			Actor: principal.UserID,
-			Image: plan.src.pkg.Name, Version: plan.src.pkg.Version, Server: dst.ID, Job: job.ID, Code: reason,
+			Image: plan.src.pkg.Name, Version: plan.src.pkg.Version, Server: dst.ID, Job: job.ID, Reason: reason,
 		})
 	}
 	return job, code, nil

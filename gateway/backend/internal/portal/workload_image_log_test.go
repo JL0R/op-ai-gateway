@@ -71,7 +71,7 @@ func (h *imageLogRecords) take(t *testing.T) map[string]map[string]string {
 var stableImageLogKeys = map[string]bool{
 	"image": true, "version": true, "server": true, "job": true, "switch": true,
 	"definition": true, "state": true, "code": true, "digest": true, "package": true, "outcome": true,
-	"actor": true, "build": true,
+	"actor": true, "build": true, "reason": true,
 }
 
 // wantImageLine fails unless lines holds msg with exactly the attributes
@@ -141,7 +141,7 @@ func TestImageLogLinesCarryStableFields(t *testing.T) {
 			t.Fatalf("copies = %+v", jobs)
 		}
 		wantImageLine(t, lines, "workload image: copy queued", map[string]string{
-			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "job": jobs[0].ID, "code": ImageCopyReasonSwitch, "actor": imageActorSystem,
+			"image": testImageName, "version": "2.17.0", "server": x.wl1.ID, "job": jobs[0].ID, "reason": ImageCopyReasonSwitch, "actor": imageActorSystem,
 		})
 	})
 
