@@ -226,6 +226,8 @@ func (m *MemoryStore) UpdateAgentSession(_ context.Context, a AgentSession) erro
 	cur.RepoURL, cur.RepoRef, cur.ACPSessionID, cur.InstanceKey = a.RepoURL, a.RepoRef, a.ACPSessionID, a.InstanceKey
 	cur.State, cur.EndReason, cur.StartedAt, cur.EndedAt = a.State, a.EndReason, a.StartedAt, a.EndedAt
 	cur.LastActivityAt, cur.VaultEntryIDs = a.LastActivityAt, a.VaultEntryIDs
+	cur.ResumedFrom, cur.ResumeMode, cur.WorktreeKey = a.ResumedFrom, a.ResumeMode, a.WorktreeKey
+	cur.StateDir, cur.StateClean = a.StateDir, a.StateClean
 	m.agentSessions[a.ID] = copyAgentSession(cur)
 	return nil
 }

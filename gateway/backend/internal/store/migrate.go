@@ -210,6 +210,7 @@ var migrations = []migration{
 	{version: 175, name: "workload_containers_image_auto_update", up: migration175Up},
 	{version: 176, name: "ai_servers_storage_workload_images", up: migration176Up},
 	{version: 177, name: "workload_image_problem_dismissals", up: migration177Up},
+	{version: 178, name: "agent_sessions_resume", up: migration178Up},
 }
 
 // Migrate creates the schema_migrations tracking table then applies, in a
@@ -7312,6 +7313,28 @@ func migration177Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
 			dismissed_at `+dl.timestampType()+` not null
 		)`); err != nil {
 		return fmt.Errorf("migration 177: %w", err)
+	}
+	return nil
+}
+
+// migration178Up gives an agent session the fields a resume needs:
+// resumed_from (the ended session it continues), resume_mode (how the context
+// came over), worktree_key (the worktree area it works in, "" = its own id),
+// state_dir (the template state directory at start) and state_clean (0/1: the
+// state was saved clean at the end). state_clean is an integer, not boolean:
+// sanitizeArgs binds a Go bool as 0/1 on both drivers, like the other flags.
+// addColumnIfMissing keeps the migration re-runnable.
+func migration178Up(ctx context.Context, tx *sql.Tx, dl dialect) error {
+	for _, col := range []string{
+		"resumed_from text not null default ''",
+		"resume_mode text not null default ''",
+		"worktree_key text not null default ''",
+		"state_dir text not null default ''",
+		"state_clean integer not null default 0",
+	} {
+		if err := addColumnIfMissing(ctx, tx, dl, "agent_sessions", col); err != nil {
+			return err
+		}
 	}
 	return nil
 }

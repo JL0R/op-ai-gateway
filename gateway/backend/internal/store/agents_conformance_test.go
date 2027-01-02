@@ -390,3 +390,35 @@ func TestSQLTokenAgentAccess(t *testing.T) {
 		}
 	})
 }
+
+// TestAgentSessionResumeColumns pins the resume fields of a session on the
+// memory store and both SQL dialects: all five round-trip, the mutable ones
+// update, and a session created without them reads empty and false.
+func TestAgentSessionResumeColumns(t *testing.T) {
+	forEachRoutingStoreSeeded(t, func(t *testing.T, s *SQLStore) { seedAgentSQL(t, s) }, func(t *testing.T, s routing.Store) {
+		ctx := context.Background()
+		seedAgentBase(ctx, t, s)
+		if _, err := s.CreateAgentTemplate(ctx, agentTemplateFixture("agt_a", "alpha", "wc_1")); err != nil {
+			t.Fatal(err)
+		}
+		full := agentSessionFixture("ags_r1", "chat_1", "agt_a", "tok_1")
+		full.ResumedFrom, full.ResumeMode, full.WorktreeKey = "ags_prev", routing.AgentResumeState, "ags_first"
+		full.StateDir, full.StateClean = "/home/node/.codex", false
+		if got, err := s.CreateAgentSession(ctx, full); err != nil || !reflect.DeepEqual(got, full) {
+			t.Fatalf("create = %+v, %v; want %+v", got, err, full)
+		}
+		full.ResumeMode, full.StateClean = routing.AgentResumeLoadFailed, true
+		full.ResumedFrom, full.WorktreeKey, full.StateDir = "ags_prev2", "ags_second", "/home/node/.x"
+		if err := s.UpdateAgentSession(ctx, full); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.AgentSessionByID(ctx, "ags_r1"); err != nil || !reflect.DeepEqual(got, full) {
+			t.Fatalf("after update = %+v, %v; want %+v", got, err, full)
+		}
+		plain := agentSessionFixture("ags_r2", "chat_2", "agt_a", "tok_1")
+		if got, err := s.CreateAgentSession(ctx, plain); err != nil ||
+			got.ResumedFrom != "" || got.ResumeMode != "" || got.WorktreeKey != "" || got.StateDir != "" || got.StateClean {
+			t.Fatalf("plain = %+v, %v; want empty resume fields", got, err)
+		}
+	})
+}

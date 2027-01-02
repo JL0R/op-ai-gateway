@@ -61,6 +61,8 @@ func TestMigration154To157(t *testing.T) {
 			"agent_sessions": {
 				"acp_session_id", "chat_id", "created_at", "end_reason", "ended_at", "id", "instance_key", "last_activity_at",
 				"origin", "parent_token_id", "repo_ref", "repo_url", "started_at", "state", "template_id", "user_id", "vault_entry_ids",
+				// Added by migration 178.
+				"resume_mode", "resumed_from", "state_clean", "state_dir", "worktree_key",
 			},
 			"agent_run_tokens": {"created_at", "expires_at", "parent_token_id", "revoked", "session_id", "token_hash", "token_sealed"},
 			"vault_entries": {
