@@ -33,6 +33,7 @@ var (
 	ErrAgentPresenceTimeoutInvalid     = errors.New("system.agent_presence_timeout_invalid")
 	ErrTotpModeInvalid                 = errors.New("system.totp_mode_invalid")
 	ErrVisionProbeModeInvalid          = errors.New("system.vision_probe_mode_invalid")
+	ErrAgentConcurrencyModeInvalid     = errors.New("system.agent_concurrency_mode_invalid")
 	ErrRouteAffinitySessionModeInvalid = errors.New("system.route_affinity_session_mode_invalid")
 )
 
@@ -93,6 +94,7 @@ const (
 	agentPresenceTimeoutKey        = "agent_presence_timeout_seconds"
 	totpModeKey                    = "totp_mode"
 	visionProbeModeKey             = "vision_probe_mode"
+	agentConcurrencyModeKey        = "agent_concurrency_mode"
 	routeAffinitySessionModeKey    = "route_affinity_session_mode"
 	resourceProvisioningEnforceKey = "resource_provisioning_enforce"
 	// anthropicPromptCachingEnabledKey is the master flag for Anthropic prompt
@@ -129,6 +131,17 @@ const DefaultTOTPMode = "off"
 
 // DefaultVisionProbeMode is used when the setting is unset, blank, or unknown.
 const DefaultVisionProbeMode = "accept"
+
+// Agent concurrency modes: what the gateway does while two or more agent
+// processes report with one server's token (#603). "show" warns in the log and
+// on the server; "refuse" also refuses every process but the kept one.
+const (
+	AgentConcurrencyShow   = "show"
+	AgentConcurrencyRefuse = "refuse"
+	// DefaultAgentConcurrencyMode is used when the setting is unset, blank or
+	// unknown.
+	DefaultAgentConcurrencyMode = AgentConcurrencyShow
+)
 
 // DefaultRouteAffinitySessionMode is the route_affinity_session_mode used when
 // the setting is unset, blank, or not one of the known modes. "client_session"
@@ -880,6 +893,20 @@ func isKnownVisionProbeMode(mode string) bool {
 	return false
 }
 
+// AgentConcurrencyMode interprets the persisted agent_concurrency_mode
+// setting, defaulting to DefaultAgentConcurrencyMode when unset, blank or
+// unknown (lenient read).
+func AgentConcurrencyMode(values map[string]string) string {
+	if v := strings.TrimSpace(values[agentConcurrencyModeKey]); v == AgentConcurrencyRefuse {
+		return v
+	}
+	return DefaultAgentConcurrencyMode
+}
+
+func isKnownAgentConcurrencyMode(mode string) bool {
+	return mode == AgentConcurrencyShow || mode == AgentConcurrencyRefuse
+}
+
 // VisionProbeMode interprets the persisted vision_probe_mode setting, defaulting
 // to DefaultVisionProbeMode when unset/blank/unknown (lenient read).
 func VisionProbeMode(values map[string]string) string {
@@ -1046,6 +1073,11 @@ type SystemSettingsDTO struct {
 	TOTPMode string `json:"totp_mode"`
 
 	VisionProbeMode string `json:"vision_probe_mode"`
+
+	// AgentConcurrencyMode is what the gateway does while two or more agent
+	// processes report with one server's token: "show" (log and portal
+	// warning) or "refuse" (also refuse every process but the kept one).
+	AgentConcurrencyMode string `json:"agent_concurrency_mode"`
 
 	// RouteAffinitySessionMode selects the resolver's affinity session-key
 	// source: "client_session" (default) keys on the extracted client session
@@ -1292,6 +1324,10 @@ type UpdateSystemSettingsRequest struct {
 	TOTPMode *string `json:"totp_mode"`
 
 	VisionProbeMode *string `json:"vision_probe_mode"`
+
+	// AgentConcurrencyMode: nil = keep; "show" or "refuse", else
+	// ErrAgentConcurrencyModeInvalid.
+	AgentConcurrencyMode *string `json:"agent_concurrency_mode"`
 
 	RouteAffinitySessionMode *string `json:"route_affinity_session_mode"`
 
@@ -1718,6 +1754,19 @@ func (s *Service) activeVisionProbeMode(ctx context.Context) string {
 	return VisionProbeMode(values)
 }
 
+// ActiveAgentConcurrencyMode is the effective agent_concurrency_mode; a
+// missing or unreadable settings store reads as the default.
+func (s *Service) ActiveAgentConcurrencyMode(ctx context.Context) string {
+	if s.settings == nil {
+		return DefaultAgentConcurrencyMode
+	}
+	values, err := s.settings.SystemSettings(ctx)
+	if err != nil {
+		return DefaultAgentConcurrencyMode
+	}
+	return AgentConcurrencyMode(values)
+}
+
 // VisionProbeMode is the vision_probe_mode read by the vision benchmark to choose
 // its detection method. The gateway reads the effective mode ONLY through here.
 func (s *Service) VisionProbeMode(ctx context.Context) string { return s.activeVisionProbeMode(ctx) }
@@ -1873,6 +1922,8 @@ func (s *Service) SystemSettingsView(ctx context.Context) SystemSettingsDTO {
 		TOTPMode: s.activeTOTPMode(ctx),
 
 		VisionProbeMode: s.activeVisionProbeMode(ctx),
+
+		AgentConcurrencyMode: s.ActiveAgentConcurrencyMode(ctx),
 
 		RouteAffinitySessionMode: s.RouteAffinitySessionMode(ctx),
 
@@ -2135,6 +2186,12 @@ func (s *Service) UpdateSystemSettings(ctx context.Context, principal auth.Token
 			return SystemSettingsDTO{}, ErrVisionProbeModeInvalid
 		}
 		writes = append(writes, settingWrite{visionProbeModeKey, strings.TrimSpace(*req.VisionProbeMode)})
+	}
+	if req.AgentConcurrencyMode != nil {
+		if !isKnownAgentConcurrencyMode(strings.TrimSpace(*req.AgentConcurrencyMode)) {
+			return SystemSettingsDTO{}, ErrAgentConcurrencyModeInvalid
+		}
+		writes = append(writes, settingWrite{agentConcurrencyModeKey, strings.TrimSpace(*req.AgentConcurrencyMode)})
 	}
 	if req.RouteAffinitySessionMode != nil {
 		if !isKnownRouteAffinitySessionMode(strings.TrimSpace(*req.RouteAffinitySessionMode)) {

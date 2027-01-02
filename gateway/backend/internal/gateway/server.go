@@ -876,6 +876,10 @@ type Server struct {
 	// cached; the per-server override stays exact (read from the server record). A
 	// system-default change takes effect within the TTL.
 	agentPresenceDefault settingCache[int]
+	// agentConcurrencyMode memoizes agent_concurrency_mode the same way for
+	// agentPresenceDefaultTTL: it is read on every telemetry sample and
+	// every agent request carrying a boot id (agent_concurrency.go).
+	agentConcurrencyMode settingCache[string]
 	// Benchmarks is the in-memory per-server benchmark-run registry
 	// (benchmark.go); nil-safe. Also installed as the resolver's
 	// ServerBusyChecker so a running benchmark excludes the server from routing.

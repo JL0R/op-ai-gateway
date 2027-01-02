@@ -820,6 +820,15 @@ processes report with one server's token and shows it beside the server's Agent
 status ([Telemetry §8.3.4](../docs/architecture/cross-cutting/telemetry-usage-observability.md#834-agent-presence-and-reactivation)). Run exactly one agent
 process per server token.
 
+Every request the agent makes to the gateway carries its process boot id
+(`X-OP-Agent-Boot-Id`). With the system setting `agent_concurrency_mode` set to
+`refuse`, the gateway keeps one of two or more processes on one token (the highest
+agent version, of equal versions the one reporting longest) and refuses the others.
+A refused agent logs `the gateway refuses this agent process`, stops as on `SIGTERM`
+(its managed model processes and workloads included) and exits with code **3**, which a supervisor can tell from a crash (1) and a usage
+error (2). A systemd unit with `Restart=on-failure` restarts such a service; if the
+gateway kept the wrong process, stop the stray on the host.
+
 ## Transport: POST vs WebSocket
 
 The agent sends telemetry to the gateway over one of two transports, selected by

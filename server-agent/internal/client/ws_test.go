@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-server-agent/internal/gwapi"
 	"op-ai-server-agent/internal/sample"
 	"strconv"
 	"sync"
@@ -1415,5 +1416,28 @@ func TestWSWorkloadLogConfigWake(t *testing.T) {
 	case v := <-s.LogWatchUpdates():
 		t.Fatalf("workload_log_config must not wake the runtime log watch, got %s", v)
 	default:
+	}
+}
+
+// A stream closed with gwapi.CloseConcurrentProcess reports the refusal: the
+// gateway keeps another agent process on this token (#603), and main stops
+// this one instead of letting it reconnect.
+func TestWSSenderReportsConcurrentProcessClose(t *testing.T) {
+	refused := make(chan string, 2)
+	gwapi.SetRefusalHandler(func(reason string) { refused <- reason })
+	t.Cleanup(func() { gwapi.SetRefusalHandler(nil) })
+	fg := &fakeGateway{closeNow: websocket.StatusCode(gwapi.CloseConcurrentProcess)}
+	ts := httptest.NewServer(http.HandlerFunc(fg.handler))
+	defer ts.Close()
+	s := newTestWSSender(t, wsHTTPToWS(ts.URL))
+	defer s.Close()
+	_ = s.Post(context.Background(), wsTestSample())
+	select {
+	case r := <-refused:
+		if r != gwapi.RefusedConcurrentProcess {
+			t.Fatalf("reason = %q", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("refusal not reported on close 4409")
 	}
 }

@@ -56,6 +56,12 @@ func (_d *APIWithTracing) AcceptFileProjectInvite(ctx context.Context, s1 string
 	return _d.API.AcceptFileProjectInvite(ctx, s1, s2)
 }
 
+func (_d *APIWithTracing) ActiveAgentConcurrencyMode(ctx context.Context) (s1 string) {
+	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ActiveAgentConcurrencyMode")
+	defer span.End()
+	return _d.API.ActiveAgentConcurrencyMode(ctx)
+}
+
 func (_d *APIWithTracing) ActiveAgentPresenceTimeoutSeconds(ctx context.Context) (i1 int) {
 	ctx, span := _APIWithTracingTracer.Start(ctx, "portal.Service.ActiveAgentPresenceTimeoutSeconds")
 	defer span.End()

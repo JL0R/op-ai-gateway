@@ -418,6 +418,23 @@ for (const locale of ['de', 'en'] as readonly Locale[]) {
     });
   });
 
+  describe(`SystemSettings agent_concurrency_mode [${locale}]`, () => {
+    it('defaults to show and saves refuse', async () => {
+      const { updateSystemSettings } = renderSystemSettings(makeSettings());
+      const select = await screen.findByLabelText(t.settingsAgentConcurrencyModeLabel);
+      expect(select).toHaveTextContent(t.settingsAgentConcurrencyModeShow);
+      fireEvent.mouseDown(select);
+      fireEvent.click(
+        await screen.findByRole('option', { name: t.settingsAgentConcurrencyModeRefuse }),
+      );
+      fireEvent.click(screen.getByRole('button', { name: t.save }));
+      await waitFor(() => expect(updateSystemSettings).toHaveBeenCalled());
+      expect(updateSystemSettings.mock.calls[0][0]).toMatchObject({
+        agent_concurrency_mode: 'refuse',
+      });
+    });
+  });
+
   describe(`SystemSettings vendor accounts [${locale}]`, () => {
     it('shows the master toggle OFF and the routing precedence on vendor_first by default', async () => {
       renderSystemSettings(makeSettings());

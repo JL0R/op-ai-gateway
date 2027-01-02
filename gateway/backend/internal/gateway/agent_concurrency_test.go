@@ -6,7 +6,10 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"op-ai-gateway/internal/portal"
 	"strings"
 	"testing"
@@ -233,5 +236,236 @@ func TestAgentConcurrencyNamesOnlyAlternatingProcesses(t *testing.T) {
 	got, _ := r.ConcurrentAgents("srv")
 	if len(got.Processes) != 2 || got.Processes[0].BootID != bootA || got.Processes[1].BootID != bootB {
 		t.Fatalf("ConcurrentAgents processes = %+v, want A and B only", got.Processes)
+	}
+}
+
+// alternate feeds n interleaved samples of two processes a second apart.
+func alternate(r *AgentPresenceRegistry, now *time.Time, n int, a, b [2]string) {
+	for i := range n {
+		p := a
+		if i%2 == 1 {
+			p = b
+		}
+		r.ObserveAgentIdentity("srv", p[0], p[1])
+		*now = now.Add(time.Second)
+	}
+}
+
+// The kept process is the highest agent version: a stray is most often an
+// old binary left running after an update (#603).
+func TestAgentConcurrencyKeepsHighestVersion(t *testing.T) {
+	now := time.Unix(10_000, 0).UTC()
+	r := newConcurrencyRegistry(&now)
+	// The old one reported first and longest; the version still wins.
+	alternate(r, &now, 10, [2]string{"", "0.42.3"}, [2]string{bootA, "0.43.1"})
+	got, ok := r.ConcurrentAgents("srv")
+	if !ok || len(got.Processes) != 2 || got.Processes[0].Kept || !got.Processes[1].Kept {
+		t.Fatalf("processes = %+v, want 0.43.1 kept", got.Processes)
+	}
+	if ev := r.ObserveAgentIdentity("srv", "", "0.42.3"); !ev.NotKept {
+		t.Error("a 0.42.3 sample is not flagged NotKept")
+	}
+	if ev := r.ObserveAgentIdentity("srv", bootA, "0.43.1"); ev.NotKept {
+		t.Error("the kept process is flagged NotKept")
+	}
+	if r.RefusesBootID("srv", bootA) {
+		t.Error("the kept boot id is refused")
+	}
+}
+
+// Of equal versions the process reporting longest is kept: the service, not
+// one started later by hand.
+func TestAgentConcurrencyKeepsLongestReportingOfEqualVersions(t *testing.T) {
+	now := time.Unix(10_000, 0).UTC()
+	r := newConcurrencyRegistry(&now)
+	for range 5 {
+		r.ObserveAgentIdentity("srv", bootB, "0.43.1")
+		now = now.Add(time.Second)
+	}
+	alternate(r, &now, 10, [2]string{bootA, "0.43.1"}, [2]string{bootB, "0.43.1"})
+	if !r.RefusesBootID("srv", bootA) {
+		t.Error("the later process A is not refused")
+	}
+	if r.RefusesBootID("srv", bootB) {
+		t.Error("the longest reporting process B is refused")
+	}
+	if r.RefusesBootID("srv", "dddddddddddddddddddddddddddddddd") {
+		t.Error("a boot id outside the episode is refused")
+	}
+	if r.RefusesBootID("other", bootA) {
+		t.Error("a boot id is refused on a server without an episode")
+	}
+}
+
+func TestCompareAgentVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.43.1", "0.43.0", 1},
+		{"0.43.0", "0.43.1", -1},
+		{"0.10.0", "0.9.9", 1},
+		{"1.0.0", "1.0.0", 0},
+		{"1.0.0-rc1", "1.0.0", -1},
+		{"v1.2.3", "1.2.3", 0},
+		{"1.2.3+build", "1.2.3", 0},
+		{"garbage", "0.0.1", -1},
+		{"", "", 0},
+	}
+	for _, c := range cases {
+		if got := compareAgentVersions(c.a, c.b); got != c.want {
+			t.Errorf("compareAgentVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// modePortal overrides the portal's agent_concurrency_mode.
+type modePortal struct {
+	portal.API
+	mode string
+}
+
+func (m modePortal) ActiveAgentConcurrencyMode(context.Context) string { return m.mode }
+
+// setAgentConcurrencyMode makes srv read mode as agent_concurrency_mode and
+// drops the memoized value.
+func setAgentConcurrencyMode(t *testing.T, srv *Server, mode string) {
+	t.Helper()
+	if mp, ok := srv.Portal.(modePortal); ok {
+		srv.Portal = mp.API
+	}
+	srv.Portal = modePortal{API: srv.Portal, mode: mode}
+	srv.agentConcurrencyMode = settingCache[string]{}
+}
+
+// In refuse mode the ingest refuses every sample of the process that is not
+// kept, before any write, and keeps taking the kept one's; in show mode it
+// takes both.
+func TestIngestRefusesTheProcessNotKept(t *testing.T) {
+	old := `{"agent_version":"0.42.3","os":"linux","arch":"amd64","capabilities":{"features":[]}}`
+	cur := `{"agent_version":"0.43.1","agent_boot_id":"` + bootA + `","os":"linux","arch":"amd64","capabilities":{"features":["workload_images"]}}`
+	for _, mode := range []string{portal.AgentConcurrencyShow, portal.AgentConcurrencyRefuse} {
+		t.Run(mode, func(t *testing.T) {
+			srv := NewTestServer()
+			setAgentConcurrencyMode(t, srv, mode)
+			var refused int
+			for i := range 12 {
+				body := cur
+				if i%2 == 1 {
+					body = old
+				}
+				req, raw := ingestReq(t, body)
+				err := srv.ingestTelemetrySample(context.Background(), "mock-host-qwen", req, raw)
+				switch {
+				case errors.Is(err, errAgentConcurrentProcess):
+					refused++
+					if body != old {
+						t.Fatalf("sample %d of the kept process refused", i)
+					}
+				case err != nil:
+					t.Fatalf("ingest %d: %v", i, err)
+				}
+			}
+			if mode == portal.AgentConcurrencyShow && refused != 0 {
+				t.Fatalf("show mode refused %d samples", refused)
+			}
+			if mode == portal.AgentConcurrencyRefuse {
+				if refused == 0 {
+					t.Fatal("refuse mode refused nothing")
+				}
+				// Once refusing, the old process never replaces the features.
+				if !srv.AgentFeatures.Has("mock-host-qwen", "workload_images") {
+					t.Fatal("the refused sample replaced the kept process's feature set")
+				}
+			}
+		})
+	}
+}
+
+// In refuse mode every agent request naming a refused boot id is answered
+// 409 agent.concurrent_process with the refusal header, on any endpoint; the
+// kept process and requests without a boot id pass.
+func TestAgentAuthRefusesNotKeptBootID(t *testing.T) {
+	srv := NewTestServer()
+	seedTestAgentToken(t, srv, "agt-conc", "mock-host-qwen", "conc-secret")
+	setAgentConcurrencyMode(t, srv, portal.AgentConcurrencyRefuse)
+	now := time.Now().UTC()
+	srv.AgentPresence.now = func() time.Time { return now }
+	for range 5 {
+		srv.AgentPresence.ObserveAgentIdentity("mock-host-qwen", bootB, "0.43.1")
+		now = now.Add(time.Second)
+	}
+	for i := range 10 {
+		boot := bootA
+		if i%2 == 1 {
+			boot = bootB
+		}
+		srv.AgentPresence.ObserveAgentIdentity("mock-host-qwen", boot, "0.43.1")
+		now = now.Add(time.Second)
+	}
+	try := func(boot string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/agent/v1/ca", nil)
+		req.Header.Set("Authorization", "Bearer conc-secret")
+		if boot != "" {
+			req.Header.Set(agentBootIDHeader, boot)
+		}
+		rec := httptest.NewRecorder()
+		if _, ok := srv.authenticateAgent(rec, req); ok {
+			rec.Code = http.StatusOK
+		}
+		return rec
+	}
+	rec := try(bootA)
+	if rec.Code != http.StatusConflict || rec.Header().Get(agentRefusedHeader) != agentRefusedConcurrentProcess {
+		t.Fatalf("refused boot id: status %d header %q body %s", rec.Code, rec.Header().Get(agentRefusedHeader), rec.Body.String())
+	}
+	requireErrorCode(t, rec.Body.String(), "agent.concurrent_process")
+	if rec := try(bootB); rec.Code != http.StatusOK {
+		t.Fatalf("kept boot id: status %d", rec.Code)
+	}
+	if rec := try(""); rec.Code != http.StatusOK {
+		t.Fatalf("no boot id: status %d", rec.Code)
+	}
+	setAgentConcurrencyMode(t, srv, portal.AgentConcurrencyShow)
+	if rec := try(bootA); rec.Code != http.StatusOK {
+		t.Fatalf("show mode refused a request: status %d", rec.Code)
+	}
+}
+
+// A kept process that stops no longer holds the episode: the service
+// restarted at the same version (a new boot id) is kept as soon as the old
+// kept process has gone quiet, not refused for the rest of the window.
+func TestAgentConcurrencyRestartedKeptProcessIsKept(t *testing.T) {
+	now := time.Unix(10_000, 0).UTC()
+	r := newConcurrencyRegistry(&now)
+	for range 5 {
+		r.ObserveAgentIdentity("srv", bootB, "0.43.1")
+		now = now.Add(time.Second)
+	}
+	alternate(r, &now, 10, [2]string{bootA, "0.43.1"}, [2]string{bootB, "0.43.1"})
+	if !r.RefusesBootID("srv", bootA) {
+		t.Fatal("setup: A is not refused")
+	}
+	// A (refused) exits; B restarts as C after ten seconds of silence, more
+	// than three of B's own gaps (2 s here).
+	now = now.Add(10 * time.Second)
+	const bootC = "cccccccccccccccccccccccccccccccc"
+	ev := r.ObserveAgentIdentity("srv", bootC, "0.43.1")
+	if ev.NotKept {
+		t.Fatal("the restarted service is not kept although B went quiet")
+	}
+	if r.RefusesBootID("srv", bootC) {
+		t.Fatal("the restarted service's requests are refused")
+	}
+	// While B still reports, a newcomer of the same version is refused.
+	now = time.Unix(20_000, 0).UTC()
+	r2 := newConcurrencyRegistry(&now)
+	for range 5 {
+		r2.ObserveAgentIdentity("srv", bootB, "0.43.1")
+		now = now.Add(time.Second)
+	}
+	alternate(r2, &now, 10, [2]string{bootA, "0.43.1"}, [2]string{bootB, "0.43.1"})
+	if ev := r2.ObserveAgentIdentity("srv", bootC, "0.43.1"); !ev.NotKept {
+		t.Fatal("a newcomer is kept while the longest reporting process still reports")
 	}
 }

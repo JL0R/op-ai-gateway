@@ -55,6 +55,7 @@ var allowedDeps = map[string][]string{
 		"internal/collector",
 		"internal/config",
 		"internal/diskspace",
+		"internal/gwapi",
 		"internal/helper",
 		"internal/hostpower",
 		"internal/install",

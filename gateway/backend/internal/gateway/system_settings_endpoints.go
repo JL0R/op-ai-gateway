@@ -148,6 +148,10 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.totp_mode_invalid", "totp mode must be off, optional or required", ""))
 				return
 			}
+			if errors.Is(err, portal.ErrAgentConcurrencyModeInvalid) {
+				writeJSON(w, http.StatusBadRequest, apierror.Response("system.agent_concurrency_mode_invalid", "agent concurrency mode must be show or refuse", ""))
+				return
+			}
 			if errors.Is(err, portal.ErrVisionProbeModeInvalid) {
 				writeJSON(w, http.StatusBadRequest, apierror.Response("system.vision_probe_mode_invalid", "vision probe mode must be accept or verify", ""))
 				return

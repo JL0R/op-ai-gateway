@@ -291,13 +291,19 @@ function ConcurrentAgentsWarning({
       title={
         <Box sx={{ display: 'grid', gap: 0.5 }}>
           <span>{t.agentConcurrentHelp}</span>
-          {agents.processes.map((p) => (
-            <span key={`${p.agent_version}/${p.boot_id}`}>
-              {p.boot_id
-                ? `${p.agent_version} (${t.agentConcurrentBootId} ${p.boot_id.slice(0, 8)})`
-                : `${p.agent_version} (${t.agentConcurrentNoBootId})`}
-            </span>
-          ))}
+          {agents.processes.map((p) => {
+            const id = p.boot_id
+              ? `${p.agent_version} (${t.agentConcurrentBootId} ${p.boot_id.slice(0, 8)})`
+              : `${p.agent_version} (${t.agentConcurrentNoBootId})`;
+            // In refuse mode each process says whether the gateway keeps or
+            // refuses it, so a wrong pick is visible at once.
+            let state = '';
+            if (agents.refusing) {
+              state = p.kept ? ` – ${t.agentConcurrentKept}` : ` – ${t.agentConcurrentRefused}`;
+            }
+            return <span key={`${p.agent_version}/${p.boot_id}`}>{id + state}</span>;
+          })}
+          {agents.refusing && <span>{t.agentConcurrentRefusingNote}</span>}
         </Box>
       }
     >

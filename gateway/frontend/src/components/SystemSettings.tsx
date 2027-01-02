@@ -90,6 +90,9 @@ export function SystemSettings({
   const [pendingTotpMode, setPendingTotpMode] = useState<string | null>(null);
   const [pendingAffinityMode, setPendingAffinityMode] = useState<string | null>(null);
   const [pendingVisionProbeMode, setPendingVisionProbeMode] = useState<string | null>(null);
+  const [pendingAgentConcurrencyMode, setPendingAgentConcurrencyMode] = useState<string | null>(
+    null,
+  );
   // Vendor accounts ("Anbieter") master flag + routing precedence.
   const [pendingVendorAccountsEnabled, setPendingVendorAccountsEnabled] = useState<boolean | null>(
     null,
@@ -199,6 +202,8 @@ export function SystemSettings({
   const affinityMode =
     pendingAffinityMode ?? settings?.route_affinity_session_mode ?? 'client_session';
   const visionProbeMode = pendingVisionProbeMode ?? settings?.vision_probe_mode ?? 'accept';
+  const agentConcurrencyMode =
+    pendingAgentConcurrencyMode ?? settings?.agent_concurrency_mode ?? 'show';
   // The vendor-accounts area is opt-in (off by default); the precedence defaults
   // to the own account winning -- both mirror the backend defaults.
   const vendorAccountsEnabled =
@@ -339,6 +344,7 @@ export function SystemSettings({
         capture_override: captureOverride,
         health_check_interval_seconds: intervalNum,
         agent_presence_timeout_seconds: agentPresenceTimeoutNum,
+        agent_concurrency_mode: agentConcurrencyMode,
         totp_mode: totpMode,
         route_affinity_session_mode: affinityMode,
         vision_probe_mode: visionProbeMode,
@@ -401,6 +407,7 @@ export function SystemSettings({
       setPendingCaptureOverride(null);
       setPendingInterval(null);
       setPendingAgentPresenceTimeout(null);
+      setPendingAgentConcurrencyMode(null);
       setPendingTotpMode(null);
       setPendingAffinityMode(null);
       setPendingVisionProbeMode(null);
@@ -575,6 +582,16 @@ export function SystemSettings({
               }
               inputProps={{ min: 3, max: 3600, step: 1 }}
             />
+            <SelectField
+              id="system-agent-concurrency-mode"
+              label={t.settingsAgentConcurrencyModeLabel}
+              value={agentConcurrencyMode}
+              onChange={(event) => setPendingAgentConcurrencyMode(event.target.value)}
+              helperText={t.settingsAgentConcurrencyModeNote}
+            >
+              <option value="show">{t.settingsAgentConcurrencyModeShow}</option>
+              <option value="refuse">{t.settingsAgentConcurrencyModeRefuse}</option>
+            </SelectField>
           </Stack>
         </Panel>
 

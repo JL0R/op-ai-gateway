@@ -26,6 +26,7 @@ import (
 	"op-ai-server-agent/internal/collector"
 	"op-ai-server-agent/internal/config"
 	"op-ai-server-agent/internal/diskspace"
+	"op-ai-server-agent/internal/gwapi"
 	"op-ai-server-agent/internal/helper"
 	"op-ai-server-agent/internal/hostpower"
 	"op-ai-server-agent/internal/install"
@@ -57,15 +58,21 @@ import (
 	"time"
 )
 
-func main() {
+func main() { os.Exit(run()) }
+
+// run is the agent's whole life; it returns the exit code, so every defer
+// (the managed model processes, the workload runtime, the proxy, the
+// stream) runs before the process exits -- also for an agent the gateway
+// refused, which must stop its model processes like on SIGTERM.
+func run() int {
 	if code, ok := runSubcommand(os.Args[1:], os.Stdin, os.Stdout, os.Stderr); ok {
-		os.Exit(code)
+		return code
 	}
 
 	cfg, err := config.Load(os.Args[1:], os.Getenv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server-agent: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	// -v/verbose lowers the log level to Debug; otherwise Info. All packages log
@@ -74,6 +81,20 @@ func main() {
 	for _, w := range cfg.Warnings {
 		slog.Warn("config: " + w)
 	}
+	// A refusal by the gateway (another agent process reports with this
+	// server's token and is kept, #603) stops this process the way SIGTERM
+	// does, and it exits with exitRefused. Installed before any gateway
+	// client exists, so no answer can arrive before it.
+	// refuse is called only by the handler: the context lives as long as the
+	// process.
+	refusedCtx, refuse := context.WithCancel(context.Background())
+	var refused atomic.Bool
+	gwapi.SetRefusalHandler(func(reason string) {
+		refused.Store(true)
+		slog.Error("the gateway refuses this agent process: another agent process reports with this server's token and is kept; stopping",
+			"reason", reason, "boot_id", gwapi.BootID(), "version", agent.Version)
+		refuse()
+	})
 	trustStore, err := trust.New(trust.Options{
 		CAFile:      cfg.CAFile,
 		CertDir:     cfg.CertDir,
@@ -83,7 +104,7 @@ func main() {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server-agent: initialize gateway trust: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	host := collector.NewHostCollector()
@@ -175,7 +196,7 @@ func main() {
 		ws, err := client.NewWSSender(cfg.GatewayURL, cfg.Token, trustStore.HTTPClient(0))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "server-agent: %v\n", err)
-			os.Exit(2) //nolint:gocritic // exitAfterDefer: process is exiting; the fresh proxy manager holds no bound routes yet, defer cleanup is moot
+			return 2
 		}
 		defer ws.Close()
 		deps.Poster = ws
@@ -360,7 +381,7 @@ func main() {
 	agentKey, err := agentkey.Parse(cfg.AgentKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server-agent: %v\n", err)
-		os.Exit(2) //nolint:gocritic // exitAfterDefer: startup failure; process is exiting
+		return 2
 	}
 	deps.Interfaces = collector.NewInterfaceCollector(agentKey.Subkey(agentkey.PurposeInterfaceID))
 	var src runtimectl.Source
@@ -703,7 +724,7 @@ func main() {
 	a := agent.NewFromDeps(cfg, deps)
 	agentRef.Store(a)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(refusedCtx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if storageSrv != nil {
@@ -770,12 +791,23 @@ func main() {
 			"runtime_router_bind", runtimeBindHost)
 	}
 
-	if err := a.Run(ctx); err != nil {
+	err = a.Run(ctx)
+	if refused.Load() {
+		slog.Error("server-agent stopped: refused by the gateway as a second process on this token", "exit_code", exitRefused)
+		return exitRefused
+	}
+	if err != nil {
 		slog.Error("server-agent run failed", "err", err)
-		os.Exit(1) //nolint:gocritic // process is exiting; defer cleanup is moot
+		return 1
 	}
 	slog.Info("server-agent shutdown complete")
+	return 0
 }
+
+// exitRefused is the exit code of an agent the gateway refused as a second
+// process on its server's token (#603), so a supervisor can tell it apart
+// from a crash (1) and a usage error (2).
+const exitRefused = 3
 
 // runSubcommand runs the modes that return before config.Load (they need no
 // gateway, token or config file) and reports whether args named one.

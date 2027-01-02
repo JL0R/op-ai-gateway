@@ -4635,3 +4635,62 @@ describe('ServerList concurrent agents (#603)', () => {
     expect(tip).toHaveTextContent(`0.43.1 (${t.agentConcurrentBootId} 01234567)`);
   });
 });
+
+describe('ServerList concurrent agents in refuse mode (#603)', () => {
+  it('marks the kept and the refused process in the tooltip', async () => {
+    const fakeApi = {
+      ...baseServerListApi(),
+      adminUsers: vi.fn(async () => ({ data: [] })),
+      activeBenchmarks: vi.fn(async () => []),
+      netbirdEnabled: vi.fn(async () => ({
+        enabled: false,
+        module_enabled: false,
+        netbird_only: false,
+        manage_policies: false,
+        effective_policy_scope: 'selected',
+        deny_by_default: false,
+      })),
+    };
+    render(
+      <ToastProvider>
+        <ServerList
+          storageEnabled
+          workloadEnabled={false}
+          mirrorEnabled
+          t={t}
+          api={fakeApi}
+          servers={[
+            {
+              ...makeServer('a1', 'healthy'),
+              status: 'disabled',
+              agent_status: 'active',
+              concurrent_agents: {
+                since: '2027-01-02T10:00:00Z',
+                refusing: true,
+                processes: [
+                  { agent_version: '0.42.3', boot_id: '', kept: false },
+                  {
+                    agent_version: '0.43.1',
+                    boot_id: 'abcdef0123456789abcdef0123456789',
+                    kept: true,
+                  },
+                ],
+              },
+            },
+          ]}
+          setServers={vi.fn()}
+          role="user"
+        />
+      </ToastProvider>,
+    );
+    fireEvent.mouseOver(screen.getByTestId('agent-concurrent-warning'));
+    const tip = await screen.findByRole('tooltip');
+    expect(tip).toHaveTextContent(
+      `0.42.3 (${t.agentConcurrentNoBootId}) – ${t.agentConcurrentRefused}`,
+    );
+    expect(tip).toHaveTextContent(
+      `0.43.1 (${t.agentConcurrentBootId} abcdef01) – ${t.agentConcurrentKept}`,
+    );
+    expect(tip).toHaveTextContent(t.agentConcurrentRefusingNote);
+  });
+});

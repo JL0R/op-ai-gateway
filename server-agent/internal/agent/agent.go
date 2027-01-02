@@ -761,7 +761,9 @@ import (
 // process boot id the workload router already sends), so the gateway can tell
 // two processes on one token from a restart; a positional argument that
 // names no subcommand now fails startup with exit 2 instead of being ignored;
-// and the version subcommand (also -version, --version) prints the build.
+// the version subcommand (also -version, --version) prints the build; every
+// gateway request carries X-OP-Agent-Boot-Id; and a refusal by the gateway
+// (X-OP-Agent-Refused, or stream close 4409) stops the agent with exit 3.
 const Version = "0.43.1"
 
 // collectTimeout bounds each individual collector invocation so a wedged

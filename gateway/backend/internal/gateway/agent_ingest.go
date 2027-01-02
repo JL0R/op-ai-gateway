@@ -31,6 +31,7 @@ import (
 // wiring changes. See agentIngestPortal() below for how a *Server exposes it.
 type agentIngestPortal interface {
 	ActiveAgentPresenceTimeoutSeconds(ctx context.Context) int
+	ActiveAgentConcurrencyMode(ctx context.Context) string
 }
 
 // agentIngestPortal returns s.Portal narrowed to the agent-ingest group's
@@ -2366,6 +2367,9 @@ func (s *Server) handleAgentTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.ingestTelemetrySample(r.Context(), serverID, req, raw); err != nil {
+		if errors.Is(err, errAgentConcurrentProcess) {
+			w.Header().Set(agentRefusedHeader, agentRefusedConcurrentProcess)
+		}
 		writeAgentIngestError(w, err)
 		return
 	}
@@ -2425,6 +2429,13 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 		slog.Error("agent telemetry: server lookup failed", "server_id", serverID, "err", err)
 		return &storeTelemetryError{code: "agent.server_lookup_failed", message: "server lookup failed", cause: err}
 	}
+	// Two agent processes on this server's token (#603) each overwrite the
+	// feature set and reports below with every sample; notice it, once per
+	// episode, by the process identities alternating. In refuse mode a sample
+	// of any process but the kept one stops here, before any write.
+	if err := s.noteAgentConcurrency(ctx, serverID, req.AgentBootID, req.AgentVersion); err != nil {
+		return err
+	}
 	if err := s.Routes.UpsertTelemetry(ctx, telemetry); err != nil {
 		slog.Error("agent telemetry: telemetry update failed", "server_id", serverID, "err", err)
 		return &storeTelemetryError{code: "agent.telemetry_update_failed", message: "telemetry update failed", cause: err}
@@ -2459,10 +2470,6 @@ func (s *Server) ingestTelemetrySample(ctx context.Context, serverID string, req
 	if !req.ReportedAt.IsZero() {
 		s.AgentPresence.ReportClockOffset(serverID, req.ReportedAt.Sub(now))
 	}
-	// Two agent processes on this server's token (#603) each overwrite the
-	// feature set and reports below with every sample; notice it, once per
-	// episode, by the process identities alternating.
-	s.noteAgentConcurrency(serverID, req.AgentBootID, req.AgentVersion)
 	// A fresh agent report wins over the gateway poll for this server's apps.
 	s.LoadedModels.SetAgentReport(serverID, req.LoadedModels)
 	// Record what the agent says it has INSTALLED (Phase 2 certificate
@@ -2785,6 +2792,7 @@ func (s *Server) maybeFireReactivation(ctx context.Context, server routing.AISer
 // dynamic message (err.Error(), a validation detail) via msgFn.
 var agentIngestErrRows = []errRow{
 	{err: ErrAgentServerMismatch, status: http.StatusForbidden, code: "agent.server_mismatch", msg: "token is not bound to that server"},
+	{err: errAgentConcurrentProcess, status: http.StatusConflict, code: "agent.concurrent_process", msg: agentConcurrentProcessMessage},
 	{err: errAgentTelemetryInvalid, status: http.StatusBadRequest, code: "agent.telemetry_invalid", msgFn: func(err error) string { return err.Error() }},
 }
 

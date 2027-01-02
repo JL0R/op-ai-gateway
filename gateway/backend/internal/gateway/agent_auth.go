@@ -51,5 +51,14 @@ func (s *Server) authenticateAgent(w http.ResponseWriter, r *http.Request) (agen
 	if isAgentListenerRequest(r.Context()) {
 		s.AgentTransport.Report(serverID, r.TLS != nil)
 	}
+	// Refuse mode: a process that names itself by its boot id (agent 0.43.1
+	// and later send it on every request) and is not the kept one of a
+	// concurrent-process episode is refused on every endpoint, the stream
+	// dial included, not only on its telemetry (agent_concurrency.go).
+	if s.refusesAgentRequest(r.Context(), serverID, r.Header.Get(agentBootIDHeader)) {
+		w.Header().Set(agentRefusedHeader, agentRefusedConcurrentProcess)
+		writeJSON(w, http.StatusConflict, apierror.Response("agent.concurrent_process", agentConcurrentProcessMessage, ""))
+		return agentPrincipal{}, false
+	}
 	return agentPrincipal{ServerID: serverID, Secret: secret}, true
 }

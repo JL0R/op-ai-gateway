@@ -311,14 +311,14 @@ func TestServerDTOConcurrentAgents(t *testing.T) {
 	if dto.ConcurrentAgents != nil {
 		t.Fatalf("concurrent_agents = %+v, want null without an episode", dto.ConcurrentAgents)
 	}
-	want := ConcurrentAgents{Since: now, Processes: []AgentProcess{{AgentVersion: "0.42.3"}, {AgentVersion: "0.43.1", BootID: "ab12"}}}
+	want := ConcurrentAgents{Since: now, Processes: []AgentProcess{{AgentVersion: "0.42.3"}, {AgentVersion: "0.43.1", BootID: "ab12", Kept: true}}}
 	episodes[dto.ID] = want
 	got, err := svc.GetServer(context.Background(), systemAdminToken(), dto.ID)
 	if err != nil {
 		t.Fatalf("GetServer: %v", err)
 	}
 	if got.ConcurrentAgents == nil || !got.ConcurrentAgents.Since.Equal(now) || len(got.ConcurrentAgents.Processes) != 2 ||
-		got.ConcurrentAgents.Processes[1] != want.Processes[1] {
-		t.Fatalf("concurrent_agents = %+v, want %+v", got.ConcurrentAgents, want)
+		got.ConcurrentAgents.Processes[1] != want.Processes[1] || got.ConcurrentAgents.Refusing {
+		t.Fatalf("concurrent_agents = %+v, want %+v (not refusing)", got.ConcurrentAgents, want)
 	}
 }

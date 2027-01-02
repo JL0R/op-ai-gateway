@@ -19877,7 +19877,7 @@ path); resuming external `/acp` clients and task runs (they start fresh as befor
 → [Agent Workloads §4.9](cross-cutting/agent-workloads.md#49-resume-after-an-end),
 [File Areas §17](cross-cutting/file-areas.md#17-the-agent-state-area-and-surviving-a-serveragent-restart).
 
-## ADR-205 — Two agent processes on one token are detected by alternating process identities and shown, not refused
+## ADR-205 — Two agent processes on one token are detected by alternating process identities; a system setting shows them or refuses all but one
 
 **Context:** a diagnostic `op-ai-server-agent version` on a workload server started a complete second agent: the
 agent dispatched only a few subcommands, and `config.Load` ignored every argument left after the flags. The stray
@@ -19893,24 +19893,38 @@ says nothing.
 - **The agent refuses what it does not know.** A positional argument that names no subcommand fails startup with
   exit 2 and a short usage line, wherever it stands after the flags; `version` (also `-version`, `--version`)
   prints `op-ai-server-agent <version> <os>/<arch>` and exits 0 (agent 0.43.1).
-- **Every sample names its process.** The sample carries `agent_boot_id`, the process boot id the workload router
-  already sends as `X-OP-Agent-Boot-Id`. No feature flag: the gateway reads the field when present and falls back to
-  `agent_version` as the identity otherwise.
+- **Every sample and request names its process.** The sample carries `agent_boot_id`, and every gateway request
+  (the shared trust transport, so the stream dial too) the header `X-OP-Agent-Boot-Id`: the process boot id the
+  workload router already sends. No feature flag: the gateway reads them when present and falls back to
+  `agent_version` as a sample's identity otherwise.
 - **The gateway detects alternation, not overlap.** A restart changes the identity once; two processes make it
   return to an identity another one had just replaced. Four returns within three minutes start an episode, three
-  minutes without a return end it. The start logs one warning naming every process, and the server DTO carries
-  `concurrent_agents` while it lasts, shown as a warning beside the Agent status in the server list.
+  minutes without a return end it. The start logs one warning naming the alternating processes and the kept one,
+  and the server DTO carries `concurrent_agents` while it lasts, shown as a warning beside the Agent status in the
+  server list.
+- **`agent_concurrency_mode` chooses what else happens.** `show` (default) changes nothing else. `refuse` keeps one
+  participant still reporting, the highest agent version and of equal versions the one reporting longest, and
+  refuses every other one: its telemetry before any write (`409 agent.concurrent_process`, stream close 4409) and every request whose
+  boot id it is (`authenticateAgent`). Each refusal carries `X-OP-Agent-Refused: concurrent_process`.
+- **A refused agent stops itself.** From 0.43.1 the agent reads the refusal header on any gateway response, or the
+  close code 4409, stops as on `SIGTERM` (its managed processes included) and exits with code 3.
 
 **Consequence:** a stray agent no longer starts from a typo or a `version` call, and one that runs anyway (an older
 binary, a second service unit, a copied config) is visible within seconds at the default 1 s cadence, in the log and
-in the portal, with the versions and boot ids an operator needs to find it. The features still flicker while both
-run; the gateway only says so. Two processes of one version older than 0.43.1 send the same identity and stay
-undetected.
+in the portal, with the versions and boot ids an operator needs to find it. In refuse mode the feature set stops
+flickering once the episode is detected, and a stray from 0.43.1 ends itself. An older stray ignores the refusal and
+keeps retrying: its telemetry stays refused, but its document fetches carry no boot id and are answered. Two
+processes of one version older than 0.43.1 send the same identity and stay undetected. The keep rule can pick the
+wrong process (a stray that is a newer binary, or a hand-started copy of the same version that reported first, also
+first after a gateway restart, since "reporting longest" is kept in memory); the
+tooltip then shows the real service as refused, and a supervisor restarting it on failure gets it refused again
+while the kept process runs, so `show` stays the default.
 
 **Rejected:** counting stream connections (a reconnect overlap holds two legitimately, and POST agents hold none);
-refusing the second process now (which one is the stray is not knowable from the gateway: the first stream may be
-the stray, and the newer version may be a stray copy of a newer binary; refusing is left open as a follow-up
-decision); a feature flag for `agent_boot_id` (the field only adds information, and an absent one has a safe
+keeping the first stream or the oldest process (in #603 the stray ran before the real agent's restart after the
+update and would have been kept); refusing every participant (no agent would report until an operator acted);
+parsing the refusal from response bodies on the agent (the shared transport sees every response, and a header is
+one check there); a feature flag for `agent_boot_id` (the field only adds information, and an absent one has a safe
 fallback).
 → [Telemetry §8.3.4](cross-cutting/telemetry-usage-observability.md#834-agent-presence-and-reactivation),
 [server-agent README, Build & run](../../server-agent/README.md#build--run).

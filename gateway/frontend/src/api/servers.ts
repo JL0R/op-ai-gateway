@@ -80,12 +80,18 @@ export type WorkloadKindSelection = { kind: WorkloadKindName; hypervisor?: 'qemu
 export type AgentProcess = {
   agent_version: string;
   boot_id: string;
+  // The process the gateway keeps in refuse mode (highest version, of equal
+  // versions the one reporting longest). Optional so fixtures compile.
+  kept?: boolean;
 };
 
 /** Two or more agent processes reporting with one server's token. */
 export type ConcurrentAgents = {
   since: string;
   processes: AgentProcess[];
+  // agent_concurrency_mode is "refuse": every process but the kept one is
+  // refused. Optional so fixtures compile.
+  refusing?: boolean;
 };
 
 export type PortalServer = {

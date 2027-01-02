@@ -6229,7 +6229,7 @@ func (s *Service) serverDTOWith(ctx context.Context, principal auth.Token, serve
 		HTTPSSwitchOverride:         server.HTTPSSwitchOverride,
 		AgentStatus:                 s.agentStatus(ctx, server, values, settingsOK),
 		ClockOffsetMS:               s.agentClockOffsetMS(server.ID),
-		ConcurrentAgents:            s.concurrentAgents(server.ID),
+		ConcurrentAgents:            s.concurrentAgents(server.ID, AgentConcurrencyMode(values)),
 		TLSProxyState:               s.tlsProxyState(server, values, settingsOK),
 		AgentPresenceTimeoutSeconds: server.AgentPresenceTimeoutSeconds,
 		GPULegacyVendor:             server.GPULegacyVendor,
