@@ -185,14 +185,14 @@ func (r *chatFakeRelay) LastStderr(context.Context, string, string) (acphub.Tail
 	return acphub.Tail{}, acphub.ErrRelayUnsupported
 }
 
-func (r *chatFakeRelay) StopInstance(context.Context, string, string) error {
+func (r *chatFakeRelay) StopInstance(context.Context, string, string) (acphub.StopResult, error) {
 	r.mu.Lock()
 	agents := append([]*chatFakeAgent(nil), r.agents...)
 	r.mu.Unlock()
 	for _, a := range agents {
 		_ = a.conn.Close()
 	}
-	return nil
+	return acphub.StopRemoved, nil
 }
 
 func (r *chatFakeRelay) setPrompt(f func(ctx context.Context, a *chatFakeAgent, req acp.PromptRequest) (any, *acp.RPCError)) {

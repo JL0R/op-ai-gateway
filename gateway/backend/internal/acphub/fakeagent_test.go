@@ -355,8 +355,9 @@ type fakeRelay struct {
 
 	// stopErr, when set, is every StopInstance's answer (after recording it); stopHang
 	// makes StopInstance wait for its context instead and return its error.
-	stopErr  error
-	stopHang bool
+	stopErr    error
+	stopHang   bool
+	stopResult StopResult
 }
 
 // tailAnswer is one scripted LastStderr answer.
@@ -460,21 +461,21 @@ func (r *fakeRelay) probeCount() int {
 }
 
 // StopInstance records the stop and, like the router, closes the instance's open relay.
-func (r *fakeRelay) StopInstance(ctx context.Context, containerID, instanceKey string) error {
+func (r *fakeRelay) StopInstance(ctx context.Context, containerID, instanceKey string) (StopResult, error) {
 	key := containerID + "/" + instanceKey
 	r.mu.Lock()
 	r.stops = append(r.stops, key)
 	agents := append([]*fakeAgent(nil), r.byKey[key]...)
-	stopErr, hang := r.stopErr, r.stopHang
+	stopErr, hang, result := r.stopErr, r.stopHang, r.stopResult
 	r.mu.Unlock()
 	for _, a := range agents {
 		a.kill()
 	}
 	if hang {
 		<-ctx.Done()
-		return ctx.Err()
+		return StopNotFound, ctx.Err()
 	}
-	return stopErr
+	return result, stopErr
 }
 
 // setStop scripts the StopInstance answers from now on.
@@ -482,6 +483,13 @@ func (r *fakeRelay) setStop(err error, hang bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.stopErr, r.stopHang = err, hang
+}
+
+// setStopResult scripts the result of a successful StopInstance (default StopRemoved).
+func (r *fakeRelay) setStopResult(res StopResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopResult = res
 }
 
 func (r *fakeRelay) stopped() []string {

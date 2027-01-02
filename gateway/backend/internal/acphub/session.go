@@ -83,7 +83,12 @@ type session struct {
 	// startModelName is the model the start named (StartRequest.Model); only a
 	// fresh start applies it, recovery re-applies no model.
 	startModelName string
-	lastActivity   time.Time
+	// resumeTranscript is the chat text of a transcript resume (ResumeSpec.Transcript).
+	resumeTranscript string
+	// dialed: a relay opened for this session (setup or recovery), so the agent
+	// instance may have touched its state area.
+	dialed       bool
+	lastActivity time.Time
 
 	// relayGone: the relay ended on its own and the end reason is being decided
 	// (instanceLossSettle); no new turn starts meanwhile (ErrNotReady).
@@ -268,7 +273,7 @@ func (s *session) openConn(rwc io.ReadWriteCloser, bootID string) *acp.Conn {
 			_ = conn.Close()
 			return
 		}
-		s.conn, s.relayBootID = conn, bootID
+		s.conn, s.relayBootID, s.dialed = conn, bootID, true
 	}) {
 		_ = conn.Close()
 		return nil
@@ -1387,7 +1392,11 @@ func (s *session) end(reason, detail string) {
 	if s.conn != nil {
 		_ = s.conn.Close()
 	}
-	s.stopInstanceAndRevoke()
+	removed := s.stopInstanceAndRevoke()
+	// The state is clean (resumable by hand-over) when the router saved and removed the
+	// instance, or when a state resume never opened a relay: the state it was handed
+	// stayed untouched.
+	s.row.StateClean = removed || (s.row.ResumeMode == routing.AgentResumeState && !s.dialed)
 	now := s.h.d.Now()
 	s.row.State = routing.AgentStateEnded
 	if s.row.StartedAt == nil {
@@ -1432,17 +1441,21 @@ func (s *session) commitLiveTurn() {
 // instanceStopTimeout) and revokes the run token. The session's area keys are revoked only
 // after a confirmed stop -- the router answered once the instance's working copies made
 // their final push -- each step with its own context. An unconfirmed stop keeps the keys
-// for the area-key sweep (sweepAreaKeys). It runs on the session goroutine, from end.
-func (s *session) stopInstanceAndRevoke() {
+// for the area-key sweep (sweepAreaKeys). It reports whether the router stopped and removed
+// the instance (StopRemoved), i.e. saved the agent's state. It runs on the session
+// goroutine, from end.
+func (s *session) stopInstanceAndRevoke() (removed bool) {
 	d := s.h.d
 	hold := areaHold{containerID: s.containerID, instanceKey: s.row.InstanceKey, since: d.Now(), stopped: true}
 	if s.row.InstanceKey != "" && s.containerID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), instanceStopTimeout)
-		err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey)
+		res, err := d.Relay.StopInstance(ctx, s.containerID, s.row.InstanceKey)
 		cancel()
 		if err != nil {
 			hold.stopped = false
 			s.h.log.Warn("acphub: stop instance", "session", s.id, "err", err)
+		} else {
+			removed = res == StopRemoved
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), teardownTimeout)
@@ -1451,12 +1464,12 @@ func (s *session) stopInstanceAndRevoke() {
 		s.h.log.Error("acphub: revoke run token", "session", s.id, "err", err)
 	}
 	if d.RevokeAreas == nil {
-		return
+		return removed
 	}
 	if !hold.stopped {
 		s.h.log.Warn("acphub: area keys kept until the instance stop is confirmed", "session", s.id)
 		s.h.setAreaHold(s.id, hold)
-		return
+		return removed
 	}
 	rctx, rcancel := context.WithTimeout(context.Background(), teardownTimeout)
 	defer rcancel()
@@ -1464,6 +1477,7 @@ func (s *session) stopInstanceAndRevoke() {
 		s.h.log.Error("acphub: revoke area keys", "session", s.id, "err", err)
 		s.h.setAreaHold(s.id, hold)
 	}
+	return removed
 }
 
 // snapshot is the session's state for an attaching frontend.

@@ -264,17 +264,29 @@ var ErrContainerNotFound = errors.New("mcpgw: the router does not know the conta
 // not have (any more).
 const reasonInstanceNotFound = "instance_not_found"
 
+// StopResult says what a confirmed instance stop did.
+type StopResult int
+
+const (
+	// StopRemoved: the router stopped the instance, its final push is done and
+	// the instance is removed (204 or 200).
+	StopRemoved StopResult = iota
+	// StopNotFound: the router had no such instance (404 instance_not_found);
+	// it was stopped already, and whether its state was saved is unknown.
+	StopNotFound
+)
+
 // StopInstance sends DELETE <target>/u/<instanceKey>: the router closes any
-// open relay, stops the instance and answers once it is gone. nil is a
-// confirmed stop: a 204, or the router's 404 instance_not_found (stopped
-// already). A 404 for an unknown container is ErrContainerNotFound; a 503
-// (final_push_failed included: the instance is gone but its area working
-// copies have not pushed yet) an *UnavailableError.
-func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) error {
+// open relay, stops the instance and answers once it is gone. A nil error is
+// a confirmed stop: StopRemoved for a 204, StopNotFound for the router's 404
+// instance_not_found (stopped already). A 404 for an unknown container is
+// ErrContainerNotFound; a 503 (final_push_failed included: the instance is
+// gone but its area working copies have not pushed yet) an *UnavailableError.
+func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) (StopResult, error) {
 	endpoint := strings.TrimSuffix(target.BaseURL, "/") + "/u/" + instanceKey
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
-		return err
+		return StopNotFound, err
 	}
 	client := &http.Client{Transport: agentRouterTransport(target), CheckRedirect: noRedirects}
 	res, err := client.Do(req)
@@ -282,18 +294,18 @@ func StopInstance(ctx context.Context, target RouterTarget, instanceKey string) 
 		var re *routerError
 		if errors.As(err, &re) && re.status == http.StatusNotFound {
 			if re.reason == reasonInstanceNotFound {
-				return nil
+				return StopNotFound, nil
 			}
-			return ErrContainerNotFound
+			return StopNotFound, ErrContainerNotFound
 		}
-		return routerFailure(err)
+		return StopNotFound, routerFailure(err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	switch res.StatusCode {
 	case http.StatusNoContent, http.StatusOK:
-		return nil
+		return StopRemoved, nil
 	}
-	return &routerError{status: res.StatusCode}
+	return StopNotFound, &routerError{status: res.StatusCode}
 }
 
 // routerFailure maps a router answer: 503 becomes an *UnavailableError with

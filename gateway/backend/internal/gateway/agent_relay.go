@@ -141,14 +141,21 @@ func (a agentRelay) Dial(ctx context.Context, containerID, instanceKey string, s
 
 // StopInstance sends DELETE <router>/c/<id>/u/<key>: the router closes the
 // open relay, stops and removes the instance, and answers 204 once it is
-// gone. An instance the router does not know (404) is stopped already and
-// counts as success.
-func (a agentRelay) StopInstance(ctx context.Context, containerID, instanceKey string) error {
+// gone (acphub.StopRemoved). An instance the router does not know (404) is
+// stopped already and counts as success (acphub.StopNotFound).
+func (a agentRelay) StopInstance(ctx context.Context, containerID, instanceKey string) (acphub.StopResult, error) {
 	target, err := a.target(ctx, containerID)
 	if err != nil {
-		return err
+		return acphub.StopNotFound, err
 	}
-	return asAgentError(mcpgw.StopInstance(ctx, target, instanceKey))
+	res, err := mcpgw.StopInstance(ctx, target, instanceKey)
+	if err != nil {
+		return acphub.StopNotFound, asAgentError(err)
+	}
+	if res == mcpgw.StopRemoved {
+		return acphub.StopRemoved, nil
+	}
+	return acphub.StopNotFound, nil
 }
 
 // probeTarget is the router of containerID for a call that needs feature of
