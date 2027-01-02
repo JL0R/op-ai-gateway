@@ -14,9 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"op-ai-gateway/internal/logbuffer"
 	"op-ai-gateway/internal/portal"
+	"op-ai-gateway/internal/tracing"
 	"os"
 	"path/filepath"
 	"slices"
@@ -291,6 +294,11 @@ func TestImportReferenceImagesStreamsChunks(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		requests++
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/uploads/sjb_ref" {
+			// The stream asks for the session before the first chunk.
+			_, _ = fmt.Fprint(w, `{"files":[]}`)
+			return
+		}
 		offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
 		if r.Method != http.MethodPut || r.URL.Path != "/v1/uploads/sjb_ref/files/0" || r.Header.Get("Authorization") != "Bearer upload-secret" ||
 			err != nil || offset != int64(len(body)) || r.ContentLength > portal.StorageUploadChunkBytes {
@@ -323,7 +331,7 @@ func TestImportReferenceImagesStreamsChunks(t *testing.T) {
 	if err, ok := fp.outcomes["sjb_ref"]; !ok || err != nil {
 		t.Fatalf("outcomes = %v", fp.outcomes)
 	}
-	if requests != 2 || fp.chunks != 2 || len(fp.targets) != 2 || fp.targets[0] != "srv_st sjb_ref" {
+	if requests != 3 || fp.chunks != 2 || len(fp.targets) != 3 || fp.targets[0] != "srv_st sjb_ref" {
 		t.Fatalf("requests %d, chunks %d, targets %v", requests, fp.chunks, fp.targets)
 	}
 	if !bytes.Equal(body, want) {
@@ -661,5 +669,153 @@ func TestImportWithoutAManifestStillSettles(t *testing.T) {
 	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
 	if fp.settles != 2 || fp.invalid != 1 || len(fp.manifests) != 0 {
 		t.Fatalf("settles %d, invalid %d, plans %d with an unreadable manifest", fp.settles, fp.invalid, len(fp.manifests))
+	}
+}
+
+// shortUploadSessionWait makes the stream's wait for its upload session
+// quick for the test.
+func shortUploadSessionWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	w, first, maxRetry := referenceUploadSessionWait, referenceUploadSessionFirstRetry, referenceUploadSessionMaxRetry
+	referenceUploadSessionWait, referenceUploadSessionFirstRetry, referenceUploadSessionMaxRetry = wait, 2*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() {
+		referenceUploadSessionWait, referenceUploadSessionFirstRetry, referenceUploadSessionMaxRetry = w, first, maxRetry
+	})
+}
+
+// sessionRaceListener is a storage listener that learns the upload session
+// sjb_ref only after known status requests: until then every request
+// answers 404 upload.session_unknown, as the agent does before it applied
+// the transfer document. It records the bytes it took.
+type sessionRaceListener struct {
+	mu          sync.Mutex
+	known       int
+	gets, early int
+	body        []byte
+}
+
+func (l *sessionRaceListener) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r.Method == http.MethodGet {
+		l.gets++
+	}
+	if l.known < 0 || l.gets <= l.known {
+		if r.Method == http.MethodPut {
+			l.early++
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprint(w, `{"code":"upload.session_unknown"}`)
+		return
+	}
+	if r.Method == http.MethodGet {
+		_, _ = fmt.Fprint(w, `{"files":[]}`)
+		return
+	}
+	chunk, _ := io.ReadAll(r.Body)
+	l.body = append(l.body, chunk...)
+	_, _ = fmt.Fprintf(w, `{"received_bytes":%d,"complete":false}`, len(l.body))
+}
+
+// TestStreamWaitsForTheUploadSession: the upload the portal just created
+// reaches the storage agent asynchronously, so the listener does not know
+// its session yet; the stream waits for it (probing the status with a
+// backoff) and sends no chunk before, then streams the whole layout
+// (live check, bug 1).
+func TestStreamWaitsForTheUploadSession(t *testing.T) {
+	shortUploadSessionWait(t, 5*time.Second)
+	dir := t.TempDir()
+	layout := writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	writeTestManifest(t, dir, "2027-01-01T10:00:00Z", layout.indexDigest)
+	l := &sessionRaceListener{known: 3}
+	listener := httptest.NewServer(l)
+	defer listener.Close()
+	fp := &importRecordingPortal{listener: listener.URL, plan: func(m portal.ReferenceImageManifest) []portal.ReferenceImageImport {
+		img := m.Images[0]
+		return []portal.ReferenceImageImport{{JobID: "sjb_ref", ServerID: "srv_st", Name: img.Name, Dir: img.Dir, TarSize: img.TarSize}}
+	}}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+
+	if err, ok := fp.outcomes["sjb_ref"]; !ok || err != nil {
+		t.Fatalf("outcomes = %v", fp.outcomes)
+	}
+	want, _ := readTarLayout(t, filepath.Join(dir, "images", "agent-codex"))
+	if l.gets != 4 || l.early != 0 || !bytes.Equal(l.body, want) {
+		t.Fatalf("status probes %d, chunks before the session %d, %d of %d bytes", l.gets, l.early, len(l.body), len(want))
+	}
+}
+
+// TestStreamOfAnUnknownSessionFailsVisibly: a session the agent never
+// learns ends the wait after referenceUploadSessionWait; the failure is
+// logged with the fixed code upload.session_unknown (no error text) and
+// recorded on the stream's span (live check, bug 1; Workload Images §18.6).
+func TestStreamOfAnUnknownSessionFailsVisibly(t *testing.T) {
+	shortUploadSessionWait(t, 50*time.Millisecond)
+	logs := logbuffer.NewBuffer(256, logbuffer.LevelTrace)
+	prev := slog.Default()
+	slog.SetDefault(slog.New(logs.Handler(io.Discard)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	p, err := tracing.Setup(tracing.Options{Enabled: true, SampleRatio: 1}, logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+
+	dir := t.TempDir()
+	layout := writeTestLayout(t, filepath.Join(dir, "images", "agent-codex"), []byte("layer"))
+	writeTestManifest(t, dir, "2027-01-01T10:00:00Z", layout.indexDigest)
+	l := &sessionRaceListener{known: -1}
+	listener := httptest.NewServer(l)
+	defer listener.Close()
+	fp := &importRecordingPortal{listener: listener.URL, plan: func(m portal.ReferenceImageManifest) []portal.ReferenceImageImport {
+		img := m.Images[0]
+		return []portal.ReferenceImageImport{{JobID: "sjb_ref", ServerID: "srv_st", Name: img.Name, Dir: img.Dir, TarSize: img.TarSize}}
+	}}
+	s := &Server{Portal: fp, agentBinaryDir: dir}
+	s.storageListener = newStorageListenerClient(func(context.Context) (string, error) { return "", nil })
+	s.importReferenceImages(context.Background(), time.Now().UTC(), false)
+
+	if err := fp.outcomes["sjb_ref"]; !errors.Is(err, errReferenceUploadSessionUnknown) {
+		t.Fatalf("outcome = %v", err)
+	}
+	if l.gets < 2 || l.early != 0 {
+		t.Fatalf("status probes %d, chunks %d", l.gets, l.early)
+	}
+	var line, span map[string]any
+	for _, r := range logs.Snapshot() {
+		switch {
+		case r.Msg == "workload image: import: streaming failed":
+			line = r.Attrs
+		case r.Msg == "span" && r.Attrs["span"] == "gateway.WorkloadImageImport.stream":
+			span = r.Attrs
+		}
+	}
+	if line == nil || line["code"] != "upload.session_unknown" || line["job"] != "sjb_ref" || line["server"] != "srv_st" || line["image"] != "agent-codex" {
+		t.Fatalf("line = %v", line)
+	}
+	if span == nil || span["status"] != "Error" {
+		t.Fatalf("stream span = %v", span)
+	}
+}
+
+// TestReferenceStreamCodes: every stream failure has a fixed code.
+func TestReferenceStreamCodes(t *testing.T) {
+	for err, want := range map[error]string{
+		errReferenceUploadSessionUnknown:               "upload.session_unknown",
+		errReferenceLayoutInvalid:                      "import.layout_invalid",
+		fmt.Errorf("x: %w", errReferenceLayoutChanged): "import.layout_changed",
+		errReferenceChunkRefused:                       "import.chunk_refused",
+		errStorageAgentUnreachable:                     "storage.agent_unreachable",
+		&storageListenerError{Status: http.StatusConflict, Code: "upload.offset_mismatch"}: "upload.offset_mismatch",
+		&storageListenerError{Status: http.StatusNotFound, Code: "upload.session_unknown"}: "upload.session_unknown",
+		&storageListenerError{Status: http.StatusTeapot, Code: "made.up"}:                  "storage.agent_bad_response",
+		context.Canceled: "canceled",
+		errors.New("open /var/lib/x: no such file"): "failed",
+	} {
+		if got := referenceStreamCode(err); got != want {
+			t.Fatalf("code of %v = %q, want %q", err, got, want)
+		}
 	}
 }

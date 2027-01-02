@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"op-ai-gateway/internal/portal"
 	"op-ai-gateway/internal/routing"
 	"op-ai-gateway/internal/tracing"
@@ -24,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
@@ -62,6 +64,31 @@ var (
 	errReferenceLayoutInvalid  = errors.New("the image layout has an unexpected entry")
 	errReferenceLayoutChanged  = errors.New("the image layout changed since the build manifest was read")
 	errReferenceChunkRefused   = errors.New("the storage listener did not take the chunk whole")
+	// errReferenceUploadSessionUnknown: the storage agent still did not
+	// know the upload session when referenceUploadSessionWait ran out.
+	errReferenceUploadSessionUnknown = errors.New("the storage listener never learned the upload session")
+)
+
+// The fixed codes of a failed reference image stream (the code of the
+// "import: streaming failed" line and of its span's status).
+const (
+	referenceStreamLayoutInvalid  = "import.layout_invalid"
+	referenceStreamLayoutChanged  = "import.layout_changed"
+	referenceStreamChunkRefused   = "import.chunk_refused"
+	referenceStreamSessionUnknown = "upload.session_unknown"
+)
+
+// referenceUploadSessionWait bounds how long a stream waits for the storage
+// agent to learn its upload session: CreateStorageUpload pushes the
+// transfer document asynchronously, so the listener answers 404
+// upload.session_unknown until the agent applied it (the browser's upload
+// engine retries the same 409 storage.upload_pending). The first probe
+// waits referenceUploadSessionFirstRetry, each next one twice as long, at
+// most referenceUploadSessionMaxRetry.
+var (
+	referenceUploadSessionWait       = 30 * time.Second
+	referenceUploadSessionFirstRetry = 100 * time.Millisecond
+	referenceUploadSessionMaxRetry   = 2 * time.Second
 )
 
 // referenceImagePoller keeps the build manifest the last read found and its
@@ -429,7 +456,7 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	for _, imp := range imports {
 		err := ctx.Err()
 		if err == nil {
-			err = s.streamReferenceImage(ctx, imp)
+			err = s.streamReferenceImageTraced(ctx, imp)
 		}
 		if errors.Is(err, errReferenceLayoutChanged) {
 			s.refImages.invalidate()
@@ -439,8 +466,90 @@ func (s *Server) importReferenceImages(ctx context.Context, now time.Time, force
 	}
 }
 
-// streamReferenceImage streams the tar of imp's layout into its upload in
-// chunks of StorageUploadChunkBytes, each to the listener the portal
+// streamReferenceImageTraced is streamReferenceImage under a span of its own
+// (gateway.WorkloadImageImport.stream). A failed stream records its error on
+// that span, with the fixed code (referenceStreamCode) as the status, and
+// logs "import: streaming failed" with the code: the line never carries the
+// error's text.
+func (s *Server) streamReferenceImageTraced(ctx context.Context, imp portal.ReferenceImageImport) error {
+	ctx, span := tracing.Start(ctx, "gateway.WorkloadImageImport.stream")
+	defer span.End()
+	err := s.streamReferenceImage(ctx, imp)
+	if err == nil {
+		return nil
+	}
+	code := referenceStreamCode(err)
+	span.RecordError(err)
+	span.SetStatus(otelcodes.Error, code)
+	portal.LogImageStep(ctx, slog.LevelWarn, "import: streaming failed", portal.ImageLogFields{
+		Actor: portal.ImageActorSystem, Image: imp.Name, Server: imp.ServerID, Job: imp.JobID, Code: code,
+	})
+	return err
+}
+
+// referenceStreamCode is the fixed code of a failed stream: the storage
+// listener's own code (a fixed upload.* code), the relay's code for a
+// listener that cannot be reached or answers without a code, the import's
+// code for a layout or chunk refusal, else canceled, deadline_exceeded or
+// failed.
+func referenceStreamCode(err error) string {
+	var le *storageListenerError
+	switch {
+	case errors.Is(err, errReferenceUploadSessionUnknown):
+		return referenceStreamSessionUnknown
+	case errors.Is(err, errReferenceLayoutInvalid):
+		return referenceStreamLayoutInvalid
+	case errors.Is(err, errReferenceLayoutChanged):
+		return referenceStreamLayoutChanged
+	case errors.Is(err, errReferenceChunkRefused):
+		return referenceStreamChunkRefused
+	case errors.Is(err, errStorageAgentUnreachable):
+		return codeStorageAgentUnreachable
+	case errors.As(err, &le) && (le.Code == referenceStreamSessionUnknown || storageListenerMessages[le.Code] != ""):
+		return le.Code
+	case errors.As(err, &le):
+		return codeStorageAgentBadResponse
+	default:
+		return portal.ImageErrCode(err)
+	}
+}
+
+// awaitReferenceUploadSession waits until the storage listener knows the
+// upload session of imp (its status answers), probing with a doubling
+// backoff for at most referenceUploadSessionWait. Any answer other than
+// 404 upload.session_unknown ends the wait: a real refusal is the stream's
+// error. The stream never sends a chunk into a session the agent has not
+// applied yet, so no chunk is ever lost half-sent.
+func (s *Server) awaitReferenceUploadSession(ctx context.Context, client *storageListenerClient, imp portal.ReferenceImageImport) error {
+	deadline := time.Now().Add(referenceUploadSessionWait)
+	delay := referenceUploadSessionFirstRetry
+	for {
+		t, err := s.Portal.ReferenceImportUploadTarget(ctx, imp.ServerID, imp.JobID)
+		if err != nil {
+			return err
+		}
+		_, err = client.Status(ctx, t, imp.JobID)
+		var le *storageListenerError
+		if !errors.As(err, &le) || le.Status != http.StatusNotFound || le.Code != referenceStreamSessionUnknown {
+			return err
+		}
+		if time.Now().Add(delay).After(deadline) {
+			return errReferenceUploadSessionUnknown
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(2*delay, referenceUploadSessionMaxRetry)
+	}
+}
+
+// streamReferenceImage streams the tar of imp's layout into its upload,
+// once the storage agent knows the upload session
+// (awaitReferenceUploadSession), in chunks of StorageUploadChunkBytes, each to the listener the portal
 // resolves for it (ReferenceImportUploadTarget) and each feeding the
 // upload's idle timeout.
 func (s *Server) streamReferenceImage(ctx context.Context, imp portal.ReferenceImageImport) error {
@@ -456,6 +565,9 @@ func (s *Server) streamReferenceImage(ctx context.Context, imp portal.ReferenceI
 		return errReferenceLayoutChanged
 	}
 	client := s.storageListenerClient()
+	if err := s.awaitReferenceUploadSession(ctx, client, imp); err != nil {
+		return err
+	}
 	for offset := int64(0); offset < size; {
 		n := min(int64(portal.StorageUploadChunkBytes), size-offset)
 		t, err := s.Portal.ReferenceImportUploadTarget(ctx, imp.ServerID, imp.JobID)
